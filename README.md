@@ -55,23 +55,34 @@ uv run itwalks train random_blob_4 --steps 250000 --envs 8
 
 Checkpoints are saved locally as plain PyTorch `.pt` files in `checkpoints/<object>/best.pt` and `latest.pt`.
 
-### 4. Watch or Export a Video
+### 4. Inspect the MuJoCo Environment (Before & During Training)
+
+**Before training** — preview an object's joints, contacts, and physics with `--random` (drives every hinge/drawer with smooth sine waves):
 
 ```bash
-# Export a 720p MP4 clip with title/caption overlay
-uv run itwalks render laptop
-
-# Watch live in the interactive 3D MuJoCo viewer
-# (On macOS, MuJoCo's interactive GUI viewer requires `mjpython`)
-uv run mjpython -m itwalks.cli eval laptop
+# Live interactive 3D MuJoCo viewer (orbit, zoom, Space to pause, Ctrl+right-click to drag)
+# On macOS, MuJoCo's interactive GUI viewer requires `mjpython`:
+uv run mjpython -m itwalks.cli eval office_chair --random
 # On Linux / Windows:
+uv run itwalks eval office_chair --random
+
+# Or export a quick MP4 preview without opening a GUI window:
+uv run itwalks render office_chair --random --steps 200
+```
+
+**During training** — `itwalks train` runs headless across parallel CPU workers for speed (~4,000+ steps/sec) and continuously saves `checkpoints/<object>/best.pt` whenever mean distance improves. You can peek at the latest best policy live in a **second terminal** at any time without stopping training:
+
+```bash
+# macOS:
+uv run mjpython -m itwalks.cli eval laptop
+# Linux / Windows:
 uv run itwalks eval laptop
 ```
 
-Want to preview an object's physics before training? Pass `--random`:
+**After training** — export a 720p MP4 clip with title/caption overlay:
 
 ```bash
-uv run itwalks render office_chair --random
+uv run itwalks render laptop
 ```
 
 ### 5. Run a Multi-Object Group Race
@@ -133,7 +144,23 @@ Everything PPO does is in [`src/itwalks/ppo.py`](src/itwalks/ppo.py):
 - `RunningMeanStd` — online observation normalization (saved inside each `.pt` checkpoint)
 - `train_ppo()` — rollout collection, GAE advantage calculation, clipped surrogate + value loss, linear LR annealing
 
-And the reward function is 5 lines in [`src/itwalks/env.py`](src/itwalks/env.py) (`ItWalksEnv.step`)—easy to experiment with jumping height bonuses, target waypoints, or energy efficiency!
+### Reward Function
+
+Defined in [`src/itwalks/env.py`](src/itwalks/env.py) (`ItWalksEnv.step`):
+
+```python
+forward_vel = (curr_x - self.prev_x) / self.dt
+ctrl_cost = self.spec_obj.ctrl_cost_weight * float(np.sum(np.square(action)))
+lateral_cost = self.spec_obj.lateral_cost_weight * abs(curr_y)
+reward = float(forward_vel - ctrl_cost - lateral_cost)
+```
+
+- **`forward_vel`**: Speed moving forward along `+X` (m/s).
+- **`ctrl_cost`**: Tiny squared-action penalty (default `ctrl_cost_weight: 0.001`).
+- **`lateral_cost`**: Mild lane-keeping penalty on `|y|` (default `lateral_cost_weight: 0.05`).
+- **No uprightness termination**: Objects are only terminated (`-5.0`) if physics explodes to `NaN`—tipping, rolling, and flipping over are encouraged.
+
+Global defaults live in [`src/itwalks/registry.py`](src/itwalks/registry.py), and any object can override `ctrl_cost_weight` or `lateral_cost_weight` in its `object.yaml` (e.g. `objects/3d_printer/object.yaml`). CleanRL's running return-std reward scaling happens in [`src/itwalks/ppo.py`](src/itwalks/ppo.py) during rollouts.
 
 ---
 
