@@ -1,0 +1,16 @@
+name: stapler
+display_name: Stapler
+caption: flips over... and gives up
+model: model.urdf
+spawn_z: 0.05
+friction: [0.90, 0.02, 0.002]
+joint_damping: 0.15
+default_steps: 200000
+camera_distance: 1.5
+actuators:
+  - joint: stapler_hinge
+    type: position
+    kp: 22.0
+    kv: 1.2
+    forcerange: [-10.0, 10.0]
+    ctrlrange: [0.04, 1.85]

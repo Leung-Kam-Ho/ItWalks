@@ -1,0 +1,7 @@
+name: office_chair
+display_name: Office chair
+caption: rolls on its casters... then throws itself over
+model: model.xml
+spawn_z: 0.03
+default_steps: 250000
+camera_distance: 2.6

@@ -1,0 +1,196 @@
+"""Command-line interface for ItWalks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import torch
+import typer
+
+from itwalks.blob_generator import save_random_blob
+from itwalks.ppo import PPOConfig, default_checkpoint_path, train_ppo
+from itwalks.race import run_race
+from itwalks.registry import get_objects_dir, list_objects
+from itwalks.render import evaluate_interactive, render_object_video
+from itwalks.urdf_loader import scaffold_urdf_object
+
+app = typer.Typer(
+    name="itwalks",
+    help="Make non-walking objects walk (weirdly) with MuJoCo, URDF/MJCF, and CleanRL PPO.",
+    no_args_is_help=True,
+)
+
+
+@app.command("list")
+def list_cmd(
+    checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
+) -> None:
+    """List all available objects and their training status."""
+    specs = list_objects()
+    if not specs:
+        typer.echo("No objects found in objects/.")
+        raise typer.Exit(code=1)
+
+    typer.echo(f"{'OBJECT':<18} {'FMT':<6} {'STATUS':<18} {'CAPTION'}")
+    typer.echo("-" * 78)
+    for spec in specs:
+        ckpt = default_checkpoint_path(spec.name, checkpoint_dir)
+        if ckpt.is_file():
+            meta = torch.load(ckpt, map_location="cpu", weights_only=False)
+            dist = float(meta.get("mean_distance", 0.0))
+            status = f"trained ({dist:+.2f}m)"
+        else:
+            status = "untrained"
+        typer.echo(f"{spec.name:<18} {spec.format:<6} {status:<18} {spec.caption}")
+    typer.echo("\nTip: You can also train any procedural blob on the fly, e.g. `random_blob_4`.")
+
+
+@app.command("train")
+def train_cmd(
+    object_name: str = typer.Argument(..., help="Object name (e.g. laptop, 3d_printer, random_blob_4)."),
+    steps: int | None = typer.Option(None, help="Total training timesteps (defaults to object's default_steps)."),
+    envs: int = typer.Option(8, min=1, help="Number of parallel MuJoCo environments."),
+    rollout_steps: int = typer.Option(256, min=16, help="Rollout steps per env per PPO iteration."),
+    lr: float = typer.Option(3e-4, help="Initial Adam learning rate."),
+    hidden_dim: int = typer.Option(128, help="MLP hidden width for actor & critic."),
+    seed: int = typer.Option(42, help="Random seed."),
+    device: str = typer.Option("cpu", help="PyTorch device ('cpu', 'mps', or 'cuda')."),
+    checkpoint_dir: str = typer.Option("checkpoints", help="Where to save .pt checkpoints."),
+) -> None:
+    """Train an object to walk using CleanRL-style PPO."""
+    from itwalks.registry import get_object_spec
+
+    spec = get_object_spec(object_name)
+    cfg = PPOConfig(
+        total_timesteps=steps if steps is not None else spec.default_steps,
+        num_envs=envs,
+        num_steps=rollout_steps,
+        learning_rate=lr,
+        hidden_dim=hidden_dim,
+        seed=seed,
+        device=device,
+        checkpoint_dir=checkpoint_dir,
+    )
+    train_ppo(object_name, config=cfg)
+
+
+@app.command("eval")
+def eval_cmd(
+    object_name: str = typer.Argument(..., help="Object name to watch in the live MuJoCo viewer."),
+    checkpoint: Path | None = typer.Option(None, help="Explicit path to a .pt checkpoint."),
+    checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
+    steps: int = typer.Option(1000, help="Number of control steps to play."),
+    random: bool = typer.Option(False, "--random", help="Preview with smooth sinusoidal test motions."),
+    seed: int = typer.Option(0, help="Reset seed."),
+) -> None:
+    """Watch a trained object live in the interactive 3D MuJoCo viewer."""
+    evaluate_interactive(
+        object_name=object_name,
+        checkpoint_path=checkpoint,
+        checkpoint_dir=checkpoint_dir,
+        steps=steps,
+        random_policy=random,
+        seed=seed,
+    )
+
+
+@app.command("render")
+def render_cmd(
+    object_name: str = typer.Argument(..., help="Object name to render."),
+    out: Path | None = typer.Option(None, help="Output MP4 path (default: renders/<object>.mp4)."),
+    checkpoint: Path | None = typer.Option(None, help="Explicit path to a .pt checkpoint."),
+    checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
+    steps: int = typer.Option(400, help="Number of control steps (50 steps = 1 second)."),
+    width: int = typer.Option(1280, help="Video width in pixels."),
+    height: int = typer.Option(720, help="Video height in pixels."),
+    title: str | None = typer.Option(None, help="Optional top title banner."),
+    caption: str | None = typer.Option(None, help="Optional custom bottom caption."),
+    no_overlay: bool = typer.Option(False, "--no-overlay", help="Disable all text overlays."),
+    random: bool = typer.Option(False, "--random", help="Render physics preview without a trained checkpoint."),
+    seed: int = typer.Option(0, help="Reset seed."),
+) -> None:
+    """Render an MP4 video of a single object walking."""
+    output_path = out if out is not None else Path("renders") / f"{object_name}.mp4"
+    render_object_video(
+        object_name=object_name,
+        output_path=output_path,
+        checkpoint_path=checkpoint,
+        checkpoint_dir=checkpoint_dir,
+        steps=steps,
+        width=width,
+        height=height,
+        title=title,
+        caption=caption,
+        show_overlay=not no_overlay,
+        random_policy=random,
+        seed=seed,
+    )
+
+
+@app.command("race")
+def race_cmd(
+    objects: list[str] = typer.Argument(
+        ..., help="Two or more object names to race side-by-side (e.g. laptop 3d_printer office_chair)."
+    ),
+    out: Path = typer.Option(Path("renders/race.mp4"), help="Output race MP4 path."),
+    checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
+    steps: int = typer.Option(500, help="Race duration in control steps (50 steps = 1 second)."),
+    lane_spacing: float = typer.Option(1.6, help="Spacing in meters between adjacent lanes."),
+    chaotic: bool = typer.Option(False, "--chaotic", help="Allow racers to collide with each other!"),
+    width: int = typer.Option(1280, help="Video width in pixels."),
+    height: int = typer.Option(720, help="Video height in pixels."),
+    title: str = typer.Option(
+        "Making non-walking objects walk (weirdly)", help="Top banner title."
+    ),
+    subtitle: str = typer.Option(
+        "Trained with reinforcement learning.\nEach object can only use its own hinges, drawers and motors.",
+        help="Bottom caption text.",
+    ),
+    no_overlay: bool = typer.Option(False, "--no-overlay", help="Disable title, caption, and leaderboard HUD."),
+    allow_untrained: bool = typer.Option(
+        False, "--allow-untrained", help="Allow previewing objects that haven't been trained yet."
+    ),
+) -> None:
+    """Pit multiple trained objects against each other in one MuJoCo race arena."""
+    run_race(
+        object_names=objects,
+        output_path=out,
+        checkpoint_dir=checkpoint_dir,
+        steps=steps,
+        lane_spacing=lane_spacing,
+        chaotic=chaotic,
+        width=width,
+        height=height,
+        title=title,
+        subtitle=subtitle,
+        show_overlay=not no_overlay,
+        allow_untrained=allow_untrained,
+    )
+
+
+@app.command("generate-blob")
+def generate_blob_cmd(
+    seed: int = typer.Option(4, help="Deterministic random seed (creates random_blob_<seed>)."),
+    save: bool = typer.Option(True, "--save/--no-save", help="Save the generated blob into objects/."),
+) -> None:
+    """Generate a procedural weird articulated blob (`random_blob_<seed>`)."""
+    if save:
+        dest = save_random_blob(seed=seed, objects_dir=get_objects_dir())
+        typer.echo(f"Saved procedural blob -> {dest}")
+    else:
+        typer.echo(f"You can use `random_blob_{seed}` directly in `itwalks train` / `render` / `race`!")
+
+
+@app.command("import-urdf")
+def import_urdf_cmd(
+    urdf_path: Path = typer.Argument(..., help="Path to an existing .urdf file."),
+    name: str = typer.Option(..., "--name", "-n", help="Name for the new object folder in objects/."),
+) -> None:
+    """Import any standard URDF file into objects/<name>/ with a ready-to-train object.yaml."""
+    dest = scaffold_urdf_object(urdf_path=urdf_path, name=name, objects_dir=get_objects_dir())
+    typer.echo(f"Imported URDF -> {dest}")
+    typer.echo(f"Next: inspect {dest / 'object.yaml'} and run `itwalks train {name}`!")
+
+
+if __name__ == "__main__":
+    app()

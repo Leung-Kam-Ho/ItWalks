@@ -1,0 +1,28 @@
+name: desk_lamp
+display_name: Desk lamp
+caption: hops like a miniature movie studio mascot
+model: model.urdf
+spawn_z: 0.05
+friction: [0.95, 0.02, 0.002]
+joint_damping: 0.3
+default_steps: 250000
+camera_distance: 2.0
+actuators:
+  - joint: lower_arm_hinge
+    type: position
+    kp: 55.0
+    kv: 3.0
+    forcerange: [-24.0, 24.0]
+    ctrlrange: [-1.1, 1.1]
+  - joint: upper_arm_hinge
+    type: position
+    kp: 45.0
+    kv: 2.5
+    forcerange: [-20.0, 20.0]
+    ctrlrange: [-1.4, 1.4]
+  - joint: shade_hinge
+    type: position
+    kp: 30.0
+    kv: 1.8
+    forcerange: [-14.0, 14.0]
+    ctrlrange: [-1.4, 1.4]

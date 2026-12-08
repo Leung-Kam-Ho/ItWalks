@@ -1,0 +1,80 @@
+<?xml version="1.0"?>
+<robot name="laptop">
+  <material name="aluminum">
+    <color rgba="0.74 0.76 0.80 1.0"/>
+  </material>
+  <material name="dark_keys">
+    <color rgba="0.14 0.15 0.18 1.0"/>
+  </material>
+  <material name="screen_glow">
+    <color rgba="0.18 0.42 0.72 1.0"/>
+  </material>
+
+  <!-- Laptop Base (Chassis + Keyboard) -->
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="1.2"/>
+      <inertia ixx="0.012" ixy="0" ixz="0" iyy="0.008" iyz="0" izz="0.019"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.24 0.34 0.018"/>
+      </geometry>
+      <material name="aluminum"/>
+    </visual>
+    <visual>
+      <origin xyz="0.01 0 0.010" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.15 0.28 0.003"/>
+      </geometry>
+      <material name="dark_keys"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.24 0.34 0.018"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <!-- Hinged Display Lid -->
+  <link name="screen_link">
+    <inertial>
+      <origin xyz="0.12 0 0" rpy="0 0 0"/>
+      <mass value="0.75"/>
+      <inertia ixx="0.007" ixy="0" ixz="0" iyy="0.004" iyz="0" izz="0.011"/>
+    </inertial>
+    <visual>
+      <origin xyz="0.12 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.24 0.34 0.012"/>
+      </geometry>
+      <material name="aluminum"/>
+    </visual>
+    <visual>
+      <origin xyz="0.12 0 -0.007" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.21 0.31 0.002"/>
+      </geometry>
+      <material name="screen_glow"/>
+    </visual>
+    <collision>
+      <origin xyz="0.12 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.24 0.34 0.012"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <!-- Realistic rear lid hinge: opens from closed (0.15 rad) to flat-ish (2.7 rad) -->
+  <joint name="lid_hinge" type="revolute">
+    <parent link="base_link"/>
+    <child link="screen_link"/>
+    <origin xyz="-0.12 0 0.015" rpy="0 0 0"/>
+    <axis xyz="0 -1 0"/>
+    <limit lower="0.15" upper="2.70" effort="22.0" velocity="10.0"/>
+    <dynamics damping="0.4"/>
+  </joint>
+</robot>

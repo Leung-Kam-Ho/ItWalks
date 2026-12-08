@@ -1,0 +1,162 @@
+"""Object specification and auto-discovery registry for ItWalks."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import yaml
+
+
+@dataclass
+class ActuatorConfig:
+    """Configuration for a MuJoCo actuator attached to a URDF or MJCF joint."""
+
+    joint: str
+    type: Literal["position", "motor", "velocity"] = "position"
+    kp: float = 40.0
+    kv: float = 2.0
+    gear: float = 1.0
+    forcerange: tuple[float, float] = (-25.0, 25.0)
+    ctrlrange: tuple[float, float] | None = None
+
+
+@dataclass
+class ObjectSpec:
+    """Metadata and simulation configuration for a trainable non-walking object."""
+
+    name: str
+    display_name: str
+    caption: str
+    format: Literal["urdf", "mjcf"]
+    model_path: Path | None = None
+    model_xml: str | None = None
+    spawn_z: float = 0.5
+    actuators: list[ActuatorConfig] = field(default_factory=list)
+    friction: tuple[float, float, float] | None = None
+    joint_damping: float | None = None
+    default_steps: int = 250_000
+    frame_skip: int = 5
+    episode_steps: int = 500
+    ctrl_cost_weight: float = 0.001
+    lateral_cost_weight: float = 0.05
+    camera_distance: float = 2.6
+    camera_elevation: float = -22.0
+
+
+def get_objects_dir() -> Path:
+    """Locate the objects/ directory in the repo or via ITWALKS_OBJECTS_DIR."""
+    env_dir = os.environ.get("ITWALKS_OBJECTS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+
+    cwd_objects = Path.cwd() / "objects"
+    if cwd_objects.is_dir():
+        return cwd_objects
+
+    repo_objects = Path(__file__).resolve().parents[2] / "objects"
+    if repo_objects.is_dir():
+        return repo_objects
+
+    return cwd_objects
+
+
+def _parse_actuator(raw: dict) -> ActuatorConfig:
+    fr = raw.get("forcerange", [-25.0, 25.0])
+    cr = raw.get("ctrlrange")
+    return ActuatorConfig(
+        joint=str(raw["joint"]),
+        type=raw.get("type", "position"),
+        kp=float(raw.get("kp", 40.0)),
+        kv=float(raw.get("kv", 2.0)),
+        gear=float(raw.get("gear", 1.0)),
+        forcerange=(float(fr[0]), float(fr[1])),
+        ctrlrange=(float(cr[0]), float(cr[1])) if cr is not None else None,
+    )
+
+
+def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
+    """Load an ObjectSpec from an object directory containing object.yaml + model.{urdf,xml}."""
+    cfg_path = obj_dir / "object.yaml"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Missing object.yaml in {obj_dir}")
+
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    name = str(data.get("name", obj_dir.name))
+
+    model_file = data.get("model")
+    if model_file:
+        model_path = (obj_dir / model_file).resolve()
+    elif (obj_dir / "model.urdf").is_file():
+        model_path = (obj_dir / "model.urdf").resolve()
+    elif (obj_dir / "model.xml").is_file():
+        model_path = (obj_dir / "model.xml").resolve()
+    else:
+        raise FileNotFoundError(f"No model.urdf or model.xml found in {obj_dir}")
+
+    fmt: Literal["urdf", "mjcf"] = "urdf" if model_path.suffix.lower() == ".urdf" else "mjcf"
+    friction_raw = data.get("friction")
+    friction = (
+        (float(friction_raw[0]), float(friction_raw[1]), float(friction_raw[2]))
+        if friction_raw is not None
+        else None
+    )
+
+    actuators = [_parse_actuator(a) for a in data.get("actuators", [])]
+
+    return ObjectSpec(
+        name=name,
+        display_name=str(data.get("display_name", name.replace("_", " ").title())),
+        caption=str(data.get("caption", "trying its best to walk")),
+        format=fmt,
+        model_path=model_path,
+        spawn_z=float(data.get("spawn_z", 0.5)),
+        actuators=actuators,
+        friction=friction,
+        joint_damping=(
+            float(data["joint_damping"]) if data.get("joint_damping") is not None else None
+        ),
+        default_steps=int(data.get("default_steps", 250_000)),
+        frame_skip=int(data.get("frame_skip", 5)),
+        episode_steps=int(data.get("episode_steps", 500)),
+        ctrl_cost_weight=float(data.get("ctrl_cost_weight", 0.001)),
+        lateral_cost_weight=float(data.get("lateral_cost_weight", 0.05)),
+        camera_distance=float(data.get("camera_distance", 2.6)),
+        camera_elevation=float(data.get("camera_elevation", -22.0)),
+    )
+
+
+def list_objects(objects_dir: Path | None = None) -> list[ObjectSpec]:
+    """Return all registered objects sorted by name."""
+    root = objects_dir or get_objects_dir()
+    if not root.is_dir():
+        return []
+
+    specs: list[ObjectSpec] = []
+    for child in sorted(root.iterdir()):
+        if child.is_dir() and (child / "object.yaml").is_file():
+            specs.append(load_object_from_dir(child))
+    return specs
+
+
+def get_object_spec(name: str, objects_dir: Path | None = None) -> ObjectSpec:
+    """Resolve an object by directory name, or dynamically build `random_blob_<seed>`."""
+    root = objects_dir or get_objects_dir()
+    candidate = root / name
+    if candidate.is_dir() and (candidate / "object.yaml").is_file():
+        return load_object_from_dir(candidate)
+
+    if name.startswith("random_blob_"):
+        seed_str = name.removeprefix("random_blob_")
+        if seed_str.isdigit():
+            from itwalks.blob_generator import build_random_blob_spec
+
+            return build_random_blob_spec(seed=int(seed_str))
+
+    available = [s.name for s in list_objects(root)]
+    raise KeyError(
+        f"Unknown object '{name}'. Available objects: {', '.join(available)} "
+        f"(or any 'random_blob_<seed>' such as 'random_blob_4')."
+    )

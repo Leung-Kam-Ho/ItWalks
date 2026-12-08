@@ -1,0 +1,92 @@
+<mujoco model="office_chair">
+  <compiler angle="radian" autolimits="true"/>
+  <worldbody>
+    <!-- 5-Star Wheel Base -->
+    <body name="wheel_base" pos="0 0 0">
+      <geom name="hub" type="cylinder" pos="0 0 0.06" size="0.045 0.04"
+            rgba="0.22 0.24 0.28 1" mass="1.2"/>
+
+      <!-- 5 Legs + Passive Low-Friction Caster Balls -->
+      <geom name="leg_0" type="capsule" fromto="0 0 0.06 0.26 0 0.04" size="0.018"
+            rgba="0.25 0.27 0.31 1" mass="0.35"/>
+      <body name="caster_0" pos="0.26 0 0.028">
+        <joint name="caster_0_ball" type="ball" damping="0.005"/>
+        <geom name="wheel_0" type="sphere" size="0.028"
+              rgba="0.12 0.13 0.15 1" mass="0.15" friction="0.85 0.002 0.0005"/>
+      </body>
+
+      <geom name="leg_1" type="capsule" fromto="0 0 0.06 0.080 0.247 0.04" size="0.018"
+            rgba="0.25 0.27 0.31 1" mass="0.35"/>
+      <body name="caster_1" pos="0.080 0.247 0.028">
+        <joint name="caster_1_ball" type="ball" damping="0.005"/>
+        <geom name="wheel_1" type="sphere" size="0.028"
+              rgba="0.12 0.13 0.15 1" mass="0.15" friction="0.85 0.002 0.0005"/>
+      </body>
+
+      <geom name="leg_2" type="capsule" fromto="0 0 0.06 -0.210 0.153 0.04" size="0.018"
+            rgba="0.25 0.27 0.31 1" mass="0.35"/>
+      <body name="caster_2" pos="-0.210 0.153 0.028">
+        <joint name="caster_2_ball" type="ball" damping="0.005"/>
+        <geom name="wheel_2" type="sphere" size="0.028"
+              rgba="0.12 0.13 0.15 1" mass="0.15" friction="0.85 0.002 0.0005"/>
+      </body>
+
+      <geom name="leg_3" type="capsule" fromto="0 0 0.06 -0.210 -0.153 0.04" size="0.018"
+            rgba="0.25 0.27 0.31 1" mass="0.35"/>
+      <body name="caster_3" pos="-0.210 -0.153 0.028">
+        <joint name="caster_3_ball" type="ball" damping="0.005"/>
+        <geom name="wheel_3" type="sphere" size="0.028"
+              rgba="0.12 0.13 0.15 1" mass="0.15" friction="0.85 0.002 0.0005"/>
+      </body>
+
+      <geom name="leg_4" type="capsule" fromto="0 0 0.06 0.080 -0.247 0.04" size="0.018"
+            rgba="0.25 0.27 0.31 1" mass="0.35"/>
+      <body name="caster_4" pos="0.080 -0.247 0.028">
+        <joint name="caster_4_ball" type="ball" damping="0.005"/>
+        <geom name="wheel_4" type="sphere" size="0.028"
+              rgba="0.12 0.13 0.15 1" mass="0.15" friction="0.85 0.002 0.0005"/>
+      </body>
+
+      <!-- Actuated Pneumatic Gas-Lift Column -->
+      <body name="gas_lift" pos="0 0 0.24">
+        <joint name="lift_slide" type="slide" axis="0 0 1" range="-0.08 0.12" damping="6.0"/>
+        <geom name="piston" type="cylinder" pos="0 0 0" size="0.028 0.15"
+              rgba="0.58 0.62 0.68 1" mass="0.9"/>
+
+        <!-- Actuated Seat Swivel + Cushion + Armrests -->
+        <body name="seat_pan" pos="0 0 0.16">
+          <joint name="seat_swivel" type="hinge" axis="0 0 1" range="-2.5 2.5" damping="1.0"/>
+          <geom name="cushion" type="box" pos="0.02 0 0" size="0.22 0.22 0.038"
+                rgba="0.24 0.26 0.30 1" mass="2.6" friction="0.85 0.02 0.002"/>
+          <!-- Left & Right Armrests -->
+          <geom name="arm_post_l" type="box" pos="0 0.23 0.09" size="0.02 0.018 0.09"
+                rgba="0.18 0.20 0.24 1" mass="0.25"/>
+          <geom name="arm_pad_l" type="box" pos="0.02 0.23 0.19" size="0.14 0.032 0.016"
+                rgba="0.16 0.18 0.22 1" mass="0.25"/>
+          <geom name="arm_post_r" type="box" pos="0 -0.23 0.09" size="0.02 0.018 0.09"
+                rgba="0.18 0.20 0.24 1" mass="0.25"/>
+          <geom name="arm_pad_r" type="box" pos="0.02 -0.23 0.19" size="0.14 0.032 0.016"
+                rgba="0.16 0.18 0.22 1" mass="0.25"/>
+
+          <!-- Actuated Reclining Backrest -->
+          <body name="backrest" pos="-0.20 0 0.02">
+            <joint name="backrest_recline" type="hinge" axis="0 1 0" range="-0.75 0.35" damping="1.5"/>
+            <geom name="back_spine" type="box" pos="0 0 0.26" size="0.025 0.05 0.26"
+                  rgba="0.18 0.20 0.24 1" mass="0.6"/>
+            <geom name="back_pad" type="box" pos="0.02 0 0.34" size="0.032 0.21 0.24"
+                  rgba="0.28 0.30 0.35 1" mass="2.2" friction="0.85 0.02 0.002"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <position name="act_lift" joint="lift_slide" kp="450" kv="25"
+              ctrlrange="-0.08 0.12" forcerange="-180 180"/>
+    <position name="act_swivel" joint="seat_swivel" kp="70" kv="5"
+              ctrlrange="-2.5 2.5" forcerange="-55 55"/>
+    <position name="act_recline" joint="backrest_recline" kp="110" kv="8"
+              ctrlrange="-0.75 0.35" forcerange="-75 75"/>
+  </actuator>
+</mujoco>

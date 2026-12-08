@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "itwalks"
+version = "0.1.0"
+description = "Making non-walking objects walk (weirdly) using MuJoCo, URDF/MJCF, and CleanRL-style PPO."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+keywords = ["reinforcement-learning", "mujoco", "ppo", "cleanrl", "urdf", "locomotion", "robotics"]
+dependencies = [
+    "mujoco>=3.2.0",
+    "gymnasium>=1.0.0",
+    "torch>=2.2.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0.1",
+    "typer>=0.12.0",
+    "imageio>=2.34.0",
+    "imageio-ffmpeg>=0.5.1",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+itwalks = "itwalks.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/itwalks"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint.per-file-ignores]
+"src/itwalks/cli.py" = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

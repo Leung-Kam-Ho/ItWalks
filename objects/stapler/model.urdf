@@ -1,0 +1,73 @@
+<?xml version="1.0"?>
+<robot name="stapler">
+  <material name="stapler_red">
+    <color rgba="0.86 0.16 0.16 1.0"/>
+  </material>
+  <material name="stapler_black">
+    <color rgba="0.14 0.15 0.18 1.0"/>
+  </material>
+  <material name="steel">
+    <color rgba="0.72 0.75 0.78 1.0"/>
+  </material>
+
+  <!-- Weighted Bottom Base -->
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.42"/>
+      <inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0020" iyz="0" izz="0.0022"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.26 0.065 0.022"/>
+      </geometry>
+      <material name="stapler_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0.08 0 0.013" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.055 0.045 0.005"/>
+      </geometry>
+      <material name="steel"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.26 0.065 0.022"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <!-- Hinged Red Top Arm -->
+  <link name="top_arm">
+    <inertial>
+      <origin xyz="0.12 0 0.01" rpy="0 0 0"/>
+      <mass value="0.34"/>
+      <inertia ixx="0.0004" ixy="0" ixz="0" iyy="0.0018" iyz="0" izz="0.0019"/>
+    </inertial>
+    <visual>
+      <origin xyz="0.12 0 0.014" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.25 0.058 0.036"/>
+      </geometry>
+      <material name="stapler_red"/>
+    </visual>
+    <collision>
+      <origin xyz="0.12 0 0.014" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.25 0.058 0.036"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <!-- Rear Stapler Hinge -->
+  <joint name="stapler_hinge" type="revolute">
+    <parent link="base_link"/>
+    <child link="top_arm"/>
+    <origin xyz="-0.115 0 0.018" rpy="0 0 0"/>
+    <axis xyz="0 -1 0"/>
+    <limit lower="0.04" upper="1.85" effort="10.0" velocity="12.0"/>
+    <dynamics damping="0.15"/>
+  </joint>
+</robot>

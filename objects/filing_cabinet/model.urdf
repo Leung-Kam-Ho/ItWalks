@@ -1,0 +1,150 @@
+<?xml version="1.0"?>
+<robot name="filing_cabinet">
+  <material name="cabinet_body">
+    <color rgba="0.56 0.60 0.65 1.0"/>
+  </material>
+  <material name="drawer_face">
+    <color rgba="0.68 0.72 0.76 1.0"/>
+  </material>
+  <material name="handle_dark">
+    <color rgba="0.20 0.22 0.25 1.0"/>
+  </material>
+
+  <!-- Outer Cabinet Frame -->
+  <link name="cabinet_frame">
+    <inertial>
+      <origin xyz="-0.02 0 0" rpy="0 0 0"/>
+      <mass value="8.0"/>
+      <inertia ixx="0.65" ixy="0" ixz="0" iyy="0.72" iyz="0" izz="0.34"/>
+    </inertial>
+    <!-- Back panel -->
+    <visual>
+      <origin xyz="-0.22 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.03 0.42 0.86"/></geometry>
+      <material name="cabinet_body"/>
+    </visual>
+    <!-- Top panel -->
+    <visual>
+      <origin xyz="0 0 0.415" rpy="0 0 0"/>
+      <geometry><box size="0.46 0.42 0.03"/></geometry>
+      <material name="cabinet_body"/>
+    </visual>
+    <!-- Bottom panel -->
+    <visual>
+      <origin xyz="0 0 -0.415" rpy="0 0 0"/>
+      <geometry><box size="0.46 0.42 0.03"/></geometry>
+      <material name="cabinet_body"/>
+    </visual>
+    <!-- Left & Right side walls -->
+    <visual>
+      <origin xyz="0 0.195 0" rpy="0 0 0"/>
+      <geometry><box size="0.46 0.03 0.86"/></geometry>
+      <material name="cabinet_body"/>
+    </visual>
+    <visual>
+      <origin xyz="0 -0.195 0" rpy="0 0 0"/>
+      <geometry><box size="0.46 0.03 0.86"/></geometry>
+      <material name="cabinet_body"/>
+    </visual>
+    <collision>
+      <origin xyz="-0.02 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.42 0.42 0.86"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Bottom Drawer -->
+  <link name="drawer_bottom_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="3.2"/>
+      <inertia ixx="0.06" ixy="0" ixz="0" iyy="0.07" iyz="0" izz="0.08"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.38 0.35 0.22"/></geometry>
+      <material name="drawer_face"/>
+    </visual>
+    <visual>
+      <origin xyz="0.205 0 0.02" rpy="0 0 0"/>
+      <geometry><box size="0.03 0.12 0.025"/></geometry>
+      <material name="handle_dark"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.38 0.35 0.22"/></geometry>
+    </collision>
+  </link>
+
+  <joint name="drawer_bottom" type="prismatic">
+    <parent link="cabinet_frame"/>
+    <child link="drawer_bottom_link"/>
+    <origin xyz="0.05 0 -0.26" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="0.0" upper="0.36" effort="120.0" velocity="4.0"/>
+    <dynamics damping="4.0"/>
+  </joint>
+
+  <!-- Middle Drawer -->
+  <link name="drawer_mid_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="3.2"/>
+      <inertia ixx="0.06" ixy="0" ixz="0" iyy="0.07" iyz="0" izz="0.08"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.38 0.35 0.22"/></geometry>
+      <material name="drawer_face"/>
+    </visual>
+    <visual>
+      <origin xyz="0.205 0 0.02" rpy="0 0 0"/>
+      <geometry><box size="0.03 0.12 0.025"/></geometry>
+      <material name="handle_dark"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.38 0.35 0.22"/></geometry>
+    </collision>
+  </link>
+
+  <joint name="drawer_mid" type="prismatic">
+    <parent link="cabinet_frame"/>
+    <child link="drawer_mid_link"/>
+    <origin xyz="0.05 0 0.0" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="0.0" upper="0.36" effort="120.0" velocity="4.0"/>
+    <dynamics damping="4.0"/>
+  </joint>
+
+  <!-- Top Drawer -->
+  <link name="drawer_top_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="3.2"/>
+      <inertia ixx="0.06" ixy="0" ixz="0" iyy="0.07" iyz="0" izz="0.08"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.38 0.35 0.22"/></geometry>
+      <material name="drawer_face"/>
+    </visual>
+    <visual>
+      <origin xyz="0.205 0 0.02" rpy="0 0 0"/>
+      <geometry><box size="0.03 0.12 0.025"/></geometry>
+      <material name="handle_dark"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.38 0.35 0.22"/></geometry>
+    </collision>
+  </link>
+
+  <joint name="drawer_top" type="prismatic">
+    <parent link="cabinet_frame"/>
+    <child link="drawer_top_link"/>
+    <origin xyz="0.05 0 0.26" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="0.0" upper="0.36" effort="120.0" velocity="4.0"/>
+    <dynamics damping="4.0"/>
+  </joint>
+</robot>

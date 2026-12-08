@@ -1,0 +1,439 @@
+"""CleanRL-style single-file PyTorch PPO for continuous-control MuJoCo objects.
+
+Inspired by CleanRL's `ppo_continuous_action.py` (https://github.com/vwxyzjn/cleanrl):
+transparent, self-contained, beginner-friendly, and free of external tracking APIs.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import gymnasium as gym
+import numpy as np
+import torch
+from torch import nn
+from torch.distributions.normal import Normal
+
+from itwalks.env import ItWalksEnv
+from itwalks.registry import ObjectSpec, get_object_spec
+
+# ---------------------------------------------------------------------------
+# Online Observation & Reward Normalization (stored cleanly in checkpoints)
+# ---------------------------------------------------------------------------
+
+
+class RunningMeanStd:
+    """Welford online running mean and variance tracker (NumPy)."""
+
+    def __init__(self, shape: tuple[int, ...], epsilon: float = 1e-4) -> None:
+        self.mean = np.zeros(shape, dtype=np.float64)
+        self.var = np.ones(shape, dtype=np.float64)
+        self.count = float(epsilon)
+
+    def update(self, x: np.ndarray) -> None:
+        x = np.asarray(x, dtype=np.float64)
+        if x.ndim == 1:
+            x = x[None, :]
+        batch_mean = np.mean(x, axis=0)
+        batch_var = np.var(x, axis=0)
+        batch_count = x.shape[0]
+        self._update_from_moments(batch_mean, batch_var, batch_count)
+
+    def _update_from_moments(
+        self, batch_mean: np.ndarray, batch_var: np.ndarray, batch_count: int
+    ) -> None:
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+        new_mean = self.mean + delta * batch_count / tot_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        m2 = m_a + m_b + np.square(delta) * self.count * batch_count / tot_count
+        self.mean = new_mean
+        self.var = m2 / tot_count
+        self.count = tot_count
+
+    def normalize(self, x: np.ndarray, clip: float = 10.0) -> np.ndarray:
+        normed = (np.asarray(x, dtype=np.float64) - self.mean) / np.sqrt(self.var + 1e-8)
+        return np.clip(normed, -clip, clip).astype(np.float32)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "mean": self.mean.astype(np.float64),
+            "var": self.var.astype(np.float64),
+            "count": float(self.count),
+        }
+
+    @classmethod
+    def from_state_dict(cls, state: dict[str, Any]) -> RunningMeanStd:
+        mean = np.asarray(state["mean"], dtype=np.float64)
+        rms = cls(shape=mean.shape)
+        rms.mean = mean
+        rms.var = np.asarray(state["var"], dtype=np.float64)
+        rms.count = float(state["count"])
+        return rms
+
+
+# ---------------------------------------------------------------------------
+# CleanRL Continuous-Action Actor-Critic Network
+# ---------------------------------------------------------------------------
+
+
+def layer_init(layer: nn.Linear, std: float = np.sqrt(2.0), bias_const: float = 0.0) -> nn.Linear:
+    torch.nn.init.orthogonal_(layer.weight, std)
+    torch.nn.init.constant_(layer.bias, bias_const)
+    return layer
+
+
+class ActorCritic(nn.Module):
+    """Standard CleanRL Tanh MLP Actor-Critic with learnable log_std."""
+
+    def __init__(self, obs_dim: int, act_dim: int, hidden_dim: int = 128) -> None:
+        super().__init__()
+        self.critic = nn.Sequential(
+            layer_init(nn.Linear(obs_dim, hidden_dim)),
+            nn.Tanh(),
+            layer_init(nn.Linear(hidden_dim, hidden_dim)),
+            nn.Tanh(),
+            layer_init(nn.Linear(hidden_dim, 1), std=1.0),
+        )
+        self.actor_mean = nn.Sequential(
+            layer_init(nn.Linear(obs_dim, hidden_dim)),
+            nn.Tanh(),
+            layer_init(nn.Linear(hidden_dim, hidden_dim)),
+            nn.Tanh(),
+            layer_init(nn.Linear(hidden_dim, act_dim), std=0.01),
+        )
+        self.actor_logstd = nn.Parameter(torch.zeros(1, act_dim))
+
+    def get_value(self, x: torch.Tensor) -> torch.Tensor:
+        return self.critic(x)
+
+    def get_action_and_value(
+        self, x: torch.Tensor, action: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        action_mean = self.actor_mean(x)
+        action_logstd = self.actor_logstd.expand_as(action_mean)
+        action_std = torch.exp(torch.clamp(action_logstd, -5.0, 2.0))
+        probs = Normal(action_mean, action_std)
+        if action is None:
+            action = probs.sample()
+        return (
+            action,
+            probs.log_prob(action).sum(1),
+            probs.entropy().sum(1),
+            self.critic(x),
+        )
+
+    @torch.no_grad()
+    def get_deterministic_action(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.clamp(self.actor_mean(x), -1.0, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# PPO Hyperparameters & Training Loop
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PPOConfig:
+    total_timesteps: int = 250_000
+    num_envs: int = 8
+    num_steps: int = 256
+    learning_rate: float = 3e-4
+    anneal_lr: bool = True
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    num_minibatches: int = 32
+    update_epochs: int = 10
+    norm_adv: bool = True
+    clip_coef: float = 0.2
+    clip_vloss: bool = True
+    ent_coef: float = 0.005
+    vf_coef: float = 0.5
+    max_grad_norm: float = 0.5
+    hidden_dim: int = 128
+    seed: int = 42
+    device: str = "cpu"
+    checkpoint_dir: str = "checkpoints"
+
+
+def _make_env_fn(object_name: str, seed: int):
+    def _thunk() -> ItWalksEnv:
+        env = ItWalksEnv(object_name)
+        env.action_space.seed(seed)
+        return env
+
+    return _thunk
+
+
+def save_checkpoint(
+    path: Path,
+    agent: ActorCritic,
+    obs_rms: RunningMeanStd,
+    spec: ObjectSpec,
+    config: PPOConfig,
+    global_step: int,
+    mean_distance: float,
+    mean_return: float,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "object_name": spec.name,
+            "obs_dim": int(obs_rms.mean.shape[0]),
+            "act_dim": int(agent.actor_logstd.shape[1]),
+            "hidden_dim": config.hidden_dim,
+            "model_state_dict": agent.state_dict(),
+            "obs_rms": obs_rms.state_dict(),
+            "config": asdict(config),
+            "global_step": global_step,
+            "mean_distance": float(mean_distance),
+            "mean_return": float(mean_return),
+        },
+        path,
+    )
+
+
+def load_policy(
+    checkpoint_path: str | Path, device: str = "cpu"
+) -> tuple[ActorCritic, RunningMeanStd, dict[str, Any]]:
+    """Load a trained CleanRL PPO policy + observation normalizer from a .pt file."""
+    ckpt = torch.load(Path(checkpoint_path), map_location=device, weights_only=False)
+    agent = ActorCritic(
+        obs_dim=int(ckpt["obs_dim"]),
+        act_dim=int(ckpt["act_dim"]),
+        hidden_dim=int(ckpt.get("hidden_dim", 128)),
+    ).to(device)
+    agent.load_state_dict(ckpt["model_state_dict"])
+    agent.eval()
+    obs_rms = RunningMeanStd.from_state_dict(ckpt["obs_rms"])
+    return agent, obs_rms, ckpt
+
+
+def default_checkpoint_path(object_name: str, checkpoint_dir: str | Path = "checkpoints") -> Path:
+    """Return best.pt if it exists, otherwise latest.pt."""
+    base = Path(checkpoint_dir) / object_name
+    best = base / "best.pt"
+    if best.is_file():
+        return best
+    return base / "latest.pt"
+
+
+def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
+    """Train a CleanRL-style PPO policy for any registered ItWalks object."""
+    spec = get_object_spec(object_name)
+    cfg = config or PPOConfig(total_timesteps=spec.default_steps)
+
+    # Seed everything for reproducibility.
+    np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+    device = torch.device(cfg.device)
+
+    # Parallel vectorized environments (Sync for 1 env, Async multiprocessing for >=2 envs).
+    env_fns = [_make_env_fn(spec.name, cfg.seed + i) for i in range(cfg.num_envs)]
+    if cfg.num_envs == 1:
+        envs: gym.vector.VectorEnv = gym.vector.SyncVectorEnv(env_fns)
+    else:
+        envs = gym.vector.AsyncVectorEnv(env_fns)
+
+    obs_dim = int(envs.single_observation_space.shape[0])
+    act_dim = int(envs.single_action_space.shape[0])
+
+    batch_size = cfg.num_envs * cfg.num_steps
+    minibatch_size = max(1, batch_size // cfg.num_minibatches)
+    num_iterations = max(1, cfg.total_timesteps // batch_size)
+
+    agent = ActorCritic(obs_dim, act_dim, hidden_dim=cfg.hidden_dim).to(device)
+    optimizer = torch.optim.Adam(agent.parameters(), lr=cfg.learning_rate, eps=1e-5)
+
+    obs_rms = RunningMeanStd(shape=(obs_dim,))
+    ret_rms = RunningMeanStd(shape=())
+    discounted_returns = np.zeros(cfg.num_envs, dtype=np.float64)
+
+    # Rollout buffers
+    obs_buf = torch.zeros((cfg.num_steps, cfg.num_envs, obs_dim), device=device)
+    actions_buf = torch.zeros((cfg.num_steps, cfg.num_envs, act_dim), device=device)
+    logprobs_buf = torch.zeros((cfg.num_steps, cfg.num_envs), device=device)
+    rewards_buf = torch.zeros((cfg.num_steps, cfg.num_envs), device=device)
+    dones_buf = torch.zeros((cfg.num_steps, cfg.num_envs), device=device)
+    values_buf = torch.zeros((cfg.num_steps, cfg.num_envs), device=device)
+
+    # Episode tracking
+    ep_returns = np.zeros(cfg.num_envs, dtype=np.float64)
+    recent_returns: list[float] = []
+    recent_distances: list[float] = []
+    best_mean_distance = -float("inf")
+
+    save_dir = Path(cfg.checkpoint_dir) / spec.name
+    best_path = save_dir / "best.pt"
+    latest_path = save_dir / "latest.pt"
+
+    print(
+        f"[ItWalks CleanRL PPO] Training '{spec.display_name}' ({spec.name}) | "
+        f"obs_dim={obs_dim}, act_dim={act_dim}, envs={cfg.num_envs}, "
+        f"steps={cfg.total_timesteps:,}, iters={num_iterations}"
+    )
+
+    global_step = 0
+    start_time = time.time()
+
+    raw_obs, _ = envs.reset(seed=cfg.seed)
+    obs_rms.update(raw_obs)
+    next_obs = torch.tensor(obs_rms.normalize(raw_obs), dtype=torch.float32, device=device)
+    next_done = torch.zeros(cfg.num_envs, dtype=torch.float32, device=device)
+
+    try:
+        for iteration in range(1, num_iterations + 1):
+            if cfg.anneal_lr:
+                frac = 1.0 - (iteration - 1.0) / num_iterations
+                optimizer.param_groups[0]["lr"] = frac * cfg.learning_rate
+
+            # ---- 1. Collect rollout ----
+            for step in range(cfg.num_steps):
+                global_step += cfg.num_envs
+                obs_buf[step] = next_obs
+                dones_buf[step] = next_done
+
+                with torch.no_grad():
+                    action, logprob, _, value = agent.get_action_and_value(next_obs)
+                    values_buf[step] = value.flatten()
+                actions_buf[step] = action
+                logprobs_buf[step] = logprob
+
+                env_action = np.clip(action.cpu().numpy(), -1.0, 1.0)
+                raw_next_obs, raw_reward, terminations, truncations, infos = envs.step(env_action)
+                done_np = np.logical_or(terminations, truncations)
+
+                # Track raw episodic return & distance for logging.
+                ep_returns += raw_reward
+                if np.any(done_np):
+                    distances = infos.get("distance_x")
+                    for env_i in np.where(done_np)[0]:
+                        recent_returns.append(float(ep_returns[env_i]))
+                        ep_returns[env_i] = 0.0
+                        if distances is not None:
+                            recent_distances.append(float(distances[env_i]))
+
+                # Normalize observations & rewards (CleanRL continuous-control recipe).
+                obs_rms.update(raw_next_obs)
+                discounted_returns = discounted_returns * cfg.gamma + raw_reward
+                ret_rms.update(discounted_returns)
+                norm_reward = np.clip(
+                    raw_reward / np.sqrt(ret_rms.var + 1e-8), -10.0, 10.0
+                )
+                discounted_returns[done_np] = 0.0
+
+                rewards_buf[step] = torch.tensor(norm_reward, dtype=torch.float32, device=device)
+                next_obs = torch.tensor(
+                    obs_rms.normalize(raw_next_obs), dtype=torch.float32, device=device
+                )
+                next_done = torch.tensor(done_np, dtype=torch.float32, device=device)
+
+            # ---- 2. Compute GAE advantages ----
+            with torch.no_grad():
+                next_value = agent.get_value(next_obs).reshape(1, -1)
+                advantages = torch.zeros_like(rewards_buf, device=device)
+                lastgaelam = 0.0
+                for t in reversed(range(cfg.num_steps)):
+                    if t == cfg.num_steps - 1:
+                        nextnonterminal = 1.0 - next_done
+                        nextvalues = next_value
+                    else:
+                        nextnonterminal = 1.0 - dones_buf[t + 1]
+                        nextvalues = values_buf[t + 1]
+                    delta = (
+                        rewards_buf[t] + cfg.gamma * nextvalues * nextnonterminal - values_buf[t]
+                    )
+                    advantages[t] = lastgaelam = (
+                        delta + cfg.gamma * cfg.gae_lambda * nextnonterminal * lastgaelam
+                    )
+                returns = advantages + values_buf
+
+            # ---- 3. Flatten rollout batch & run PPO epochs ----
+            b_obs = obs_buf.reshape((-1, obs_dim))
+            b_logprobs = logprobs_buf.reshape(-1)
+            b_actions = actions_buf.reshape((-1, act_dim))
+            b_advantages = advantages.reshape(-1)
+            b_returns = returns.reshape(-1)
+            b_values = values_buf.reshape(-1)
+
+            b_inds = np.arange(batch_size)
+            for _ in range(cfg.update_epochs):
+                np.random.shuffle(b_inds)
+                for start in range(0, batch_size, minibatch_size):
+                    mb_inds = b_inds[start : start + minibatch_size]
+
+                    _, newlogprob, entropy, newvalue = agent.get_action_and_value(
+                        b_obs[mb_inds], b_actions[mb_inds]
+                    )
+                    logratio = newlogprob - b_logprobs[mb_inds]
+                    ratio = logratio.exp()
+
+                    mb_advantages = b_advantages[mb_inds]
+                    if cfg.norm_adv:
+                        mb_advantages = (mb_advantages - mb_advantages.mean()) / (
+                            mb_advantages.std() + 1e-8
+                        )
+
+                    # Policy clipped surrogate loss
+                    pg_loss1 = -mb_advantages * ratio
+                    pg_loss2 = -mb_advantages * torch.clamp(
+                        ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef
+                    )
+                    pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+
+                    # Value loss (optionally clipped)
+                    newvalue = newvalue.view(-1)
+                    if cfg.clip_vloss:
+                        v_loss_unclipped = (newvalue - b_returns[mb_inds]) ** 2
+                        v_clipped = b_values[mb_inds] + torch.clamp(
+                            newvalue - b_values[mb_inds], -cfg.clip_coef, cfg.clip_coef
+                        )
+                        v_loss_clipped = (v_clipped - b_returns[mb_inds]) ** 2
+                        v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
+                    else:
+                        v_loss = 0.5 * ((newvalue - b_returns[mb_inds]) ** 2).mean()
+
+                    entropy_loss = entropy.mean()
+                    loss = pg_loss - cfg.ent_coef * entropy_loss + cfg.vf_coef * v_loss
+
+                    optimizer.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(agent.parameters(), cfg.max_grad_norm)
+                    optimizer.step()
+
+            # ---- 4. Log progress & checkpoint ----
+            elapsed = max(1e-6, time.time() - start_time)
+            sps = int(global_step / elapsed)
+            mean_ret = float(np.mean(recent_returns[-20:])) if recent_returns else 0.0
+            mean_dist = float(np.mean(recent_distances[-20:])) if recent_distances else 0.0
+
+            if recent_distances and mean_dist > best_mean_distance:
+                best_mean_distance = mean_dist
+                save_checkpoint(
+                    best_path, agent, obs_rms, spec, cfg, global_step, mean_dist, mean_ret
+                )
+
+            if iteration == 1 or iteration % max(1, num_iterations // 20) == 0 or iteration == num_iterations:
+                print(
+                    f"  iter {iteration:4d}/{num_iterations} | "
+                    f"step {global_step:7,d} | sps {sps:5d} | "
+                    f"dist {mean_dist:+6.2f}m | best {best_mean_distance:+6.2f}m | "
+                    f"ret {mean_ret:+7.1f}"
+                )
+
+        save_checkpoint(
+            latest_path, agent, obs_rms, spec, cfg, global_step, mean_dist, mean_ret
+        )
+        if not best_path.is_file():
+            save_checkpoint(
+                best_path, agent, obs_rms, spec, cfg, global_step, mean_dist, mean_ret
+            )
+    finally:
+        envs.close()
+
+    print(f"[ItWalks] Saved checkpoints to {save_dir}/ (best: {best_mean_distance:+.2f}m)")
+    return best_path
