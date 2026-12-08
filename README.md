@@ -6,7 +6,7 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
 
 ![ItWalks Multi-Object Race Arena](assets/race.png)
 
-| 3D Printer (Trained) | Laptop (Trained) | Office Chair |
+| 3D Printer | Laptop | Office Chair |
 | :---: | :---: | :---: |
 | ![3D Printer](assets/3d_printer.png) | ![Laptop](assets/laptop.png) | ![Office Chair](assets/office_chair.png) |
 
@@ -159,8 +159,8 @@ Render an offscreen MP4 video of a single object walking with optional caption o
 | `--width INT` | `1280` | Video width in pixels |
 | `--height INT` | `720` | Video height in pixels |
 | `--title TEXT` | `None` | Optional top title banner text |
-| `--caption TEXT` | object's caption | Optional custom bottom caption (`\n` supported for two lines) |
-| `--no-overlay` | `False` | Disable all text banners, badges, and captions (raw MuJoCo video) |
+| `--caption TEXT` | `None` | Optional custom bottom caption (`\n` supported for two lines) |
+| `--no-overlay` | `False` | Disable the distance label and all text overlays (raw MuJoCo video) |
 | `--random` | `False` | Render a physics preview with sinusoidal motions (no checkpoint required) |
 | `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
 | `--seed INT` | `0` | Environment reset seed |
@@ -177,9 +177,9 @@ Pit multiple objects side-by-side in one combined MuJoCo race arena, print final
 | `--chaotic` | `False` | Disable per-lane collision isolation so racers can bump into each other |
 | `--width INT` | `1280` | Video width in pixels |
 | `--height INT` | `720` | Video height in pixels |
-| `--title TEXT` | `"Making non-walking objects walk (weirdly)"` | Top banner title text |
-| `--subtitle TEXT` | `"Trained with reinforcement learning.\nEach object can only use its own hinges, drawers and motors."` | Bottom caption text |
-| `--no-overlay` | `False` | Disable title banner, bottom caption, and top-right standings HUD |
+| `--title TEXT` | `None` | Optional top banner title text |
+| `--subtitle TEXT` | `None` | Optional bottom caption text |
+| `--no-overlay` | `False` | Disable distance standings HUD and all text overlays |
 | `--allow-untrained` | `False` | Preview objects that don't have checkpoints yet using sinusoidal test motions |
 | `--stochastic` | `False` | Sample actions from each policy's learned distribution instead of deterministic mean |
 

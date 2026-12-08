@@ -43,11 +43,8 @@ def run_race(
     chaotic: bool = False,
     width: int = 1280,
     height: int = 720,
-    title: str | None = "Making non-walking objects walk (weirdly)",
-    subtitle: str | None = (
-        "Trained with reinforcement learning.\n"
-        "Each object can only use its own hinges, drawers and motors."
-    ),
+    title: str | None = None,
+    subtitle: str | None = None,
     show_overlay: bool = True,
     allow_untrained: bool = False,
     stochastic: bool = False,

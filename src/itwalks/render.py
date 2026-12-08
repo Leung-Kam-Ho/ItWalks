@@ -184,10 +184,6 @@ def render_object_video(
     env = ItWalksEnv(spec, render_mode="rgb_array", render_width=width, render_height=height)
     obs, info = env.reset(seed=seed)
 
-    effective_caption = (
-        caption if caption is not None else f"{spec.display_name}\n{spec.caption}"
-    )
-
     frames_written = 0
     final_dist = 0.0
     try:
@@ -207,12 +203,11 @@ def render_object_video(
                 frame = env.render()
                 if frame is not None:
                     if show_overlay:
-                        mode_tag = "PREVIEW" if random_policy else f"{final_dist:+.2f}m"
                         frame = draw_video_overlay(
                             frame,
                             title=title,
-                            caption=effective_caption,
-                            badge=f"{spec.display_name}  {mode_tag}",
+                            caption=caption,
+                            badge=f"{final_dist:+.2f}m",
                         )
                     writer.append_data(frame)
                     frames_written += 1

@@ -155,13 +155,8 @@ def race_cmd(
     chaotic: bool = typer.Option(False, "--chaotic", help="Allow racers to collide with each other!"),
     width: int = typer.Option(1280, help="Video width in pixels."),
     height: int = typer.Option(720, help="Video height in pixels."),
-    title: str = typer.Option(
-        "Making non-walking objects walk (weirdly)", help="Top banner title."
-    ),
-    subtitle: str = typer.Option(
-        "Trained with reinforcement learning.\nEach object can only use its own hinges, drawers and motors.",
-        help="Bottom caption text.",
-    ),
+    title: str | None = typer.Option(None, help="Optional top banner title."),
+    subtitle: str | None = typer.Option(None, help="Optional bottom caption text."),
     no_overlay: bool = typer.Option(False, "--no-overlay", help="Disable title, caption, and leaderboard HUD."),
     allow_untrained: bool = typer.Option(
         False, "--allow-untrained", help="Allow previewing objects that haven't been trained yet."

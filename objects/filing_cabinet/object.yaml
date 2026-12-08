@@ -3,26 +3,26 @@ display_name: Filing cabinet
 caption: slams its drawers to scoot forward
 model: model.urdf
 spawn_z: 0.46
-friction: [0.65, 0.02, 0.002]
-joint_damping: 4.0
-default_steps: 250000
+friction: [0.55, 0.02, 0.002]
+joint_damping: 2.2
+default_steps: 300000
 camera_distance: 2.6
 actuators:
   - joint: drawer_bottom
     type: position
-    kp: 320.0
-    kv: 18.0
-    forcerange: [-140.0, 140.0]
+    kp: 380.0
+    kv: 12.0
+    forcerange: [-160.0, 160.0]
     ctrlrange: [0.0, 0.36]
   - joint: drawer_mid
     type: position
-    kp: 320.0
-    kv: 18.0
-    forcerange: [-140.0, 140.0]
+    kp: 380.0
+    kv: 12.0
+    forcerange: [-160.0, 160.0]
     ctrlrange: [0.0, 0.36]
   - joint: drawer_top
     type: position
-    kp: 320.0
-    kv: 18.0
-    forcerange: [-140.0, 140.0]
+    kp: 380.0
+    kv: 12.0
+    forcerange: [-160.0, 160.0]
     ctrlrange: [0.0, 0.36]
