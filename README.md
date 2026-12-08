@@ -4,6 +4,12 @@
 
 Every object spawns on a free-floating 6-DoF root joint and can **only actuate its own realistic hinges, drawers, and motors**. There is no "stay upright" termination—tipping over, hopping, flapping, drawer-slamming, and throwing yourself across the floor are all fair game.
 
+![ItWalks Multi-Object Race Arena](assets/race.png)
+
+| 3D Printer (Trained) | Laptop (Trained) | Office Chair |
+| :---: | :---: | :---: |
+| ![3D Printer](assets/3d_printer.png) | ![Laptop](assets/laptop.png) | ![Office Chair](assets/office_chair.png) |
+
 ---
 
 ## Highlights
