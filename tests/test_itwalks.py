@@ -104,7 +104,21 @@ def test_cleanrl_ppo_smoke_train_and_reload(tmp_path: Path) -> None:
     ckpt_path = train_ppo("laptop", config=cfg)
     assert ckpt_path.is_file()
 
-    agent, obs_rms, meta = load_policy(ckpt_path)
+    # Verify --resume reloads weights & obs normalizer cleanly.
+    resume_cfg = PPOConfig(
+        total_timesteps=128,
+        num_envs=1,
+        num_steps=128,
+        num_minibatches=4,
+        update_epochs=1,
+        seed=8,
+        checkpoint_dir=str(tmp_path),
+        resume=True,
+    )
+    resumed_path = train_ppo("laptop", config=resume_cfg)
+    assert resumed_path.is_file()
+
+    agent, obs_rms, meta = load_policy(resumed_path)
     assert meta["object_name"] == "laptop"
 
     env = ItWalksEnv("laptop")

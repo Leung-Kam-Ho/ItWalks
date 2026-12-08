@@ -106,7 +106,7 @@ class ActorCritic(nn.Module):
             nn.Tanh(),
             layer_init(nn.Linear(hidden_dim, act_dim), std=0.01),
         )
-        self.actor_logstd = nn.Parameter(torch.zeros(1, act_dim))
+        self.actor_logstd = nn.Parameter(torch.full((1, act_dim), -0.5))
 
     def get_value(self, x: torch.Tensor) -> torch.Tensor:
         return self.critic(x)
@@ -151,13 +151,14 @@ class PPOConfig:
     norm_adv: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
-    ent_coef: float = 0.005
+    ent_coef: float = 0.001
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     hidden_dim: int = 128
     seed: int = 42
     device: str = "cpu"
     checkpoint_dir: str = "checkpoints"
+    resume: bool = False
 
 
 def _make_env_fn(object_name: str, seed: int):
@@ -213,6 +214,25 @@ def load_policy(
     return agent, obs_rms, ckpt
 
 
+def select_policy_action(
+    agent: ActorCritic,
+    obs_rms: RunningMeanStd,
+    obs: np.ndarray,
+    stochastic: bool = False,
+) -> np.ndarray:
+    """Run policy inference on a single observation (supports legacy checkpoints cleanly)."""
+    expected_dim = int(obs_rms.mean.shape[0])
+    if obs.shape[-1] == expected_dim + 4:
+        # Backward compatibility for checkpoints trained before the 4-dim phase clock.
+        obs = obs[:-4]
+    norm_obs = torch.tensor(obs_rms.normalize(obs), dtype=torch.float32).unsqueeze(0)
+    with torch.no_grad():
+        if stochastic:
+            action, _, _, _ = agent.get_action_and_value(norm_obs)
+            return np.clip(action.squeeze(0).cpu().numpy(), -1.0, 1.0).astype(np.float32)
+        return agent.get_deterministic_action(norm_obs).squeeze(0).cpu().numpy().astype(np.float32)
+
+
 def default_checkpoint_path(object_name: str, checkpoint_dir: str | Path = "checkpoints") -> Path:
     """Return best.pt if it exists, otherwise latest.pt."""
     base = Path(checkpoint_dir) / object_name
@@ -246,10 +266,30 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     minibatch_size = max(1, batch_size // cfg.num_minibatches)
     num_iterations = max(1, cfg.total_timesteps // batch_size)
 
-    agent = ActorCritic(obs_dim, act_dim, hidden_dim=cfg.hidden_dim).to(device)
-    optimizer = torch.optim.Adam(agent.parameters(), lr=cfg.learning_rate, eps=1e-5)
+    save_dir = Path(cfg.checkpoint_dir) / spec.name
+    best_path = save_dir / "best.pt"
+    latest_path = save_dir / "latest.pt"
 
-    obs_rms = RunningMeanStd(shape=(obs_dim,))
+    resumed_from: Path | None = None
+    best_mean_distance = -float("inf")
+    if cfg.resume:
+        ckpt_path = default_checkpoint_path(spec.name, cfg.checkpoint_dir)
+        if not ckpt_path.is_file():
+            envs.close()
+            raise FileNotFoundError(
+                f"Cannot resume: no checkpoint found at {ckpt_path}. "
+                f"Run without --resume first."
+            )
+        agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device=str(device))
+        agent.train()
+        cfg.hidden_dim = int(ckpt_meta.get("hidden_dim", cfg.hidden_dim))
+        best_mean_distance = float(ckpt_meta.get("mean_distance", -float("inf")))
+        resumed_from = ckpt_path
+    else:
+        agent = ActorCritic(obs_dim, act_dim, hidden_dim=cfg.hidden_dim).to(device)
+        obs_rms = RunningMeanStd(shape=(obs_dim,))
+
+    optimizer = torch.optim.Adam(agent.parameters(), lr=cfg.learning_rate, eps=1e-5)
     ret_rms = RunningMeanStd(shape=())
     discounted_returns = np.zeros(cfg.num_envs, dtype=np.float64)
 
@@ -265,16 +305,12 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     ep_returns = np.zeros(cfg.num_envs, dtype=np.float64)
     recent_returns: list[float] = []
     recent_distances: list[float] = []
-    best_mean_distance = -float("inf")
 
-    save_dir = Path(cfg.checkpoint_dir) / spec.name
-    best_path = save_dir / "best.pt"
-    latest_path = save_dir / "latest.pt"
-
+    resume_note = f", resumed={resumed_from}" if resumed_from is not None else ""
     print(
         f"[ItWalks CleanRL PPO] Training '{spec.display_name}' ({spec.name}) | "
         f"obs_dim={obs_dim}, act_dim={act_dim}, envs={cfg.num_envs}, "
-        f"steps={cfg.total_timesteps:,}, iters={num_iterations}"
+        f"steps={cfg.total_timesteps:,}, iters={num_iterations}{resume_note}"
     )
 
     global_step = 0

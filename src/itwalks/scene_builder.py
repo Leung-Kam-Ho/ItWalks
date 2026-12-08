@@ -274,6 +274,20 @@ def compute_object_observation(
     j_pos = data.qpos[obj_slice.joint_qpos_adrs]
     j_vel = data.qvel[obj_slice.joint_qvel_adrs]
 
+    # Multi-frequency phase clock (1.0 Hz & 2.5 Hz) lets deterministic policies
+    # sustain rhythmic shaking, rocking, and hopping gaits instead of getting stuck
+    # at a static fixed point or relying on Gaussian exploration noise to oscillate.
+    t = float(data.time)
+    phase_clock = np.array(
+        [
+            np.sin(2.0 * np.pi * 1.0 * t),
+            np.cos(2.0 * np.pi * 1.0 * t),
+            np.sin(2.0 * np.pi * 2.5 * t),
+            np.cos(2.0 * np.pi * 2.5 * t),
+        ],
+        dtype=np.float64,
+    )
+
     obs = np.concatenate(
         [
             np.array([z, local_y], dtype=np.float64),
@@ -284,6 +298,7 @@ def compute_object_observation(
             j_pos,
             np.clip(j_vel, -20.0, 20.0),
             prev_action.astype(np.float64),
+            phase_clock,
         ]
     )
     return obs.astype(np.float32)

@@ -52,10 +52,15 @@ def train_cmd(
     envs: int = typer.Option(8, min=1, help="Number of parallel MuJoCo environments."),
     rollout_steps: int = typer.Option(256, min=16, help="Rollout steps per env per PPO iteration."),
     lr: float = typer.Option(3e-4, help="Initial Adam learning rate."),
+    gamma: float = typer.Option(0.99, help="Discount factor for future rewards."),
+    ent_coef: float = typer.Option(0.001, help="Entropy bonus coefficient for exploration."),
     hidden_dim: int = typer.Option(128, help="MLP hidden width for actor & critic."),
     seed: int = typer.Option(42, help="Random seed."),
     device: str = typer.Option("cpu", help="PyTorch device ('cpu', 'mps', or 'cuda')."),
     checkpoint_dir: str = typer.Option("checkpoints", help="Where to save .pt checkpoints."),
+    resume: bool = typer.Option(
+        False, "--resume", help="Continue fine-tuning from existing best.pt/latest.pt checkpoint."
+    ),
 ) -> None:
     """Train an object to walk using CleanRL-style PPO."""
     from itwalks.registry import get_object_spec
@@ -66,10 +71,13 @@ def train_cmd(
         num_envs=envs,
         num_steps=rollout_steps,
         learning_rate=lr,
+        gamma=gamma,
+        ent_coef=ent_coef,
         hidden_dim=hidden_dim,
         seed=seed,
         device=device,
         checkpoint_dir=checkpoint_dir,
+        resume=resume,
     )
     train_ppo(object_name, config=cfg)
 
@@ -81,6 +89,9 @@ def eval_cmd(
     checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
     steps: int = typer.Option(1000, help="Number of control steps to play."),
     random: bool = typer.Option(False, "--random", help="Preview with smooth sinusoidal test motions."),
+    stochastic: bool = typer.Option(
+        False, "--stochastic", help="Sample actions from policy std instead of deterministic mean."
+    ),
     seed: int = typer.Option(0, help="Reset seed."),
 ) -> None:
     """Watch a trained object live in the interactive 3D MuJoCo viewer."""
@@ -90,6 +101,7 @@ def eval_cmd(
         checkpoint_dir=checkpoint_dir,
         steps=steps,
         random_policy=random,
+        stochastic=stochastic,
         seed=seed,
     )
 
@@ -107,6 +119,9 @@ def render_cmd(
     caption: str | None = typer.Option(None, help="Optional custom bottom caption."),
     no_overlay: bool = typer.Option(False, "--no-overlay", help="Disable all text overlays."),
     random: bool = typer.Option(False, "--random", help="Render physics preview without a trained checkpoint."),
+    stochastic: bool = typer.Option(
+        False, "--stochastic", help="Sample actions from policy std instead of deterministic mean."
+    ),
     seed: int = typer.Option(0, help="Reset seed."),
 ) -> None:
     """Render an MP4 video of a single object walking."""
@@ -123,6 +138,7 @@ def render_cmd(
         caption=caption,
         show_overlay=not no_overlay,
         random_policy=random,
+        stochastic=stochastic,
         seed=seed,
     )
 
@@ -150,6 +166,9 @@ def race_cmd(
     allow_untrained: bool = typer.Option(
         False, "--allow-untrained", help="Allow previewing objects that haven't been trained yet."
     ),
+    stochastic: bool = typer.Option(
+        False, "--stochastic", help="Sample actions from policy std instead of deterministic mean."
+    ),
 ) -> None:
     """Pit multiple trained objects against each other in one MuJoCo race arena."""
     run_race(
@@ -165,6 +184,7 @@ def race_cmd(
         subtitle=subtitle,
         show_overlay=not no_overlay,
         allow_untrained=allow_untrained,
+        stochastic=stochastic,
     )
 
 

@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import os
 import platform
+import sys
+import sysconfig
 import time
 from pathlib import Path
 
 import imageio.v2 as imageio
 import numpy as np
-import torch
 from PIL import Image, ImageDraw, ImageFont
 
 from itwalks.env import ItWalksEnv
-from itwalks.ppo import default_checkpoint_path, load_policy
+from itwalks.ppo import default_checkpoint_path, load_policy, select_policy_action
 from itwalks.registry import get_object_spec
 
 
@@ -156,6 +158,7 @@ def render_object_video(
     caption: str | None = None,
     show_overlay: bool = True,
     random_policy: bool = False,
+    stochastic: bool = False,
     seed: int = 0,
 ) -> Path:
     """Roll out a single object and save an MP4 video with optional caption overlays."""
@@ -191,8 +194,7 @@ def render_object_video(
         with imageio.get_writer(out, fps=fps, codec="libx264", quality=8) as writer:
             for step in range(steps):
                 if agent is not None and obs_rms is not None:
-                    norm_obs = torch.tensor(obs_rms.normalize(obs), dtype=torch.float32).unsqueeze(0)
-                    action = agent.get_deterministic_action(norm_obs).squeeze(0).numpy()
+                    action = select_policy_action(agent, obs_rms, obs, stochastic=stochastic)
                 else:
                     # Smooth sinusoidal test motion for untrained physics preview.
                     t = step * env.dt
@@ -227,15 +229,46 @@ def render_object_video(
     return out
 
 
+def _ensure_mjpython_on_macos() -> None:
+    """On macOS, transparently re-exec under `mjpython` with Python's LIBDIR set.
+
+    Fixes both MuJoCo's macOS Cocoa main-thread requirement and `uv` standalone Python's
+    `@rpath/libpython*.dylib` loading inside `MuJoCo_(mjpython).app`.
+    """
+    if platform.system() != "Darwin":
+        return
+    import mujoco.viewer
+
+    if getattr(mujoco.viewer, "_MJPYTHON", None) is not None:
+        return
+    if os.environ.get("ITWALKS_IN_MJPYTHON") == "1":
+        return
+
+    mjpython_bin = Path(sys.executable).parent / "mjpython"
+    if not mjpython_bin.is_file():
+        return
+
+    env = os.environ.copy()
+    env["ITWALKS_IN_MJPYTHON"] = "1"
+    libdir = sysconfig.get_config_var("LIBDIR")
+    if libdir:
+        existing = env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
+        env["DYLD_FALLBACK_LIBRARY_PATH"] = f"{libdir}:{existing}" if existing else libdir
+
+    os.execve(str(mjpython_bin), [str(mjpython_bin), "-m", "itwalks.cli", *sys.argv[1:]], env)
+
+
 def evaluate_interactive(
     object_name: str,
     checkpoint_path: str | Path | None = None,
     checkpoint_dir: str | Path = "checkpoints",
     steps: int = 1000,
     random_policy: bool = False,
+    stochastic: bool = False,
     seed: int = 0,
 ) -> None:
     """Open the live interactive MuJoCo 3D viewer to watch a policy in real time."""
+    _ensure_mjpython_on_macos()
     import mujoco.viewer
 
     spec = get_object_spec(object_name)
@@ -268,8 +301,7 @@ def evaluate_interactive(
                     break
                 t0 = time.time()
                 if agent is not None and obs_rms is not None:
-                    norm_obs = torch.tensor(obs_rms.normalize(obs), dtype=torch.float32).unsqueeze(0)
-                    action = agent.get_deterministic_action(norm_obs).squeeze(0).numpy()
+                    action = select_policy_action(agent, obs_rms, obs, stochastic=stochastic)
                 else:
                     t = step * env.dt
                     phases = np.arange(env.act_dim, dtype=np.float32) * 1.1

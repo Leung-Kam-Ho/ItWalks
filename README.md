@@ -61,9 +61,7 @@ Checkpoints are saved locally as plain PyTorch `.pt` files in `checkpoints/<obje
 
 ```bash
 # Live interactive 3D MuJoCo viewer (orbit, zoom, Space to pause, Ctrl+right-click to drag)
-# On macOS, MuJoCo's interactive GUI viewer requires `mjpython`:
-uv run mjpython -m itwalks.cli eval office_chair --random
-# On Linux / Windows:
+# Works directly on macOS (auto-launches via mjpython), Linux, and Windows:
 uv run itwalks eval office_chair --random
 
 # Or export a quick MP4 preview without opening a GUI window:
@@ -73,9 +71,6 @@ uv run itwalks render office_chair --random --steps 200
 **During training** — `itwalks train` runs headless across parallel CPU workers for speed (~4,000+ steps/sec) and continuously saves `checkpoints/<object>/best.pt` whenever mean distance improves. You can peek at the latest best policy live in a **second terminal** at any time without stopping training:
 
 ```bash
-# macOS:
-uv run mjpython -m itwalks.cli eval laptop
-# Linux / Windows:
 uv run itwalks eval laptop
 ```
 
@@ -95,6 +90,113 @@ uv run itwalks race 3d_printer office_chair filing_cabinet laptop desk_lamp stap
 
 Add `--chaotic` to turn off lane collision isolation and let them crash into each other!
 Add `--allow-untrained` to preview the full race arena before training every object.
+
+---
+
+## CLI Reference
+
+Run `uv run itwalks --help` or `uv run itwalks <command> --help` at any time.
+
+### `itwalks list`
+List all registered objects, their format (`urdf` / `mjcf`), training status, and captions.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory where trained checkpoints are stored |
+
+### `itwalks train <object_name>`
+Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-style PPO.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--steps INT` | object's `default_steps` | Total environment timesteps to train (e.g. `200000`, `1000000`) |
+| `--envs INT` | `8` | Number of parallel MuJoCo environments (`min=1`) |
+| `--rollout-steps INT` | `256` | Rollout steps collected per environment before each PPO update (`min=16`) |
+| `--lr FLOAT` | `3e-4` | Initial Adam learning rate (linearly annealed to `0` over the run) |
+| `--gamma FLOAT` | `0.99` | Discount factor for future rewards (try `0.995` for longer multi-step rocking) |
+| `--ent-coef FLOAT` | `0.001` | Entropy bonus coefficient for exploration (higher = wilder exploration) |
+| `--hidden-dim INT` | `128` | Hidden layer width for the 2-layer Tanh actor & critic MLPs |
+| `--seed INT` | `42` | Random seed for NumPy, PyTorch, and environments |
+| `--device TEXT` | `cpu` | PyTorch device: `cpu`, `mps`, or `cuda` (`cpu` is typically fastest for small MLPs) |
+| `--checkpoint-dir TEXT` | `checkpoints` | Directory where `best.pt` and `latest.pt` are saved |
+| `--resume` | `False` | Continue fine-tuning from the existing `best.pt` / `latest.pt` checkpoint instead of starting fresh |
+
+**Training tips to push performance further:**
+- **Keep PPO updates frequent when scaling `--envs`**: `batch_size = envs × rollout_steps`. If you double `--envs` to `16`, pair it with `--rollout-steps 128` and increase `--steps` (e.g. `1000000`) so the policy gets plenty of gradient updates before LR annealing finishes.
+- **Continue training with `--resume`**:
+  ```bash
+  uv run itwalks train laptop --steps 1000000 --envs 16 --rollout-steps 128 --resume
+  ```
+- **Try multiple seeds & wider MLPs**: Different `--seed` values often discover completely different gaits, and `--hidden-dim 256` helps multi-joint objects (`office_chair`, `desk_lamp`, `random_blob_*`).
+
+### `itwalks eval <object_name>`
+Watch an object live in the interactive 3D MuJoCo viewer (automatically uses `mjpython` on macOS).
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+| `--steps INT` | `1000` | Number of control steps to play before exiting |
+| `--random` | `False` | Preview physics using smooth sinusoidal test motions (no checkpoint required) |
+| `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
+| `--seed INT` | `0` | Environment reset seed |
+
+### `itwalks render <object_name>`
+Render an offscreen MP4 video of a single object walking with optional caption overlays.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--out PATH` | `renders/<object>.mp4` | Output MP4 file path |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+| `--steps INT` | `400` | Duration in control steps (`50` steps = `1` second at `50` fps) |
+| `--width INT` | `1280` | Video width in pixels |
+| `--height INT` | `720` | Video height in pixels |
+| `--title TEXT` | `None` | Optional top title banner text |
+| `--caption TEXT` | object's caption | Optional custom bottom caption (`\n` supported for two lines) |
+| `--no-overlay` | `False` | Disable all text banners, badges, and captions (raw MuJoCo video) |
+| `--random` | `False` | Render a physics preview with sinusoidal motions (no checkpoint required) |
+| `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
+| `--seed INT` | `0` | Environment reset seed |
+
+### `itwalks race <object_1> <object_2> [...]`
+Pit multiple objects side-by-side in one combined MuJoCo race arena, print final standings, and export an MP4.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--out PATH` | `renders/race.mp4` | Output race MP4 file path |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to load each racer's `best.pt` / `latest.pt` |
+| `--steps INT` | `500` | Race duration in control steps (`50` steps = `1` second at `50` fps) |
+| `--lane-spacing FLOAT` | `1.6` | Distance in meters between adjacent starting lanes |
+| `--chaotic` | `False` | Disable per-lane collision isolation so racers can bump into each other |
+| `--width INT` | `1280` | Video width in pixels |
+| `--height INT` | `720` | Video height in pixels |
+| `--title TEXT` | `"Making non-walking objects walk (weirdly)"` | Top banner title text |
+| `--subtitle TEXT` | `"Trained with reinforcement learning.\nEach object can only use its own hinges, drawers and motors."` | Bottom caption text |
+| `--no-overlay` | `False` | Disable title banner, bottom caption, and top-right standings HUD |
+| `--allow-untrained` | `False` | Preview objects that don't have checkpoints yet using sinusoidal test motions |
+| `--stochastic` | `False` | Sample actions from each policy's learned distribution instead of deterministic mean |
+
+### `itwalks generate-blob`
+Generate a deterministic procedural articulated creature (`random_blob_<seed>`).
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--seed INT` | `4` | Deterministic seed (creates `random_blob_<seed>`) |
+| `--save / --no-save` | `--save` | Save `model.xml` + `object.yaml` into `objects/random_blob_<seed>/` |
+
+### `itwalks import-urdf <urdf_path>`
+Import any standard `.urdf` file into `objects/<name>/` with an auto-generated `object.yaml`.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--name, -n TEXT` | *(required)* | Folder & object name to create under `objects/` |
+
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ITWALKS_OBJECTS_DIR` | `./objects` | Override the directory scanned for custom/built-in object folders |
 
 ---
 

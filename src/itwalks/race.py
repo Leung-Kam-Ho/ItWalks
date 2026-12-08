@@ -8,9 +8,14 @@ from pathlib import Path
 import imageio.v2 as imageio
 import mujoco
 import numpy as np
-import torch
 
-from itwalks.ppo import ActorCritic, RunningMeanStd, default_checkpoint_path, load_policy
+from itwalks.ppo import (
+    ActorCritic,
+    RunningMeanStd,
+    default_checkpoint_path,
+    load_policy,
+    select_policy_action,
+)
 from itwalks.registry import get_object_spec
 from itwalks.render import draw_video_overlay
 from itwalks.scene_builder import (
@@ -45,6 +50,7 @@ def run_race(
     ),
     show_overlay: bool = True,
     allow_untrained: bool = False,
+    stochastic: bool = False,
 ) -> list[RaceResult]:
     """Run multiple objects side-by-side in one MuJoCo race arena and optionally export MP4."""
     specs = [get_object_spec(name) for name in object_names]
@@ -99,8 +105,7 @@ def run_race(
             for idx, (obj_slice, (agent, rms)) in enumerate(zip(slices, policies)):
                 obs = compute_object_observation(model, data, obj_slice, prev_actions[idx])
                 if agent is not None and rms is not None:
-                    norm_obs = torch.tensor(rms.normalize(obs), dtype=torch.float32).unsqueeze(0)
-                    action = agent.get_deterministic_action(norm_obs).squeeze(0).numpy()
+                    action = select_policy_action(agent, rms, obs, stochastic=stochastic)
                 else:
                     t = step * dt_ctrl
                     phases = np.arange(len(obj_slice.actuator_ids), dtype=np.float32) * 1.2 + idx
