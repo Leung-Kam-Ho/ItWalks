@@ -108,8 +108,12 @@ def _attach_object_to_arena(
             # Preserve intentionally non-colliding visual geoms (contype == 0 and conaffinity == 0).
             if geom.contype == 0 and geom.conaffinity == 0:
                 continue
-            geom.contype = bit
-            geom.conaffinity = 1 | bit
+            if spec.self_collision:
+                geom.contype = bit
+                geom.conaffinity = 1 | bit
+            else:
+                geom.contype = 0
+                geom.conaffinity = 1
 
     # Create a free-floating root wrapper body at (0, lane_y, spawn_z).
     root_body_name = f"{prefix}root_body"

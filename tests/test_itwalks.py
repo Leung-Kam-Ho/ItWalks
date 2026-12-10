@@ -90,6 +90,54 @@ def test_urdf_importer_scaffolds_runnable_object(tmp_path: Path) -> None:
         env.close()
 
 
+def test_urdf_continuous_joint_without_limits_compiles(tmp_path: Path) -> None:
+    urdf_path = tmp_path / "spinner.urdf"
+    urdf_path.write_text(
+        """<?xml version="1.0"?>
+<robot name="spinner">
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.2 0.2 0.1"/></geometry></collision>
+  </link>
+  <link name="wheel">
+    <inertial><mass value="0.2"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><cylinder radius="0.05" length="0.04"/></geometry></collision>
+  </link>
+  <joint name="spin_joint" type="continuous">
+    <parent link="base"/>
+    <child link="wheel"/>
+    <origin xyz="0 0.12 0"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+    scaffold_urdf_object(urdf_path, name="spinner", objects_dir=tmp_path)
+    spec = get_object_spec("spinner", objects_dir=tmp_path)
+    assert spec.actuators[0].type == "velocity"
+
+    # Also verify a position actuator with ctrlrange=None on an unlimited joint falls back safely.
+    spec.actuators[0].type = "position"
+    spec.actuators[0].ctrlrange = None
+    spec.self_collision = False
+    spec.joint_armature = 0.05
+    env = ItWalksEnv(spec)
+    try:
+        obs, _ = env.reset(seed=0)
+        # Armature applied to non-free joint and self-collision disabled on object geoms.
+        assert np.allclose(env.model.dof_armature[6:], 0.05)
+        for gid in range(env.model.ngeom):
+            bname = mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_BODY, env.model.geom_bodyid[gid])
+            if bname != "world" and (env.model.geom_contype[gid] or env.model.geom_conaffinity[gid]):
+                assert env.model.geom_contype[gid] == 0
+                assert env.model.geom_conaffinity[gid] == 1
+        obs, reward, _, _, _ = env.step(np.array([0.5], dtype=np.float32))
+        assert np.all(np.isfinite(obs)) and np.isfinite(reward)
+    finally:
+        env.close()
+
+
 def test_cleanrl_ppo_smoke_train_and_reload(tmp_path: Path) -> None:
     cfg = PPOConfig(
         total_timesteps=256,

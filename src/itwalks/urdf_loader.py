@@ -88,36 +88,65 @@ def _apply_actuators_and_physics(
     if not actuators_to_add and spec.format == "urdf" and urdf_joints:
         for jname, info in urdf_joints.items():
             effort = max(5.0, float(info["effort"]))
-            ctrlrange = (
-                (info["lower"], info["upper"])
-                if info["lower"] is not None and info["upper"] is not None
-                else (-1.5, 1.5)
-            )
-            actuators_to_add.append(
-                ActuatorConfig(
-                    joint=jname,
-                    type="position",
-                    kp=40.0 if info["type"] == "revolute" else 80.0,
-                    kv=2.0 if info["type"] == "revolute" else 4.0,
-                    forcerange=(-effort, effort),
-                    ctrlrange=ctrlrange,
+            if info["type"] == "continuous":
+                actuators_to_add.append(
+                    ActuatorConfig(
+                        joint=jname,
+                        type="velocity",
+                        kv=4.0,
+                        forcerange=(-effort, effort),
+                        ctrlrange=(-10.0, 10.0),
+                    )
                 )
-            )
+            else:
+                ctrlrange = (
+                    (info["lower"], info["upper"])
+                    if info["lower"] is not None and info["upper"] is not None
+                    else (-1.5, 1.5)
+                )
+                actuators_to_add.append(
+                    ActuatorConfig(
+                        joint=jname,
+                        type="position",
+                        kp=40.0 if info["type"] == "revolute" else 80.0,
+                        kv=2.0 if info["type"] == "revolute" else 4.0,
+                        forcerange=(-effort, effort),
+                        ctrlrange=ctrlrange,
+                    )
+                )
 
     joint_by_name = {j.name: j for j in mj_spec.joints}
 
     for j in mj_spec.joints:
-        if spec.joint_damping is not None and j.type != mujoco.mjtJoint.mjJNT_FREE:
+        if j.type == mujoco.mjtJoint.mjJNT_FREE:
+            continue
+        if spec.joint_damping is not None:
             damping_arr = np.asarray(j.damping)
             if np.all(damping_arr == 0.0):
                 if damping_arr.ndim == 0:
                     j.damping = spec.joint_damping
                 else:
                     j.damping[:] = spec.joint_damping
+        if spec.joint_armature is not None:
+            armature_arr = np.asarray(j.armature)
+            if np.all(armature_arr == 0.0):
+                if armature_arr.ndim == 0:
+                    j.armature = spec.joint_armature
+                else:
+                    j.armature[:] = spec.joint_armature
 
     if spec.friction is not None:
         for geom in mj_spec.geoms:
             geom.friction[:] = spec.friction
+
+    # Disable internal link-to-link self-collisions if requested (keeps floor contact:
+    # arena floor has contype=1, conaffinity=0, so contype=0 / conaffinity=1 hits only the floor).
+    if not spec.self_collision:
+        for geom in mj_spec.geoms:
+            if geom.contype == 0 and geom.conaffinity == 0:
+                continue
+            geom.contype = 0
+            geom.conaffinity = 1
 
     # For URDFs with both <visual> (non-colliding) and <collision> geoms, hide collision
     # proxy boxes in MuJoCo geom group 3 so they never z-fight with crisp visual geometry.
@@ -147,7 +176,11 @@ def _apply_actuators_and_physics(
         act.forcerange[:] = [act_cfg.forcerange[0], act_cfg.forcerange[1]]
 
         ctrlrange = act_cfg.ctrlrange
-        if ctrlrange is None and jnt.limited:
+        if (
+            ctrlrange is None
+            and jnt.limited != mujoco.mjtLimited.mjLIMITED_FALSE
+            and float(jnt.range[0]) < float(jnt.range[1])
+        ):
             ctrlrange = (float(jnt.range[0]), float(jnt.range[1]))
 
         if act_cfg.type == "position":
@@ -228,15 +261,24 @@ def scaffold_urdf_object(urdf_path: Path, name: str, objects_dir: Path) -> Path:
     actuators = []
     for jname, info in joints.items():
         effort = max(5.0, float(info["effort"]))
-        entry: dict = {
-            "joint": jname,
-            "type": "position",
-            "kp": 40.0 if info["type"] == "revolute" else 80.0,
-            "kv": 2.0 if info["type"] == "revolute" else 4.0,
-            "forcerange": [-effort, effort],
-        }
-        if info["lower"] is not None and info["upper"] is not None:
-            entry["ctrlrange"] = [info["lower"], info["upper"]]
+        if info["type"] == "continuous":
+            entry: dict = {
+                "joint": jname,
+                "type": "velocity",
+                "kv": 4.0,
+                "forcerange": [-effort, effort],
+                "ctrlrange": [-10.0, 10.0],
+            }
+        else:
+            entry = {
+                "joint": jname,
+                "type": "position",
+                "kp": 40.0 if info["type"] == "revolute" else 80.0,
+                "kv": 2.0 if info["type"] == "revolute" else 4.0,
+                "forcerange": [-effort, effort],
+            }
+            if info["lower"] is not None and info["upper"] is not None:
+                entry["ctrlrange"] = [info["lower"], info["upper"]]
         actuators.append(entry)
 
     config = {

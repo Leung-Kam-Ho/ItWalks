@@ -24,3 +24,5 @@ renders/
 .DS_Store
 .vscode/
 .idea/
+
+objects/
