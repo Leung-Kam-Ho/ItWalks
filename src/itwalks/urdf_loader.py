@@ -153,9 +153,65 @@ def _extract_urdf_joint_info(urdf_text: str) -> dict[str, dict]:
             "type": jtype,
             "lower": lower,
             "upper": upper,
-            "effort": effort,
+            "effort": effort if np.isfinite(effort) and effort > 0 else 5.0,
         }
     return joints
+
+
+def _actuator_defaults(info: dict) -> dict:
+    effort = info["effort"]
+    # Reach the effort limit at a position error of 0.35 rad (or m for sliders).
+    kp = effort / 0.35
+    defaults = {"forcerange": [-effort, effort], "kv": 0.05 * kp}
+    if info["type"] == "continuous":
+        return dict(defaults, type="velocity", ctrlrange=[-10.0, 10.0])
+    if info["lower"] is not None and info["upper"] is not None:
+        defaults["ctrlrange"] = [info["lower"], info["upper"]]
+    return dict(defaults, type="position", kp=kp)
+
+
+def _geom_bottom(model: mujoco.MjModel, data: mujoco.MjData, i: int) -> float:
+    """Lowest world Z of a URDF collision shape in its current orientation."""
+    z = data.geom_xpos[i, 2]
+    vertical = data.geom_xmat[i, 6:9]
+    size = model.geom_size[i]
+    kind = model.geom_type[i]
+    if kind == mujoco.mjtGeom.mjGEOM_MESH:
+        mesh = model.geom_dataid[i]
+        start = model.mesh_vertadr[mesh]
+        vertices = model.mesh_vert[start : start + model.mesh_vertnum[mesh]]
+        return z + np.min(vertices @ vertical)
+    if kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+        return z - size[0] * np.linalg.norm(vertical[:2]) - size[1] * abs(vertical[2])
+    if kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+        return z - size[0] - size[1] * abs(vertical[2])
+    if kind == mujoco.mjtGeom.mjGEOM_SPHERE:
+        return z - size[0]
+    return z - np.abs(vertical) @ size  # box
+
+
+def _measure_urdf(path: Path) -> dict:
+    """Inspect the source next to its mesh assets before copying the URDF."""
+    spec = ObjectSpec(
+        name=path.stem, display_name=path.stem, caption="", format="urdf", model_path=path
+    )
+    model = load_object_mjspec(spec).compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    bottoms = [
+        _geom_bottom(model, data, i)
+        for i in range(model.ngeom)
+        if model.geom_contype[i] or model.geom_conaffinity[i]
+    ]
+    # YAML has one armature and damping for all joints. Use mean inertia at
+    # rest: the lightest joint alone can underdamp coupled models like Poppy.
+    inertia = float(np.mean(model.dof_M0)) if model.nv else 0.0
+    return {
+        "spawn_z": float(0.01 - min(bottoms)) if bottoms else 0.45,
+        "camera_distance": max(0.6, 3 * model.stat.extent),
+        "joint_armature": 0.1 * inertia,
+        "joint_damping": 2 * inertia,
+    }
 
 
 def _apply_actuators_and_physics(
@@ -170,33 +226,7 @@ def _apply_actuators_and_physics(
     actuators_to_add: list[ActuatorConfig] = list(spec.actuators)
     if not actuators_to_add and spec.format == "urdf" and urdf_joints:
         for jname, info in urdf_joints.items():
-            effort = max(5.0, float(info["effort"]))
-            if info["type"] == "continuous":
-                actuators_to_add.append(
-                    ActuatorConfig(
-                        joint=jname,
-                        type="velocity",
-                        kv=4.0,
-                        forcerange=(-effort, effort),
-                        ctrlrange=(-10.0, 10.0),
-                    )
-                )
-            else:
-                ctrlrange = (
-                    (info["lower"], info["upper"])
-                    if info["lower"] is not None and info["upper"] is not None
-                    else (-1.5, 1.5)
-                )
-                actuators_to_add.append(
-                    ActuatorConfig(
-                        joint=jname,
-                        type="position",
-                        kp=40.0 if info["type"] == "revolute" else 80.0,
-                        kv=2.0 if info["type"] == "revolute" else 4.0,
-                        forcerange=(-effort, effort),
-                        ctrlrange=ctrlrange,
-                    )
-                )
+            actuators_to_add.append(ActuatorConfig(joint=jname, **_actuator_defaults(info)))
 
     joint_by_name = {j.name: j for j in mj_spec.joints}
 
@@ -339,6 +369,7 @@ def scaffold_urdf_object(urdf_path: Path, name: str, objects_dir: Path) -> Path:
     if not urdf_path.is_file():
         raise FileNotFoundError(f"URDF file not found: {urdf_path}")
 
+    measurements = _measure_urdf(urdf_path)
     dest_dir = objects_dir / name
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_urdf = dest_dir / "model.urdf"
@@ -347,41 +378,17 @@ def scaffold_urdf_object(urdf_path: Path, name: str, objects_dir: Path) -> Path:
     urdf_text = dest_urdf.read_text(encoding="utf-8")
     joints = _extract_urdf_joint_info(urdf_text)
 
-    actuators = []
-    for jname, info in joints.items():
-        effort = max(5.0, float(info["effort"]))
-        if info["type"] == "continuous":
-            entry: dict = {
-                "joint": jname,
-                "type": "velocity",
-                "kv": 4.0,
-                "forcerange": [-effort, effort],
-                "ctrlrange": [-10.0, 10.0],
-            }
-        else:
-            entry = {
-                "joint": jname,
-                "type": "position",
-                "kp": 40.0 if info["type"] == "revolute" else 80.0,
-                "kv": 2.0 if info["type"] == "revolute" else 4.0,
-                "forcerange": [-effort, effort],
-            }
-            if info["lower"] is not None and info["upper"] is not None:
-                entry["ctrlrange"] = [info["lower"], info["upper"]]
-        actuators.append(entry)
+    actuators = [{"joint": jname, **_actuator_defaults(info)} for jname, info in joints.items()]
 
     config = {
         "name": name,
         "display_name": name.replace("_", " ").title(),
         "caption": "imported from URDF and learning to walk",
         "model": "model.urdf",
-        "spawn_z": 0.45,
+        **measurements,
         "friction": [0.9, 0.02, 0.002],
-        "joint_damping": 0.5,
-        "joint_armature": 0.05,
         "self_collision": False,
         "default_steps": 250000,
-        "camera_distance": 2.4,
         "actuators": actuators,
     }
     (dest_dir / "object.yaml").write_text(

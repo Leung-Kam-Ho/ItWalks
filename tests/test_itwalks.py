@@ -15,7 +15,7 @@ from itwalks.ppo import PPOConfig, load_policy, train_ppo
 from itwalks.registry import get_object_spec, list_objects
 from itwalks.render import draw_video_overlay
 from itwalks.scene_builder import build_race_model, compute_object_observation
-from itwalks.urdf_loader import scaffold_urdf_object
+from itwalks.urdf_loader import load_object_mjspec, scaffold_urdf_object
 
 ALL_OBJECT_NAMES = [
     "3d_printer",
@@ -89,6 +89,97 @@ def test_urdf_importer_scaffolds_runnable_object(tmp_path: Path) -> None:
     try:
         obs, _ = env.reset(seed=1)
         assert np.all(np.isfinite(obs))
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("size, effort", [(0.02, 0.2), (1.0, 35.0)])
+def test_import_uses_urdf_effort_and_model_scale(tmp_path: Path, size: float, effort: float) -> None:
+    source = tmp_path / "arm.urdf"
+    source.write_text(
+        f"""<robot name="arm">
+  <link name="base">
+    <collision><geometry><sphere radius="{size}"/></geometry></collision>
+    <visual><origin xyz="0 0 -2"/><geometry><sphere radius="0.01"/></geometry></visual>
+  </link>
+  <link name="tip">
+    <collision><geometry><box size="{size} {size} {2 * size}"/></geometry></collision>
+  </link>
+  <joint name="elbow" type="revolute">
+    <parent link="base"/><child link="tip"/>
+    <origin xyz="0 0 {-2 * size}" rpy="0 1.5707963267948966 0"/>
+    <axis xyz="1 0 0"/><limit lower="-1" upper="1" effort="{effort}" velocity="1"/>
+  </joint>
+</robot>""",
+        encoding="utf-8",
+    )
+    scaffold_urdf_object(source, "arm", tmp_path)
+    spec = get_object_spec("arm", objects_dir=tmp_path)
+    actuator = spec.actuators[0]
+    assert actuator.forcerange == pytest.approx((-effort, effort))
+    assert actuator.kp == pytest.approx(effort / 0.35)
+    assert actuator.kv == pytest.approx(0.05 * actuator.kp)
+    # The rotated tip extends another half-width down. Ignore the lower visual.
+    assert spec.spawn_z == pytest.approx(2.5 * size + 0.01)
+    assert spec.joint_armature is not None and spec.joint_armature > 0
+    env = ItWalksEnv(spec)
+    try:
+        env.reset(seed=0)
+        assert env.model.actuator_forcerange[0] == pytest.approx((-effort, effort))
+        obs, _, _, _, info = env.step(np.ones(1, dtype=np.float32))
+        assert not info.get("unstable", False)
+        assert np.all(np.isfinite(obs))
+    finally:
+        env.close()
+
+    # A hand-written config with no actuators uses the same URDF defaults.
+    spec.actuators.clear()
+    armature = spec.joint_armature
+    spec.joint_armature = None
+    model = load_object_mjspec(spec).compile()
+    assert model.actuator_forcerange[0] == pytest.approx((-effort, effort))
+    assert model.actuator_gainprm[0, 0] == pytest.approx(actuator.kp)
+    assert spec.camera_distance == pytest.approx(max(0.6, 3 * model.stat.extent))
+    assert armature < model.dof_M0[0]
+
+
+@pytest.mark.parametrize(
+    "shape, pitch, depth",
+    [
+        ('<capsule radius="0.1" length="0.4"/>', 0.0, 0.3),
+        ('<capsule radius="0.1" length="0.4"/>', np.pi / 3, 0.2),
+        ('<cylinder radius="0.1" length="0.4"/>', 0.0, 0.2),
+        ('<sphere radius="0.1"/>', 0.0, 0.1),
+    ],
+)
+def test_import_primitive_floor_clearance(
+    tmp_path: Path, shape: str, pitch: float, depth: float
+) -> None:
+    source = tmp_path / "solid.urdf"
+    source.write_text(
+        f'<robot name="solid"><link name="base"><collision><origin rpy="0 {pitch} 0"/>'
+        f'<geometry>{shape}'
+        '</geometry></collision></link></robot>',
+        encoding="utf-8",
+    )
+    scaffold_urdf_object(source, "solid", tmp_path)
+    spec = get_object_spec("solid", objects_dir=tmp_path)
+    assert spec.spawn_z == pytest.approx(depth + 0.01)
+
+
+@pytest.mark.parametrize("seed", [0, 7])
+def test_import_poppy_stays_stable_at_full_actuation(tmp_path: Path, seed: int) -> None:
+    source = Path("objects/poppy/model.urdf").resolve()
+    scaffold_urdf_object(source, "imported", tmp_path)
+    spec = get_object_spec("imported", objects_dir=tmp_path)
+    # The importer copies the URDF only. Resolve the original relative mesh paths.
+    spec.model_path = source
+    env = ItWalksEnv(spec)
+    try:
+        env.reset(seed=seed)
+        for step in range(100):
+            _, _, _, _, info = env.step(np.full(env.act_dim, (-1.0) ** step))
+            assert not info.get("unstable", False)
     finally:
         env.close()
 
