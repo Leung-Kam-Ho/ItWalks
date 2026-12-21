@@ -344,7 +344,9 @@ def _apply_actuators_and_physics(
             if damping_arr.ndim == 0:
                 j.damping = max(float(damping_arr), spec.joint_damping)
             else:
-                j.damping[:] = np.maximum(damping_arr, spec.joint_damping)
+                # MuJoCo 4.x exposes polynomial joint damping [linear, quadratic, cubic];
+                # only floor the linear viscous term so nonlinear v^2/v^3 terms stay 0.
+                j.damping[0] = max(float(damping_arr[0]), spec.joint_damping)
         if spec.joint_armature is not None:
             armature_arr = np.asarray(j.armature)
             if armature_arr.ndim == 0:

@@ -1732,8 +1732,11 @@ def test_import_lightweight_crawler_stability_guard_and_tiny_urdf_damping(tmp_pa
     mujoco.set_mju_user_warning(warnings_seen.append)
     env = ItWalksEnv(spec)
     try:
-        # Tiny URDF <dynamics damping="0.001"/> must NOT prevent spec.joint_damping from applying.
+        # Tiny URDF <dynamics damping="0.001"/> must NOT prevent spec.joint_damping from applying,
+        # and polynomial quadratic/cubic damping terms must stay 0 in MuJoCo 4.x.
         assert np.allclose(env.model.dof_damping[env.obj_slice.joint_qvel_adrs], spec.joint_damping)
+        if hasattr(env.model, "dof_dampingpoly"):
+            assert np.all(env.model.dof_dampingpoly == 0.0)
         assert np.allclose(env.model.dof_armature[env.obj_slice.joint_qvel_adrs], spec.joint_armature)
 
         # 1. 600 steps of harsh 50 Hz (-1)^step bang-bang actuation.
@@ -1755,6 +1758,33 @@ def test_import_lightweight_crawler_stability_guard_and_tiny_urdf_damping(tmp_pa
             assert np.isfinite(rew)
 
         assert not warnings_seen, f"Unexpected MuJoCo warnings: {warnings_seen}"
+    finally:
+        env.close()
+        mujoco.set_mju_user_warning(None)
+
+
+@pytest.mark.parametrize("object_name", ["laptop", "stapler", "desk_lamp", "poppy", "filing_cabinet"])
+def test_builtin_urdf_joint_damping_only_sets_linear_term(object_name: str) -> None:
+    """spec.joint_damping sets only linear damping (never MuJoCo 4.x quadratic/cubic damping)."""
+    warnings_seen: list[str] = []
+    mujoco.set_mju_user_warning(warnings_seen.append)
+    env = ItWalksEnv(object_name)
+    try:
+        if hasattr(env.model, "dof_dampingpoly"):
+            assert np.all(env.model.dof_dampingpoly == 0.0)
+        rng = np.random.default_rng(0)
+        env.reset(seed=0)
+        for step in range(400):
+            act = (
+                np.full(env.act_dim, (-1.0) ** step, dtype=np.float32)
+                if step < 200
+                else rng.uniform(-1.0, 1.0, size=env.act_dim).astype(np.float32)
+            )
+            obs, rew, _, _, info = env.step(act)
+            assert not info.get("unstable", False)
+            assert np.all(np.isfinite(obs))
+            assert np.isfinite(rew)
+        assert not warnings_seen, f"Unexpected MuJoCo warnings on {object_name}: {warnings_seen}"
     finally:
         env.close()
         mujoco.set_mju_user_warning(None)
