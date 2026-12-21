@@ -1605,7 +1605,7 @@ def test_default_reward_penalizes_action_rate_jitter(tmp_path: Path) -> None:
         assert rew_smooth - rew_jitter == pytest.approx(0.1, abs=1e-6)
 
         # Default upright_reward_weight rewards staying upright (+1) over sideways (0) or inverted (-1).
-        assert get_object_spec("laptop").upright_reward_weight == pytest.approx(0.25)
+        assert get_object_spec("laptop").upright_reward_weight == pytest.approx(0.10)
         rew_upright, _ = default_reward(
             RewardContext(
                 action=np.array([0.0], dtype=np.float32),
