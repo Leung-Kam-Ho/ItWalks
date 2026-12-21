@@ -17,6 +17,36 @@ _MUJOCO_STL_MAX_FACES = 200_000
 _BINARY_STL_DTYPE = np.dtype(
     [("normal", "<f4", (3,)), ("vertices", "<f4", (3, 3)), ("attr", "<u2")]
 )
+_ACTUATABLE_URDF_JOINT_TYPES = frozenset({"revolute", "continuous", "prismatic"})
+_INTERNAL_JOINT_TYPES = frozenset(
+    {
+        int(mujoco.mjtJoint.mjJNT_HINGE),
+        int(mujoco.mjtJoint.mjJNT_SLIDE),
+    }
+)
+
+
+def _round_decimal(value: float, digits: int = 4) -> float:
+    """Round a scalar to fixed decimal places as a plain float, normalizing -0.0."""
+    rounded = round(float(value), digits)
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _round_sig(value: float, digits: int = 4) -> float:
+    """Round a scalar to significant digits as a plain float, preserving 0.0."""
+    val = float(value)
+    if val == 0.0:
+        return 0.0
+    rounded = float(f"{val:.{digits}g}")
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _round_gain(value: float, digits: int = 4) -> float:
+    """Round actuator gains to fixed decimals, falling back to sig figs for tiny non-zero values."""
+    rounded = _round_decimal(value, digits)
+    if rounded == 0.0 and value != 0.0:
+        return _round_sig(value, digits)
+    return rounded
 
 
 def _parse_ascii_stl_vertices(raw: bytes) -> np.ndarray | None:
@@ -137,13 +167,13 @@ def _prepare_urdf_xml(urdf_text: str) -> str:
 
 
 def _extract_urdf_joint_info(urdf_text: str) -> dict[str, dict]:
-    """Parse joint types and limits from a URDF string."""
+    """Parse actuatable 1-DOF joint types and limits from a URDF string."""
     root = ET.fromstring(urdf_text)
     joints: dict[str, dict] = {}
     for jnt in root.findall("joint"):
         jname = jnt.attrib.get("name")
         jtype = jnt.attrib.get("type", "fixed")
-        if not jname or jtype == "fixed":
+        if not jname or jtype not in _ACTUATABLE_URDF_JOINT_TYPES:
             continue
         limit = jnt.find("limit")
         lower = float(limit.attrib["lower"]) if (limit is not None and "lower" in limit.attrib) else None
@@ -159,15 +189,15 @@ def _extract_urdf_joint_info(urdf_text: str) -> dict[str, dict]:
 
 
 def _actuator_defaults(info: dict) -> dict:
-    effort = info["effort"]
+    effort = float(info["effort"])
     # Reach the effort limit at a position error of 0.35 rad (or m for sliders).
     kp = effort / 0.35
-    defaults = {"forcerange": [-effort, effort], "kv": 0.05 * kp}
+    defaults = {"forcerange": [-effort, effort], "kv": _round_gain(0.05 * kp)}
     if info["type"] == "continuous":
         return dict(defaults, type="velocity", ctrlrange=[-10.0, 10.0])
     if info["lower"] is not None and info["upper"] is not None:
-        defaults["ctrlrange"] = [info["lower"], info["upper"]]
-    return dict(defaults, type="position", kp=kp)
+        defaults["ctrlrange"] = [float(info["lower"]), float(info["upper"])]
+    return dict(defaults, type="position", kp=_round_gain(kp))
 
 
 def _geom_bottom(model: mujoco.MjModel, data: mujoco.MjData, i: int) -> float:
@@ -204,13 +234,21 @@ def _measure_urdf(path: Path) -> dict:
         if model.geom_contype[i] or model.geom_conaffinity[i]
     ]
     # YAML has one armature and damping for all joints. Use mean inertia at
-    # rest: the lightest joint alone can underdamp coupled models like Poppy.
-    inertia = float(np.mean(model.dof_M0)) if model.nv else 0.0
+    # rest across internal hinge/slide DOFs (excluding free/ball DOFs): the
+    # lightest joint alone can underdamp coupled models like Poppy.
+    internal_dofs = [
+        int(model.jnt_dofadr[jid])
+        for jid in range(model.njnt)
+        if int(model.jnt_type[jid]) in _INTERNAL_JOINT_TYPES
+    ]
+    inertia = float(np.mean(model.dof_M0[internal_dofs])) if internal_dofs else 0.0
+    spawn_z = float(0.01 - min(bottoms)) if bottoms else 0.45
+    camera_distance = max(0.6, 3.0 * float(model.stat.extent))
     return {
-        "spawn_z": float(0.01 - min(bottoms)) if bottoms else 0.45,
-        "camera_distance": max(0.6, 3 * model.stat.extent),
-        "joint_armature": 0.1 * inertia,
-        "joint_damping": 2 * inertia,
+        "spawn_z": _round_decimal(spawn_z),
+        "camera_distance": _round_decimal(camera_distance),
+        "joint_armature": _round_sig(0.1 * inertia),
+        "joint_damping": _round_sig(2.0 * inertia),
     }
 
 
