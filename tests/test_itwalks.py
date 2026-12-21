@@ -7,6 +7,7 @@ import json
 import shutil
 import struct
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -978,8 +979,41 @@ def test_train_resume_and_export_parity_python_and_c99(tmp_path: Path, obs_mode:
         ["export", "laptop", "--out", str(out_dir), "--checkpoint-dir", str(ckpt_dir)],
     )
     assert cli_res.exit_code == 0, cli_res.output
-    for fname in ("policy.json", "policy.h", "policy.py", "README.md"):
+    for fname in ("policy.json", "policy.h", "policy.py", "policy_torch.py", "policy.pt", "README.md"):
         assert (out_dir / fname).is_file()
+    readme_text = (out_dir / "README.md").read_text(encoding="utf-8")
+    assert "policy.pt" in readme_text
+    assert "policy_torch.py" in readme_text
+
+    # Verify standalone policy_torch.py has no itwalks/mujoco imports and runs with only policy.pt.
+    torch_runner_src = (out_dir / "policy_torch.py").read_text(encoding="utf-8")
+    assert "import itwalks" not in torch_runner_src
+    assert "from itwalks" not in torch_runner_src
+    assert "import mujoco" not in torch_runner_src
+    isolated_torch_dir = tmp_path / f"isolated_torch_{obs_mode}"
+    isolated_torch_dir.mkdir()
+    shutil.copy2(out_dir / "policy_torch.py", isolated_torch_dir / "policy_torch.py")
+    shutil.copy2(out_dir / "policy.pt", isolated_torch_dir / "policy.pt")
+
+    torch_mod_spec = importlib.util.spec_from_file_location(
+        f"exported_policy_torch_{obs_mode}", isolated_torch_dir / "policy_torch.py"
+    )
+    assert torch_mod_spec is not None and torch_mod_spec.loader is not None
+    exported_torch_mod = importlib.util.module_from_spec(torch_mod_spec)
+    torch_mod_spec.loader.exec_module(exported_torch_mod)
+    torch_policy = exported_torch_mod.ItWalksTorchPolicy()
+    assert torch_policy.obs_mode == obs_mode
+    assert torch_policy.obs_dim == meta["obs_dim"]
+    assert torch_policy.act_dim == meta["act_dim"]
+
+    # Smoke-test policy_torch.py as a standalone CLI script.
+    torch_cli_res = subprocess.run(
+        [sys.executable, str(isolated_torch_dir / "policy_torch.py")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "(PyTorch)" in torch_cli_res.stdout
 
     payload = json.loads((out_dir / "policy.json").read_text(encoding="utf-8"))
     assert payload["obs_mode"] == obs_mode
@@ -1011,8 +1045,9 @@ def test_train_resume_and_export_parity_python_and_c99(tmp_path: Path, obs_mode:
         j_pos = [0.8]
         j_vel = [-1.4]
 
-        # Multi-step parity between standalone policy.py and PyTorch select_policy_action.
+        # Multi-step parity across standalone policy.py, policy_torch.py, and select_policy_action.
         py_policy.reset()
+        torch_policy.reset()
         prev_act = np.zeros(env.act_dim, dtype=np.float32)
         py_ctrls: list[list[float]] = []
         torch_ctrls: list[np.ndarray] = []
@@ -1031,7 +1066,9 @@ def test_train_resume_and_export_parity_python_and_c99(tmp_path: Path, obs_mode:
             obs_np = np.asarray(obs_py, dtype=np.float32)
             torch_act = select_policy_action(agent, obs_rms, obs_np, stochastic=False)
             py_act = np.asarray(py_policy.forward(obs_py), dtype=np.float32)
+            pt_act = np.asarray(torch_policy.forward(obs_py), dtype=np.float32)
             assert np.allclose(py_act, torch_act, atol=1e-5)
+            assert np.allclose(pt_act, torch_act, atol=1e-5)
 
             py_ctrl = py_policy.step(
                 j_pos,
@@ -1042,8 +1079,18 @@ def test_train_resume_and_export_parity_python_and_c99(tmp_path: Path, obs_mode:
                 lin_vel_local=lin_vel,
                 dt=dt,
             )
+            pt_ctrl = torch_policy.step(
+                j_pos,
+                j_vel,
+                gravity_local=grav,
+                ang_vel_local=ang_vel,
+                z=z_val,
+                lin_vel_local=lin_vel,
+                dt=dt,
+            )
             torch_ctrl = map_normalized_action(env.obj_slice, torch_act)
             assert np.allclose(py_ctrl, torch_ctrl, atol=1e-5)
+            assert np.allclose(pt_ctrl, torch_ctrl, atol=1e-5)
             py_ctrls.append(py_ctrl)
             torch_ctrls.append(torch_ctrl)
             prev_act = torch_act

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -493,6 +494,227 @@ if __name__ == "__main__":
 '''
 
 
+def _render_torch_runner(payload: dict[str, Any]) -> str:
+    ctrl_low = [float(a["ctrl_low"]) for a in payload["actuators"]]
+    ctrl_high = [float(a["ctrl_high"]) for a in payload["actuators"]]
+    default_obs_mode = repr(str(payload["obs_mode"]))
+    default_imu_body = repr(payload.get("imu_body"))
+    default_object_name = repr(str(payload["object_name"]))
+    num_joints = int(payload["num_joints"])
+    control_dt = float(payload["control_dt"])
+    control_hz = float(payload["control_hz"])
+
+    return f'''"""Standalone PyTorch runner for an exported ItWalks ``policy.pt`` checkpoint.
+
+Depends only on ``torch`` and the Python standard library -- no ``itwalks`` or
+``mujoco`` installation needed.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import nn
+
+_DEFAULT_OBS_MODE: str = {default_obs_mode}
+_DEFAULT_IMU_BODY: str | None = {default_imu_body}
+_NUM_JOINTS: int = {num_joints}
+_CONTROL_DT: float = {control_dt!r}
+_CONTROL_HZ: float = {control_hz!r}
+_OBS_CLIP: float = {_OBS_CLIP!r}
+_JOINT_VEL_CLIP: float = {_JOINT_VEL_CLIP!r}
+_CTRL_LOW: list[float] = {ctrl_low!r}
+_CTRL_HIGH: list[float] = {ctrl_high!r}
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else (high if value > high else value)
+
+
+class _ActorMLP(nn.Module):
+    """2-layer Tanh MLP matching ItWalks ``ActorCritic.actor_mean``."""
+
+    def __init__(self, obs_dim: int, act_dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.actor_mean = nn.Sequential(
+            nn.Linear(obs_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, act_dim),
+            nn.Tanh(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.clamp(self.actor_mean(x), -1.0, 1.0)
+
+
+class ItWalksTorchPolicy:
+    """Standalone PyTorch inference wrapper around an exported ``policy.pt``."""
+
+    def __init__(
+        self,
+        checkpoint_path: str | Path | None = None,
+        device: str = "cpu",
+    ) -> None:
+        path = (
+            Path(checkpoint_path)
+            if checkpoint_path is not None
+            else Path(__file__).with_name("policy.pt")
+        )
+        self.device = torch.device(device)
+        ckpt: dict[str, Any] = torch.load(path, map_location=self.device, weights_only=False)
+        self.ckpt = ckpt
+
+        self.object_name: str = str(ckpt.get("object_name", {default_object_name}))
+        self.obs_mode: str = str(ckpt.get("obs_mode", _DEFAULT_OBS_MODE))
+        self.imu_body: str | None = ckpt.get("imu_body", _DEFAULT_IMU_BODY)
+        self.obs_dim: int = int(ckpt["obs_dim"])
+        self.act_dim: int = int(ckpt["act_dim"])
+        self.hidden_dim: int = int(ckpt.get("hidden_dim", {int(payload["hidden_dim"])}))
+        self.num_joints: int = _NUM_JOINTS
+        self.control_dt: float = _CONTROL_DT
+        self.control_hz: float = _CONTROL_HZ
+        self.obs_clip: float = _OBS_CLIP
+        self.joint_vel_clip: float = _JOINT_VEL_CLIP
+
+        self._ctrl_low: list[float] = list(_CTRL_LOW)
+        self._ctrl_high: list[float] = list(_CTRL_HIGH)
+
+        obs_rms = ckpt["obs_rms"]
+        self._obs_mean = torch.as_tensor(obs_rms["mean"], dtype=torch.float64, device=self.device)
+        obs_var = torch.as_tensor(obs_rms["var"], dtype=torch.float64, device=self.device)
+        self._obs_std = torch.sqrt(obs_var + 1e-8)
+
+        self.actor = _ActorMLP(self.obs_dim, self.act_dim, self.hidden_dim).to(self.device)
+        actor_state = {{
+            k: v for k, v in ckpt["model_state_dict"].items() if k.startswith("actor_mean.")
+        }}
+        self.actor.load_state_dict(actor_state, strict=True)
+        self.actor.eval()
+
+        self.prev_action: list[float] = [0.0] * self.act_dim
+        self.time_sec: float = 0.0
+
+    def reset(self) -> None:
+        self.prev_action = [0.0] * self.act_dim
+        self.time_sec = 0.0
+
+    @staticmethod
+    def phase_clock(time_sec: float) -> list[float]:
+        two_pi = 2.0 * math.pi
+        return [
+            math.sin(two_pi * 1.0 * time_sec),
+            math.cos(two_pi * 1.0 * time_sec),
+            math.sin(two_pi * 2.5 * time_sec),
+            math.cos(two_pi * 2.5 * time_sec),
+        ]
+
+    def build_obs(
+        self,
+        joint_pos: Sequence[float],
+        joint_vel: Sequence[float],
+        *,
+        gravity_local: Sequence[float] | None = None,
+        ang_vel_local: Sequence[float] | None = None,
+        z: float | None = None,
+        lin_vel_local: Sequence[float] | None = None,
+        prev_action: Sequence[float] | None = None,
+        time_sec: float | None = None,
+    ) -> list[float]:
+        if len(joint_pos) != self.num_joints or len(joint_vel) != self.num_joints:
+            raise ValueError(
+                f"Expected {{self.num_joints}} joint positions/velocities, "
+                f"got {{len(joint_pos)}} and {{len(joint_vel)}}."
+            )
+        prev = list(self.prev_action if prev_action is None else prev_action)
+        if len(prev) != self.act_dim:
+            raise ValueError(f"Expected prev_action of length {{self.act_dim}}, got {{len(prev)}}.")
+        t = self.time_sec if time_sec is None else float(time_sec)
+
+        obs: list[float] = []
+        if self.obs_mode == "full":
+            if z is None or gravity_local is None or lin_vel_local is None or ang_vel_local is None:
+                raise ValueError(
+                    "obs_mode='full' requires z, gravity_local, lin_vel_local, and ang_vel_local."
+                )
+            obs.append(float(z))
+            obs.extend(float(v) for v in gravity_local)
+            obs.extend(float(v) for v in lin_vel_local)
+            obs.extend(float(v) for v in ang_vel_local)
+        elif self.obs_mode == "imu":
+            if gravity_local is None or ang_vel_local is None:
+                raise ValueError("obs_mode='imu' requires gravity_local and ang_vel_local.")
+            obs.extend(float(v) for v in gravity_local)
+            obs.extend(float(v) for v in ang_vel_local)
+
+        obs.extend(float(v) for v in joint_pos)
+        obs.extend(_clamp(float(v), -self.joint_vel_clip, self.joint_vel_clip) for v in joint_vel)
+        obs.extend(float(v) for v in prev)
+        obs.extend(self.phase_clock(t))
+        return obs
+
+    @torch.no_grad()
+    def forward(self, obs: Sequence[float]) -> list[float]:
+        if len(obs) != self.obs_dim:
+            raise ValueError(f"Expected obs of length {{self.obs_dim}}, got {{len(obs)}}.")
+        raw = torch.tensor([float(v) for v in obs], dtype=torch.float64, device=self.device)
+        normed = torch.clamp((raw - self._obs_mean) / self._obs_std, -self.obs_clip, self.obs_clip)
+        action = self.actor(normed.to(dtype=torch.float32).unsqueeze(0)).squeeze(0)
+        return [float(v) for v in action.cpu().tolist()]
+
+    def map_action(self, action: Sequence[float]) -> list[float]:
+        if len(action) != self.act_dim:
+            raise ValueError(f"Expected action of length {{self.act_dim}}, got {{len(action)}}.")
+        return [
+            0.5 * (_clamp(float(action[i]), -1.0, 1.0) + 1.0) * (self._ctrl_high[i] - self._ctrl_low[i])
+            + self._ctrl_low[i]
+            for i in range(self.act_dim)
+        ]
+
+    def step(
+        self,
+        joint_pos: Sequence[float],
+        joint_vel: Sequence[float],
+        *,
+        gravity_local: Sequence[float] | None = None,
+        ang_vel_local: Sequence[float] | None = None,
+        z: float | None = None,
+        lin_vel_local: Sequence[float] | None = None,
+        dt: float | None = None,
+    ) -> list[float]:
+        obs = self.build_obs(
+            joint_pos,
+            joint_vel,
+            gravity_local=gravity_local,
+            ang_vel_local=ang_vel_local,
+            z=z,
+            lin_vel_local=lin_vel_local,
+        )
+        action = self.forward(obs)
+        self.prev_action = action
+        self.time_sec += self.control_dt if dt is None else float(dt)
+        return self.map_action(action)
+
+
+if __name__ == "__main__":
+    policy = ItWalksTorchPolicy()
+    sample_action = policy.forward([0.0] * policy.obs_dim)
+    sample_ctrl = policy.map_action(sample_action)
+    print(
+        f"Loaded {{policy.object_name}} (PyTorch) | obs_mode={{policy.obs_mode}} | "
+        f"obs_dim={{policy.obs_dim}} | act_dim={{policy.act_dim}} | "
+        f"control_hz={{policy.control_hz:.1f}} Hz"
+    )
+    print("Zero-obs action:", [round(v, 4) for v in sample_action])
+    print("Mapped ctrl:    ", [round(v, 4) for v in sample_ctrl])
+'''
+
+
 def _render_readme(payload: dict[str, Any]) -> str:
     obs_mode: ObsMode = payload["obs_mode"]
     imu_body = payload.get("imu_body")
@@ -549,6 +771,8 @@ Self-contained deployment bundle with **zero** PyTorch, MuJoCo, or ItWalks depen
 - `policy.h` — Single-header C99/C++ library for MCUs (ESP32, RP2040, STM32). Zero malloc; depends only on `<math.h>`.
 - `policy.json` — Weights, `RunningMeanStd` normalization stats, observation layout, and actuator ranges.
 - `policy.py` — Pure-Python stdlib runner for SBCs (Raspberry Pi, Jetson, Linux/macOS) with zero external packages.
+- `policy_torch.py` — Standalone PyTorch runner loading `policy.pt` directly (requires only `torch`, no `itwalks` or `mujoco`).
+- `policy.pt` — Copy of the trained PyTorch checkpoint used to generate this export.
 
 ## Observation Layout (`obs_mode = "{obs_mode}"`)
 
@@ -583,6 +807,16 @@ float ctrl_targets[ITWALKS_ACT_DIM];
 from policy import ItWalksPolicy
 
 policy = ItWalksPolicy()
+policy.reset()
+{py_call}
+```
+
+## PyTorch Usage (No `itwalks` / `mujoco` Required)
+
+```python
+from policy_torch import ItWalksTorchPolicy
+
+policy = ItWalksTorchPolicy()  # loads ./policy.pt
 policy.reset()
 {py_call}
 ```
@@ -730,11 +964,15 @@ def export_policy(
     json_path = out_dir / "policy.json"
     header_path = out_dir / "policy.h"
     py_path = out_dir / "policy.py"
+    torch_py_path = out_dir / "policy_torch.py"
+    pt_path = out_dir / "policy.pt"
     readme_path = out_dir / "README.md"
 
     json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     header_path.write_text(_render_c_header(payload), encoding="utf-8")
     py_path.write_text(_PYTHON_RUNNER_SOURCE, encoding="utf-8")
+    torch_py_path.write_text(_render_torch_runner(payload), encoding="utf-8")
+    shutil.copy2(ckpt_path, pt_path)
     readme_path.write_text(_render_readme(payload), encoding="utf-8")
 
     print(
@@ -749,6 +987,6 @@ def export_policy(
         act_dim=act_dim,
         hidden_dim=hidden_dim,
         fp32_bytes=fp32_bytes,
-        files=(json_path, header_path, py_path, readme_path),
+        files=(json_path, header_path, py_path, torch_py_path, pt_path, readme_path),
         imu_body=imu_body,
     )
