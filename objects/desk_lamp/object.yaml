@@ -27,4 +27,4 @@ actuators:
     kp: 18.0
     kv: 0.5
     forcerange: [-9.0, 9.0]
-    ctrlrange: [-1.1, 0.85]
+    ctrlrange: [-1.50, 0.85]

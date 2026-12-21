@@ -205,7 +205,7 @@
     <child link="shade_head"/>
     <origin xyz="0.23 0 0" rpy="0 0 0"/>
     <axis xyz="0 1 0"/>
-    <limit lower="-1.1" upper="0.85" effort="12.0" velocity="10.0"/>
+    <limit lower="-1.50" upper="0.85" effort="12.0" velocity="10.0"/>
     <dynamics damping="0.2"/>
   </joint>
 </robot>

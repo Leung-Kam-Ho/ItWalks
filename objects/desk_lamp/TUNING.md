@@ -15,7 +15,7 @@ In [`model.urdf`](model.urdf), `desk_lamp` is a `2.62 kg` articulated architect 
 | `base_link` | `1.45 kg` | Sculpted bevelled disc + rubber foot ring (`r = 0.120 m`, `h = 0.028 m`, rest center `z ≈ 0.014 m`, `55%` bottom-heavy mass ratio) |
 | `lower_arm` | `0.40 kg` | `0.28 m` twin-strut arm mounted at rear offset `x = -0.032 m`, swept back `-0.20 rad` (`lower_arm_hinge`, `[-1.1, 1.1]` rad) |
 | `upper_arm` | `0.35 kg` | `0.23 m` twin-strut forward arm (`upper_arm_hinge`, `[-1.25, 0.78]` rad with realistic downward mechanical stop) |
-| `shade_head` | `0.42 kg` | Coaxial 4-tier tapered Pixar cone shade + glowing bulb (`shade_hinge`, `[-1.1, 0.85]` rad) |
+| `shade_head` | `0.42 kg` | Coaxial 4-tier tapered Pixar cone shade + glowing bulb/camera (`shade_hinge`, `[-1.50, 0.85]` rad for dead-horizontal forward gaze while stopped) |
 
 **Why this object is interesting for RL & robotics:**
 1. **Underactuated 3D balance with 2D joints:** All 3 actuators pitch strictly in the XZ plane—there are **no roll or yaw actuators**. Any lateral roll error on landing grows open-loop over 2–3 hops unless hops stay flat and symmetric.
@@ -102,31 +102,89 @@ We tried banning worming via `shade_z = data.xpos[shade_bid, 2]`:
   - **Sculpted pure-primitive visuals:** Added a dark non-slip rubber foot pad, bevelled stepped yellow base, twin parallel architect-lamp struts with joint barrels, and a coaxial 4-tier tapered Pixar cone lampshade with warm bulb.
   - **Realistic downward mechanical stops (`upper_arm_hinge <= 0.78`, `shade_hinge <= 0.85`):** Prevented PPO from discovering a mid-air reward hack where folding `upper_arm` to `+1.08 rad` pushed `base_z` up briefly before stabbing the shade into the floor.
 - **Expressive follow-through & exploration stability in [`reward.py`](reward.py):**
-  - Added a gentle cushioned landing follow-through pose (`Q_LAND = [-0.14, 0.22, -0.10]`) during `[0.54, 0.68)` so the elbow softly absorbs touchdown before rising back to the head-up `Q_STAND = [0.00, 0.00, -0.06]`.
-  - Bounded `joint_vel_sq` penalties (`min(joint_vel_sq, 20/40)`) and raised `alive_reward` to `0.85` so early noisy exploration never explodes negative during settle—cutting breakthrough time 3× (breaks through by `147k` steps and converges in a **single 1M-step run** with no `--resume` needed).
-- **Result:** Expressive, silky-smooth, organic Pixar hopping—**8 exact single arcs** (`0.26 → 0.56 s`, `0.30 s` airtime, natural `14.8 / 15.2 cm` bionic height variation), **`+2.64 m`** in `8 s` (`+0.33 m`/hop), **`10/10` seeds at `+3.31 m`** (`range +3.30–3.32 m`), peak joint speed cut **19%** (`10.67 → 8.63 rad/s`), lower peak/RMS torque (`17.00 / 3.34 N·m`), and dead-calm settle (`|base_vx| = 0.0006 m/s`, `upright = 1.000`).
+  - Added a gentle cushioned landing follow-through pose (`Q_LAND = [-0.14, 0.22, -0.45]`) during `[0.54, 0.68)` so the elbow softly absorbs touchdown before rising back into the alert stand (`Q_STAND = [0.00, 0.00, -1.05]`).
+  - Added a **forward bulb/camera scan reward** (`1.60 * max(0, bulb_fwd_cos) - 0.40 * |bulb_dir[2]|`, where `bulb_dir = shade_rot @ [sin(0.45), 0, -cos(0.45)]`) exclusively during the stopped/waiting settle window `[0.68, 1.00)` (with `shade_hinge` upward limit widened to `-1.50 rad`). While hopping and crouching, the head remains free to swing naturally and watch the floor; while waiting, it perks up to stare straight forward along `+X` (`bulb_fwd_cos = 0.995`, mean elevation `-2.8°`)—ideal if the bulb houses a camera or forward sensor.
+  - Bounded `joint_vel_sq` penalties (`min(joint_vel_sq, 20/40)`) and raised `alive_reward` to `0.85` so early noisy exploration never explodes negative during settle—converging cleanly in a **single 1M-step run** with no `--resume` needed.
+- **Result:** Expressive, silky-smooth, organic Pixar hopping—looks straight forward while stopped (`elev = -2.8°`, `bulb_fwd_cos = 0.995`, `|base_vx| = 0.0007 m/s`, `upright = 1.000`), nods down to aim during crouch, launches `+14.0 cm` into clean `0.30 s` single arcs (`0.26–0.56 s`), lands dead flat (`min upright = 0.916`, `mean = 0.992`), and perks right back up to scan ahead—covering **`+2.57 m`** in `8 s` (**`+9.74 m`** in `30 s` / `1,500` frames with zero drift) and **`10/10` seeds at `+3.23 m`** (`range +3.22–3.24 m`).
 
 ---
 
-## 4. Quantitative Summary
+## 4. Final Reward Function Algorithm (`reward.py`)
 
-| Metric (400-step render, seed 0) | Iter 3: Eager Sprint | Iter 6: Upright Hop-Settle | Iter 7: 4-Phase (Old URDF) | **Final (Iter 8): Upgraded URDF + 4-Phase** |
+The final reward in [`objects/desk_lamp/reward.py`](reward.py) runs every control step (`dt = 0.02 s`, `50 Hz`) and combines a **4-phase 1.0 Hz gait schedule**, **exact MuJoCo contact checks**, **world-frame bulb/camera gaze tracking**, and **always-on servo protection**.
+
+### 4.1 State Signals & Termination
+
+At each step, the reward computes:
+- **Exact floor contacts (`_inspect_floor_contacts`):** Scans `data.contact[:data.ncon]` against geom `"floor"` to compute `base_in_contact`, `non_base_contact` (any link other than `base_link`), and `base_in_air = (not base_in_contact) and (not non_base_contact)`.
+- **Pitch-independent attitude:**
+  - `upright = R[2, 2]`
+  - `roll_sin = |R[2, 1]|` (lateral roll, `0` for pure XZ hopping)
+  - `pitch_sin = |R[2, 0]|` (mid-air forward/back pitch)
+  - `yaw_cos = R[0, 0] / ||R[:2, 0]||` (horizontal heading independent of hop pitch)
+- **Base height & linear velocity:** `clearance = max(0, base_z - 0.014)` and world-frame base velocity `(base_vx, base_vz) = data.qvel[root_qvel_adr + {0, 2}]`.
+- **Bulb / camera optical axis:** `bulb_dir = R_shade @ [sin(0.45), 0, -cos(0.45)]`, with `bulb_fwd_cos = bulb_dir[0]` (`+1.0` when facing dead-horizontal `+X`).
+- **Non-vanishing posture helper (`_pose_reward`):**
+  ```text
+  d_w^2 = sum(w * (q - q_target)^2),   w = [0.55, 1.00, 0.75]
+  pose_reward(q, q_target, scale) = scale * (max(0, 1 - sqrt(d_w^2) / 2.2) - 0.30 * d_w^2)
+  ```
+  Reference poses (relative to the balanced Z-stance `q = [0, 0, 0]` baked into `model.urdf`):
+  - `Q_STAND  = [ 0.00,  0.00, -1.05]` *(alert stand, bulb facing forward along `+X`)*
+  - `Q_CROUCH = [-0.24,  0.60, -0.28]` *(grounded Z-crouch looking toward the floor)*
+  - `Q_LAND   = [-0.14,  0.22, -0.45]` *(soft knee-bend landing follow-through)*
+- **Hard termination (`fallen`):**
+  ```text
+  fallen = non_base_contact OR (upright < 0.45) OR (roll_sin > 0.45) OR (yaw_cos < 0.30)
+  ```
+
+### 4.2 Four-Phase 1.0 Hz Schedule (`phase = t mod 1.0`)
+
+| Phase (`s`) | Window | Goal | Key Reward Terms |
+| :--- | :---: | :--- | :--- |
+| **1. Crouch** | `[0.00, 0.22)` | Stay planted flat while coiling into Z-crouch | `pose_reward(q, lerp(Q_STAND, Q_CROUCH, u), 1.15)` + grounded `+0.80` (else `-2.50`) + `0.70 * upright` − slide/lift cost (`0.65*|base_vx| + 0.50*max(0, base_vz)`) |
+| **2. Hop & Flight** | `[0.22, 0.54)` | Single `320 ms` parabolic leap (`+14 cm` apex, `1.0 m/s` cap) | Takeoff push `1.40 * clip(base_vz, 0, 1.4)` (`u < 0.35`) + linear parabola track `2.25 * max(0, 1 - |clearance - 0.14*4u(1-u)| / 0.125)` + core airborne bonus `+1.40` (`u ∈ [0.20, 0.80]`, `base_in_air`, `clearance > 2.5 cm`, `base_vx > 0.25`) + air-gated speed `5.0 * min(base_vx, 1.0) * (0.25 + 0.75 * air_gate) - 1.5 * overspeed` − excess mid-air pitch `1.55 * max(0, pitch_sin - 0.25)` |
+| **3. Cushion Land** | `[0.54, 0.68)` | Touch down flat, kill secondary bounce, flex softly | Grounded `+1.25` (else `-2.50`) + `1.15 * upright` + `pose_reward(q, Q_LAND, 0.55)` − absorb damping (`0.70*|base_vx| + 0.65*max(0, base_vz) + 0.35*|pitch_rate| + 0.40*|roll_rate| + 0.40*|yaw_rate|`) |
+| **4. Settle & Scan** | `[0.68, 1.00)` | Stop dead flat and aim bulb/camera forward (`+X`) | Grounded `+1.00` (else `-2.20`) + `1.25 * upright` + `pose_reward(q, Q_STAND, 1.30)` + **forward gaze** `1.60 * max(0, bulb_fwd_cos) - 0.40 * |bulb_dir[2]|` − stillness cost (`0.75*|base_vx| + 0.30*|fwd_vel| + 0.45*(|roll|+|pitch|+|yaw|_rate) + 0.12*min(mean(dq^2), 20) + 0.90*mean(da^2)`) |
+
+### 4.3 Total Step Reward (Stability + Servo Protection)
+
+```text
+alive_reward     = 0.0 if fallen else 0.85
+stability_reward = alive_reward + 0.45 * max(0, upright) + 0.25 * max(0, yaw_cos)
+                   - (1.40 * roll_sin + 0.20 * |roll_rate| + 0.25 * |yaw_rate|
+                      + 0.20 * |y| + 0.25 * |lateral_vel|)
+
+servo_cost       = 0.001 * sum(action^2)
+                   + 0.48 * mean((action - prev_action)^2)
+                   + 0.020 * min(mean(joint_vel^2), 40.0)
+                   + 0.005 * mean(actuator_torque^2)
+
+reward           = phase_reward + stability_reward - servo_cost
+```
+
+---
+
+## 5. Quantitative Summary
+
+| Metric (400-step render, seed 0) | Iter 3: Eager Sprint | Iter 6: Upright Hop-Settle | Iter 7: 4-Phase (Old URDF) | **Final (Iter 8): Upgraded URDF + Forward Scan** |
 | :--- | :---: | :---: | :---: | :---: |
-| **Gait style** | Frantic continuous | 1 Hz (odd/even double-hop) | 1 Hz squash-stretch single-arc | **1 Hz bionic squash-stretch + follow-through** |
+| **Gait style** | Frantic continuous | 1 Hz (odd/even double-hop) | 1 Hz squash-stretch single-arc | **1 Hz bionic squash-stretch + forward-gaze settle** |
 | **Airborne arcs in 8 s** | continuous | 17 (1 even, 2 odd) | 8 exact single arcs (`0` bounces) | **8 exact single arcs** (`0.26–0.56 s`, `0` bounces) |
-| **400-step distance (8 s)** | `+4.05 m` | `+1.42 m` (`+0.18 m` / hop) | `+2.36 m` (`+0.295 m` / hop) | **`+2.64 m`** (`+0.33 m` / hop) |
-| **10-seed 500-step survival** | `9/10` (`+5.49 m`) | `10/10` (`+1.75 m`) | `10/10` (`+2.95 m`) | **`10/10`** (`+3.31 m`, range `+3.30–3.32 m`) |
-| **Mean / min `upright`** | `0.694 / 0.330` | `0.985 / 0.883` | `0.991 / 0.902` | **`0.990 / 0.884`** (settle: **`1.000`**) |
-| **Max `base_z` (lift above rest)** | — | `0.115 m` (`+9.7 cm`) | `0.147 m` (`+13.0 cm`) | **`0.152 m`** (`+13.8 cm` airborne lift) |
-| **Min `shade_z` (non-base contact)** | touches floor | `0.318 m` (`0` contacts) | `0.164 m` (`0` contacts) | **`0.148 m`** (**0** non-base contacts) |
-| **Max / mean `\|joint_vel\|`** | `30.04 / 5.91 rad/s` | `10.86 / 1.36 rad/s` | `10.67 / 1.50 rad/s` | **`8.63 / 1.62 rad/s`** (settle: **`0.48`**) |
-| **Max / RMS actuator torque** | `24.00 / 5.99 N·m` | `18.00 / 3.41 N·m` | `17.75 / 3.37 N·m` | **`17.00 / 3.34 N·m`** |
-| **Max / mean `\|action_delta\|`** | `1.58 / 0.324` | `0.81 / 0.064` | `0.74 / 0.047` | **`0.89 / 0.060`** (5.4× smoother vs Iter 3) |
-| **Hop vs settle `\|base_vx\|`** | continuous | `0.303` vs `0.080 m/s` | `0.869` vs `0.001 m/s` | **`0.946` vs `0.0006 m/s`** |
+| **400-step distance (8 s)** | `+4.05 m` | `+1.42 m` (`+0.18 m` / hop) | `+2.36 m` (`+0.295 m` / hop) | **`+2.57 m`** (`+0.32 m` / hop) |
+| **10-seed 500-step survival** | `9/10` (`+5.49 m`) | `10/10` (`+1.75 m`) | `10/10` (`+2.95 m`) | **`10/10`** (`+3.23 m`, range `+3.22–3.24 m`) |
+| **Mean / min `upright`** | `0.694 / 0.330` | `0.985 / 0.883` | `0.991 / 0.902` | **`0.992 / 0.916`** (settle: **`1.000`**) |
+| **Settle bulb/camera gaze** | — | tilted skyward | tilted downward (`~-60°`) | **`-2.8°` dead forward** (`bulb_fwd_cos = 0.995`) |
+| **Max `base_z` (lift above rest)** | — | `0.115 m` (`+9.7 cm`) | `0.147 m` (`+13.0 cm`) | **`0.154 m`** (`+14.0 cm` airborne lift) |
+| **Min `shade_z` (non-base contact)** | touches floor | `0.318 m` (`0` contacts) | `0.164 m` (`0` contacts) | **`0.141 m`** (**0** non-base contacts) |
+| **Max / mean `\|joint_vel\|`** | `30.04 / 5.91 rad/s` | `10.86 / 1.36 rad/s` | `10.67 / 1.50 rad/s` | **`10.28 / 1.69 rad/s`** (settle: **`0.50`**) |
+| **Max / RMS actuator torque** | `24.00 / 5.99 N·m` | `18.00 / 3.41 N·m` | `17.75 / 3.37 N·m` | **`17.00 / 3.57 N·m`** |
+| **Max / mean `\|action_delta\|`** | `1.58 / 0.324` | `0.81 / 0.064` | `0.74 / 0.047` | **`1.08 / 0.060`** (5.4× smoother vs Iter 3) |
+| **Hop vs settle `\|base_vx\|`** | continuous | `0.303` vs `0.080 m/s` | `0.869` vs `0.001 m/s` | **`0.928` vs `0.0007 m/s`** |
 
 ---
 
-## 5. Key Takeaways for Tuning Your Own Objects
+## 6. Key Takeaways for Tuning Your Own Objects
 
 1. **Always inspect both video and servo telemetry.** High reward or distance often hides reward hacks (inchworming), odd/even double-hop stutters, or hardware-destroying control (`30 rad/s`, stall spikes).
 2. **Align periodic gaits with the observable `phase_clock`—and watch out for sub-harmonics.** Because `compute_object_observation()` includes `1.0 Hz` and `2.5 Hz` sin/cos phase clocks (`lcm = 2.0 s`), the `2.5 Hz` component flips sign between even and odd seconds. Keeping the hop window tight (`320 ms`) with strict grounded crouch/landing windows prevents odd/even double-hop splitting.
@@ -137,7 +195,7 @@ We tried banning worming via `shade_z = data.xpos[shade_bid, 2]`:
 
 ---
 
-## 6. Reproduce or Experiment
+## 7. Reproduce or Experiment
 
 ```bash
 # Train with desk_lamp's tuned model.urdf + object.yaml + reward.py (1M steps, single run)
@@ -146,8 +204,9 @@ uv run itwalks train desk_lamp --envs 16
 # Watch live in interactive 3D MuJoCo viewer
 uv run itwalks eval desk_lamp
 
-# Render an 8-second (400-step) MP4 video
+# Render an 8-second (400-step) or 30-second (1500-step) MP4 video
 uv run itwalks render desk_lamp
+uv run itwalks render desk_lamp --steps 1500
 
 # Export MCU-ready C99 / Python / PyTorch deployment bundle
 uv run itwalks export desk_lamp --out exports/desk_lamp

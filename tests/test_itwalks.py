@@ -1980,6 +1980,50 @@ def test_desk_lamp_custom_reward_separates_hop_pitch_from_roll_and_yaw() -> None
         assert not term_gc
         assert rew_grounded_crouch > rew_grounded_stiff
 
+        # During the settle window (phase in [0.68, 1.00)), aiming the bulb/camera forward (+X)
+        # beats staring downward at the floor.
+        saved_qpos_gaze = env.data.qpos.copy()
+        try:
+            env.data.time = 0.82
+            env.data.qpos[env.obj_slice.root_qpos_adr + 2] = 0.0135
+            env.data.qpos[env.obj_slice.joint_qpos_adrs] = np.array([0.0, 0.0, -1.05])
+            mujoco.mj_forward(env.model, env.data)
+            rew_gaze_fwd, term_gf, extra_gf = evaluate_reward(
+                reward_fn,
+                RewardContext(
+                    root_rot=rot_flat,
+                    upright=1.0,
+                    heading_cos=1.0,
+                    **{
+                        **base_kwargs,
+                        "forward_vel": 0.0,
+                        "joint_pos": np.array([0.0, 0.0, -1.05], dtype=np.float64),
+                    },
+                ),
+            )
+            env.data.qpos[env.obj_slice.joint_qpos_adrs] = np.array([0.0, 0.0, 0.0])
+            mujoco.mj_forward(env.model, env.data)
+            rew_gaze_down, _, extra_gd = evaluate_reward(
+                reward_fn,
+                RewardContext(
+                    root_rot=rot_flat,
+                    upright=1.0,
+                    heading_cos=1.0,
+                    **{
+                        **base_kwargs,
+                        "forward_vel": 0.0,
+                        "joint_pos": np.array([0.0, 0.0, 0.0], dtype=np.float64),
+                    },
+                ),
+            )
+            assert not term_gf
+            assert extra_gf["bulb_fwd_cos"] > 0.95
+            assert extra_gf["bulb_fwd_cos"] > extra_gd["bulb_fwd_cos"]
+            assert rew_gaze_fwd > rew_gaze_down
+        finally:
+            env.data.qpos[:] = saved_qpos_gaze
+            mujoco.mj_forward(env.model, env.data)
+
         # Verify balanced Z-stance URDF: CoM sits well inside the 0.12 m base footprint at q=0,
         # and upper_arm_hinge enforces its downward mechanical stop (<= 0.78 rad).
         assert abs(float(env.data.subtree_com[env.obj_slice.root_body_id, 0])) < 0.06

@@ -11,8 +11,9 @@ hop cycle around the balanced Z-stance URDF (``q = [0, 0, 0]``):
     (suppressing choppy double-hops).
   - ``0.54–0.68 s`` (cushioned landing follow-through): touch down flat without
     a secondary bounce while flexing the elbow softly to absorb landing shock.
-  - ``0.68–1.00 s`` (alert settle): rise smoothly back into the poised, head-up
-    Luxo Jr. stance on the flat base until calm before the next crouch.
+  - ``0.68–1.00 s`` (alert settle & forward scan): rise smoothly back into the
+    poised Luxo Jr. stance on the flat base while pitching the bulb/camera
+    straight forward along ``+X`` until calm before the next crouch.
 
 Always-on penalties on action rate, joint velocity, and actuator torque keep
 motion silky smooth and safe for real servos.
@@ -38,12 +39,15 @@ MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
 BASE_REST_Z = 0.014           # meters: base_link center z when flat on floor (h = 0.028 m)
 
+# Local unit vector along the bulb/camera optical axis (cylinder -Z tilted by -0.45 rad).
+BULB_AXIS_LOCAL = np.array([np.sin(0.45), 0.0, -np.cos(0.45)], dtype=np.float64)
+
 # Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad)
 # relative to the balanced Z-stance neutral pose baked into model.urdf.
-Q_STAND = np.array([0.00, 0.00, -0.06], dtype=np.float64)
+Q_STAND = np.array([0.00, 0.00, -1.05], dtype=np.float64)
 Q_CROUCH = np.array([-0.24, 0.60, -0.28], dtype=np.float64)
-Q_LAND = np.array([-0.14, 0.22, -0.10], dtype=np.float64)
-POSE_WEIGHTS = np.array([0.55, 1.00, 0.65], dtype=np.float64)
+Q_LAND = np.array([-0.14, 0.22, -0.45], dtype=np.float64)
+POSE_WEIGHTS = np.array([0.55, 1.00, 0.75], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
 
@@ -111,6 +115,9 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     base_bid, shade_bid, floor_gid = _get_body_ids(ctx.model, ctx.obj_slice.prefix)
     base_z = float(ctx.data.xpos[base_bid, 2])
     shade_z = float(ctx.data.xpos[shade_bid, 2])
+    shade_rot = ctx.data.xmat[shade_bid].reshape(3, 3)
+    bulb_dir = shade_rot @ BULB_AXIS_LOCAL
+    bulb_fwd_cos = float(bulb_dir[0])  # +1.0 when bulb/camera faces dead-horizontal +X
     clearance = max(0.0, base_z - BASE_REST_Z)
     base_in_contact, non_base_contact = _inspect_floor_contacts(
         ctx.model, ctx.data, base_bid, floor_gid
@@ -220,13 +227,15 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         phase_reward = land_ground + flat_bonus + cushion_pose_bonus - absorb_cost
 
     else:
-        # Phase 4: Alert upright Luxo Jr. settle [0.68, 1.00) — rise smoothly & look ahead.
+        # Phase 4: Alert upright Luxo Jr. settle [0.68, 1.00) — calm & scan forward (+X).
         if base_in_contact and clearance < 0.010:
             grounded_bonus = 1.00
         else:
             grounded_bonus = -2.20 * min(1.0, max(0.25, clearance / 0.025))
         flat_bonus = 1.25 * max(0.0, upright)
         stand_pose_bonus = _pose_reward(q, Q_STAND, scale=1.30)
+        # Aim the bulb/camera straight forward along +X while stopped/waiting.
+        gaze_forward_bonus = 1.60 * max(0.0, bulb_fwd_cos) - 0.40 * abs(float(bulb_dir[2]))
         stillness_cost = (
             0.75 * abs(base_vx)
             + 0.30 * abs(fwd_vel)
@@ -236,7 +245,9 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             + 0.12 * min(joint_vel_sq, 20.0)
             + 0.90 * action_rate_sq
         )
-        phase_reward = grounded_bonus + flat_bonus + stand_pose_bonus - stillness_cost
+        phase_reward = (
+            grounded_bonus + flat_bonus + stand_pose_bonus + gaze_forward_bonus - stillness_cost
+        )
 
     # 2. Upright survival, straight heading, and anti-wobble penalties.
     alive_reward = 0.0 if fallen else 0.85
@@ -274,6 +285,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             "roll_sin": roll_sin,
             "base_z": base_z,
             "shade_z": shade_z,
+            "bulb_fwd_cos": bulb_fwd_cos,
             "base_in_air": float(base_in_air),
             "non_base_contact": float(non_base_contact),
         },
