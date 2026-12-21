@@ -1819,3 +1819,133 @@ def test_builtin_urdf_joint_damping_only_sets_linear_term(object_name: str) -> N
     finally:
         env.close()
         mujoco.set_mju_user_warning(None)
+
+
+def test_desk_lamp_custom_reward_separates_hop_pitch_from_roll_and_yaw() -> None:
+    """desk_lamp/reward.py allows forward hop pitch while terminating sideways roll and yaw reversal."""
+    from itwalks.rewards import evaluate_reward, load_reward_fn
+
+    spec = get_object_spec("desk_lamp")
+    assert spec.reward_path is not None and spec.reward_path.name == "reward.py"
+    reward_fn = load_reward_fn(spec)
+
+    env = ItWalksEnv(spec)
+    try:
+        env.reset(seed=0)
+        base_kwargs = {
+            "model": env.model,
+            "data": env.data,
+            "obj_slice": env.obj_slice,
+            "spec": spec,
+            "action": np.zeros(env.act_dim, dtype=np.float32),
+            "prev_action": np.zeros(env.act_dim, dtype=np.float32),
+            "pos": np.array([0.5, 0.0, 0.15], dtype=np.float64),
+            "prev_pos": np.array([0.48, 0.0, 0.15], dtype=np.float64),
+            "start_x": 0.0,
+            "dt": env.dt,
+            "step_count": 10,
+            "forward_vel": 0.8,
+            "lateral_vel": 0.0,
+            "joint_pos": np.zeros(env.act_dim, dtype=np.float64),
+            "joint_vel": np.zeros(env.act_dim, dtype=np.float64),
+        }
+
+        # 60 deg forward pitch (zero roll, zero yaw): upright=0.5, roll_sin=0, yaw_cos=1 -> NOT fallen.
+        pitch = np.deg2rad(60.0)
+        rot_pitch = np.array(
+            [
+                [np.cos(pitch), 0.0, np.sin(pitch)],
+                [0.0, 1.0, 0.0],
+                [-np.sin(pitch), 0.0, np.cos(pitch)],
+            ],
+            dtype=np.float64,
+        )
+        rew_pitch, term_pitch, extra_pitch = evaluate_reward(
+            reward_fn,
+            RewardContext(
+                root_rot=rot_pitch,
+                upright=float(rot_pitch[2, 2]),
+                heading_cos=float(rot_pitch[0, 0]),
+                **base_kwargs,
+            ),
+        )
+        assert not term_pitch
+        assert extra_pitch["yaw_cos"] == pytest.approx(1.0, abs=1e-6)
+        assert extra_pitch["roll_sin"] == pytest.approx(0.0, abs=1e-6)
+
+        # 55 deg sideways roll: |roll_sin| ~ 0.819 > 0.65 -> terminated as fallen.
+        roll = np.deg2rad(55.0)
+        rot_roll = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, np.cos(roll), -np.sin(roll)],
+                [0.0, np.sin(roll), np.cos(roll)],
+            ],
+            dtype=np.float64,
+        )
+        rew_roll, term_roll, extra_roll = evaluate_reward(
+            reward_fn,
+            RewardContext(
+                root_rot=rot_roll,
+                upright=float(rot_roll[2, 2]),
+                heading_cos=float(rot_roll[0, 0]),
+                **base_kwargs,
+            ),
+        )
+        assert term_roll
+        assert extra_roll["roll_sin"] == pytest.approx(np.sin(roll), abs=1e-6)
+        assert rew_pitch > rew_roll
+
+        # 120 deg yaw turn away from +X -> terminated as fallen.
+        yaw = np.deg2rad(120.0)
+        rot_yaw = np.array(
+            [
+                [np.cos(yaw), -np.sin(yaw), 0.0],
+                [np.sin(yaw), np.cos(yaw), 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        _, term_yaw, extra_yaw = evaluate_reward(
+            reward_fn,
+            RewardContext(
+                root_rot=rot_yaw,
+                upright=float(rot_yaw[2, 2]),
+                heading_cos=float(rot_yaw[0, 0]),
+                **base_kwargs,
+            ),
+        )
+        assert term_yaw
+        assert extra_yaw["yaw_cos"] == pytest.approx(np.cos(yaw), abs=1e-6)
+
+        # During the settle window (phase in [0.60, 0.95)), calm flat posture beats frantic motion.
+        env.data.time = 0.75
+        rot_flat = np.eye(3, dtype=np.float64)
+        rew_calm, term_calm, _ = evaluate_reward(
+            reward_fn,
+            RewardContext(
+                root_rot=rot_flat,
+                upright=1.0,
+                heading_cos=1.0,
+                **{**base_kwargs, "forward_vel": 0.0},
+            ),
+        )
+        rew_frantic, term_frantic, _ = evaluate_reward(
+            reward_fn,
+            RewardContext(
+                root_rot=rot_flat,
+                upright=1.0,
+                heading_cos=1.0,
+                **{
+                    **base_kwargs,
+                    "forward_vel": 0.8,
+                    "action": np.ones(env.act_dim, dtype=np.float32),
+                    "prev_action": -np.ones(env.act_dim, dtype=np.float32),
+                    "joint_vel": np.full(env.act_dim, 6.0, dtype=np.float64),
+                },
+            ),
+        )
+        assert not term_calm and not term_frantic
+        assert rew_calm > rew_frantic
+    finally:
+        env.close()

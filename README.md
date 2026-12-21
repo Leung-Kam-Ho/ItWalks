@@ -21,7 +21,7 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
   - `office_chair` — pumps its gas lift, swivel, and backrest to roll on passive casters... then throws itself over
   - `filing_cabinet` — slams 3 sliding drawers in and out to scoot forward
   - `laptop` — flaps its hinged display like a clam
-  - `desk_lamp` — hops like a miniature studio mascot
+  - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a custom 1 Hz hop-and-settle reward for smooth, servo-safe upright hopping — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
@@ -294,7 +294,7 @@ ItWalks/
 │   ├── office_chair/        # MJCF (5 passive casters + lift/swivel/recline)
 │   ├── filing_cabinet/      # URDF + object.yaml (3 sliding drawers)
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
-│   ├── desk_lamp/           # URDF + object.yaml (3 arm/shade hinges)
+│   ├── desk_lamp/           # URDF + object.yaml + custom 1 Hz hop-and-settle reward.py & TUNING.md
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO
@@ -362,7 +362,7 @@ def compute_reward(ctx: RewardContext):
     return reward, fallen  # or just `reward`, or `(reward, fallen, extra_info_dict)`
 ```
 
-- **Auto-discovered**: `ItWalksEnv` automatically loads `objects/<name>/reward.py` if present (or a custom filename via `reward: my_reward.py` in `object.yaml`); otherwise it uses `default_reward`.
+- **Auto-discovered**: `ItWalksEnv` automatically loads `objects/<name>/reward.py` if present (or a custom filename via `reward: my_reward.py` in `object.yaml`); otherwise it uses `default_reward`. See [`objects/desk_lamp/reward.py`](objects/desk_lamp/reward.py) (and its step-by-step case study in [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)) or [`objects/poppy/reward.py`](objects/poppy/reward.py) for complete examples.
 - **Available on `ctx` (`RewardContext`)**: `pos`, `prev_pos`, `forward_vel`, `lateral_vel`, `action`, `prev_action`, `upright`, `heading_cos`, `root_rot`, `joint_pos`, `joint_vel`, `step_count`, `dt`, `start_x`, plus raw `model`, `data`, `obj_slice`, and `spec`.
 - **Return formats**: `float` (reward only), `(reward, terminated)`, or `(reward, terminated, extra_info)`.
 
