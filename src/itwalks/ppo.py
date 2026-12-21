@@ -105,6 +105,7 @@ class ActorCritic(nn.Module):
             layer_init(nn.Linear(hidden_dim, hidden_dim)),
             nn.Tanh(),
             layer_init(nn.Linear(hidden_dim, act_dim), std=0.01),
+            nn.Tanh(),
         )
         self.actor_logstd = nn.Parameter(torch.full((1, act_dim), -0.5))
 
