@@ -21,7 +21,7 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
   - `office_chair` — pumps its gas lift, swivel, and backrest to roll on passive casters... then throws itself over
   - `filing_cabinet` — slams 3 sliding drawers in and out to scoot forward
   - `laptop` — flaps its hinged display like a clam
-  - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a custom 4-phase 1 Hz crouch → single-arc hop → land → settle reward for smooth, servo-safe Pixar-style hopping — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
+  - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a balanced Z-stance URDF and custom 4-phase 1 Hz crouch → single-arc hop → cushion → forward-scan settle reward — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
@@ -294,7 +294,7 @@ ItWalks/
 │   ├── office_chair/        # MJCF (5 passive casters + lift/swivel/recline)
 │   ├── filing_cabinet/      # URDF + object.yaml (3 sliding drawers)
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
-│   ├── desk_lamp/           # URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
+│   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO

@@ -17,6 +17,8 @@ from itwalks.scene_builder import (
     set_neutral_actuator_ctrl,
 )
 
+RESET_SETTLE_SUBSTEPS = 25
+
 
 class ItWalksEnv(gym.Env):
     """Single-object MuJoCo locomotion environment.
@@ -121,6 +123,13 @@ class ItWalksEnv(gym.Env):
     def _root_pos(self) -> np.ndarray:
         return self.data.subtree_com[self.obj_slice.root_body_id].copy()
 
+    def _bad_warning_count(self) -> int:
+        return (
+            int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number)
+            + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQVEL].number)
+            + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQPOS].number)
+        )
+
     def reset(
         self,
         *,
@@ -151,11 +160,16 @@ class ItWalksEnv(gym.Env):
         mujoco.mju_mulQuat(perturbed_quat, yaw_quat, base_quat)
         self.data.qpos[root_quat_slice] = perturbed_quat
 
-        # Hold neutral/initial poses on position actuators while settling briefly on the floor.
+        # Hold neutral/initial poses on position actuators while settling cleanly on the floor.
         set_neutral_actuator_ctrl(self.model, self.data, self.obj_slice)
         mujoco.mj_forward(self.model, self.data)
-        for _ in range(10):
+        for _ in range(RESET_SETTLE_SUBSTEPS):
             mujoco.mj_step(self.model, self.data)
+
+        # Reset simulation time to 0.0 so phase_clock aligns with exported runners, and refresh
+        # derived kinematics/contacts to match post-settling qpos/qvel.
+        self.data.time = 0.0
+        mujoco.mj_forward(self.model, self.data)
 
         self.prev_action = np.zeros(self.act_dim, dtype=np.float32)
         self.step_count = 0
@@ -174,24 +188,24 @@ class ItWalksEnv(gym.Env):
         ctrl = map_normalized_action(self.obj_slice, action)
         self.data.ctrl[self.obj_slice.actuator_ids] = ctrl
 
-        bad_warnings_before = (
-            int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number)
-            + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQVEL].number)
-            + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQPOS].number)
-        )
+        bad_warnings_before = self._bad_warning_count()
         unstable = False
         for _ in range(self.frame_skip):
             mujoco.mj_step(self.model, self.data)
-            bad_warnings_now = (
-                int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number)
-                + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQVEL].number)
-                + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQPOS].number)
-            )
-            if bad_warnings_now > bad_warnings_before or not (
+            if self._bad_warning_count() > bad_warnings_before or not (
                 np.all(np.isfinite(self.data.qpos)) and np.all(np.isfinite(self.data.qvel))
             ):
                 unstable = True
                 break
+
+        if not unstable:
+            # Refresh derived kinematics, CoM, velocities, contacts, and actuator forces
+            # so RewardContext and _get_obs() match post-integration qpos/qvel.
+            mujoco.mj_forward(self.model, self.data)
+            if self._bad_warning_count() > bad_warnings_before or not (
+                np.all(np.isfinite(self.data.qpos)) and np.all(np.isfinite(self.data.qvel))
+            ):
+                unstable = True
 
         self.step_count += 1
         prev_action = self.prev_action
