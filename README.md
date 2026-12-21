@@ -74,7 +74,7 @@ uv run itwalks eval office_chair --random
 uv run itwalks render office_chair --random --steps 200
 ```
 
-**During training** — `itwalks train` runs headless across parallel CPU workers for speed (~4,000+ steps/sec) and continuously saves `checkpoints/<object>/best.pt` whenever the selected `--checkpoint-metric` improves (`return` by default, or `distance` with `--checkpoint-metric distance`). You can peek at the latest best policy live in a **second terminal** at any time without stopping training:
+**During training** — `itwalks train` runs headless across parallel CPU workers for speed (~4,000+ steps/sec) and saves `checkpoints/<object>/best.pt` whenever the selected `--checkpoint-metric` improves (`return` by default, or `distance` with `--checkpoint-metric distance`), evaluated periodically with a deterministic policy (`--eval-interval`, `--eval-seeds`; set `--eval-interval 0` to fall back to noisy training rollouts). You can peek at the latest best policy live in a **second terminal** at any time without stopping training:
 
 ```bash
 uv run itwalks eval laptop
@@ -140,17 +140,19 @@ Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-sty
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `--steps INT` | object's `default_steps` | Total environment timesteps to train (e.g. `200000`, `1000000`) |
-| `--envs INT` | `8` | Number of parallel MuJoCo environments (`min=1`) |
+| `--envs INT` | object's `default_envs` (`8`) | Number of parallel MuJoCo environments (`min=1`; e.g. `desk_lamp` defaults to `16` in `object.yaml`) |
 | `--rollout-steps INT` | `128` | Rollout steps collected per environment before each PPO update (`min=16`) |
 | `--lr FLOAT` | `3e-4` | Initial Adam learning rate (linearly annealed to `0` over the run) |
 | `--gamma FLOAT` | `0.99` | Discount factor for future rewards (try `0.995` for longer multi-step rocking) |
 | `--ent-coef FLOAT` | `0.0` | Entropy bonus coefficient for exploration (`0.0` encourages deterministic hardware-ready gaits) |
-| `--hidden-dim INT` | `64` | Hidden layer width for the 2-layer Tanh actor & critic MLPs (~20 KB FP32 for MCUs; try `128`/`256` for complex robots like Poppy) |
+| `--hidden-dim INT` | object's `default_hidden_dim` (`64`) | Hidden layer width for the 2-layer Tanh actor & critic MLPs (`min=1`; ~20 KB FP32 at `64`, `poppy` defaults to `128` in `object.yaml`) |
 | `--seed INT` | `42` | Random seed for NumPy, PyTorch, and environments |
 | `--device TEXT` | `cpu` | PyTorch device: `cpu`, `mps`, or `cuda` (`cpu` is typically fastest for small MLPs) |
 | `--checkpoint-dir TEXT` | `checkpoints` | Directory where `best.pt` and `latest.pt` are saved |
 | `--checkpoint-metric TEXT` | `return` | Metric used to select `best.pt` (`return` or `distance`) |
 | `--obs-mode TEXT` | object's `obs_mode` (`imu`) | Observation mode: `imu` (default, 6-axis IMU + joints), `servo_only` (IMU-free), or `full` (sim-only privileged state) |
+| `--eval-interval INT` | `25` | Run periodic deterministic evaluation every `N` iterations (plus the final iteration) to select `best.pt` (`0` disables and uses noisy training rollouts) |
+| `--eval-seeds INT` | `3` | Number of fixed seeds averaged for each deterministic evaluation (`min=1`) |
 | `--resume` | `False` | Continue fine-tuning from the existing `best.pt` / `latest.pt` checkpoint instead of starting fresh |
 
 **Training tips to push performance further:**
@@ -272,7 +274,7 @@ uv run itwalks import-urdf ./path/to/toaster.urdf --name toaster
 uv run itwalks train toaster
 ```
 
-`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: chest_1` or `pelvis_1`) if the physical 6-axis IMU is mounted on a non-root link, per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
+`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: chest_1` or `pelvis_1`) if the physical 6-axis IMU is mounted on a non-root link, per-object PPO defaults (`default_steps`, `default_envs`, `default_hidden_dim`), per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
 
 ### URDF Design Tips (for 3D-Printed Hardware & Sim-to-Real)
 

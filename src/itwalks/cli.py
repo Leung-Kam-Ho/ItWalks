@@ -10,7 +10,12 @@ import typer
 
 from itwalks.blob_generator import save_random_blob
 from itwalks.export import export_policy
-from itwalks.ppo import PPOConfig, default_checkpoint_path, train_ppo
+from itwalks.ppo import (
+    PPOConfig,
+    default_checkpoint_path,
+    resolve_object_ppo_defaults,
+    train_ppo,
+)
 from itwalks.race import run_race
 from itwalks.registry import ObsMode, get_objects_dir, list_objects
 from itwalks.render import evaluate_interactive, render_object_video
@@ -51,12 +56,20 @@ def list_cmd(
 def train_cmd(
     object_name: str = typer.Argument(..., help="Object name (e.g. laptop, 3d_printer, random_blob_4)."),
     steps: int | None = typer.Option(None, help="Total training timesteps (defaults to object's default_steps)."),
-    envs: int = typer.Option(8, min=1, help="Number of parallel MuJoCo environments."),
+    envs: int | None = typer.Option(
+        None,
+        min=1,
+        help="Number of parallel MuJoCo environments (defaults to object's default_envs or 8).",
+    ),
     rollout_steps: int = typer.Option(128, min=16, help="Rollout steps per env per PPO iteration."),
     lr: float = typer.Option(3e-4, help="Initial Adam learning rate."),
     gamma: float = typer.Option(0.99, help="Discount factor for future rewards."),
     ent_coef: float = typer.Option(0.0, help="Entropy bonus coefficient for exploration."),
-    hidden_dim: int = typer.Option(64, help="MLP hidden width for actor & critic."),
+    hidden_dim: int | None = typer.Option(
+        None,
+        min=1,
+        help="MLP hidden width for actor & critic (defaults to object's default_hidden_dim or 64).",
+    ),
     seed: int = typer.Option(42, help="Random seed."),
     device: str = typer.Option("cpu", help="PyTorch device ('cpu', 'mps', or 'cuda')."),
     checkpoint_dir: str = typer.Option("checkpoints", help="Where to save .pt checkpoints."),
@@ -70,6 +83,18 @@ def train_cmd(
         "--obs-mode",
         help="Observation mode ('full', 'imu', or 'servo_only'; defaults to object.yaml).",
     ),
+    eval_interval: int = typer.Option(
+        25,
+        "--eval-interval",
+        min=0,
+        help="Run deterministic evaluation every N iterations to select best.pt (0 disables).",
+    ),
+    eval_seeds: int = typer.Option(
+        3,
+        "--eval-seeds",
+        min=1,
+        help="Number of fixed seeds used per deterministic evaluation.",
+    ),
     resume: bool = typer.Option(
         False, "--resume", help="Continue fine-tuning from existing best.pt/latest.pt checkpoint."
     ),
@@ -78,19 +103,27 @@ def train_cmd(
     from itwalks.registry import get_object_spec
 
     spec = get_object_spec(object_name)
+    resolved_steps, resolved_envs, resolved_hidden_dim = resolve_object_ppo_defaults(
+        spec,
+        steps=steps,
+        envs=envs,
+        hidden_dim=hidden_dim,
+    )
     cfg = PPOConfig(
-        total_timesteps=steps if steps is not None else spec.default_steps,
-        num_envs=envs,
+        total_timesteps=resolved_steps,
+        num_envs=resolved_envs,
         num_steps=rollout_steps,
         learning_rate=lr,
         gamma=gamma,
         ent_coef=ent_coef,
-        hidden_dim=hidden_dim,
+        hidden_dim=resolved_hidden_dim,
         seed=seed,
         device=device,
         checkpoint_dir=checkpoint_dir,
         checkpoint_metric=checkpoint_metric,
         obs_mode=obs_mode,
+        eval_interval=eval_interval,
+        eval_seeds=eval_seeds,
         resume=resume,
     )
     train_ppo(object_name, config=cfg)

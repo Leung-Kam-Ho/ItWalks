@@ -21,7 +21,16 @@ from typer.testing import CliRunner
 from itwalks.cli import app as cli_app
 from itwalks.env import ItWalksEnv
 from itwalks.export import export_policy
-from itwalks.ppo import PPOConfig, _compute_gae, load_policy, select_policy_action, train_ppo
+from itwalks.ppo import (
+    DeterministicEvalResult,
+    PPOConfig,
+    _compute_gae,
+    evaluate_policy_deterministic,
+    load_policy,
+    resolve_object_ppo_defaults,
+    select_policy_action,
+    train_ppo,
+)
 from itwalks.race import run_race
 from itwalks.registry import ActuatorConfig, ObjectSpec, get_object_spec, list_objects
 from itwalks.render import draw_video_overlay
@@ -2270,3 +2279,351 @@ def test_gitignore_allows_objects_and_readme_documents_checkpoint_metric() -> No
     assert "whenever mean distance improves" not in readme
     assert "--checkpoint-metric" in readme
     assert "`return` by default, or `distance` with `--checkpoint-metric distance`" in readme
+
+
+def test_object_yaml_ppo_defaults_parsing_and_validation(tmp_path: Path) -> None:
+    """object.yaml parses optional default_envs and default_hidden_dim and rejects invalid values."""
+    # Built-in defaults match tuned per-object configs.
+    desk_lamp = get_object_spec("desk_lamp")
+    assert desk_lamp.default_envs == 16
+    assert desk_lamp.default_hidden_dim is None
+
+    poppy = get_object_spec("poppy")
+    assert poppy.default_envs is None
+    assert poppy.default_hidden_dim == 128
+
+    laptop = get_object_spec("laptop")
+    assert laptop.default_envs is None
+    assert laptop.default_hidden_dim is None
+
+    # Custom object.yaml specifying both fields.
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="custom_defaults_bot", objects_dir=tmp_path)
+    cfg_path = dest / "object.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["default_steps"] = 123456
+    raw_cfg["default_envs"] = 12
+    raw_cfg["default_hidden_dim"] = 96
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+    spec = get_object_spec("custom_defaults_bot", objects_dir=tmp_path)
+    assert spec.default_steps == 123456
+    assert spec.default_envs == 12
+    assert spec.default_hidden_dim == 96
+    assert resolve_object_ppo_defaults(spec) == (123456, 12, 96)
+    assert resolve_object_ppo_defaults(spec, steps=500, envs=2, hidden_dim=32) == (500, 2, 32)
+
+    # Invalid values (non-positive ints or bools) raise ValueError / TypeError.
+    for key in ("default_envs", "default_hidden_dim"):
+        for bad_value, exc_type in ((0, ValueError), (-4, ValueError), (True, TypeError)):
+            bad_cfg = dict(raw_cfg)
+            bad_cfg[key] = bad_value
+            cfg_path.write_text(yaml.safe_dump(bad_cfg, sort_keys=False), encoding="utf-8")
+            with pytest.raises(exc_type, match=key):
+                get_object_spec("custom_defaults_bot", objects_dir=tmp_path)
+
+
+def test_cli_train_honors_object_yaml_defaults_and_cli_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit CLI flags override object.yaml defaults; omitted flags inherit object.yaml then PPOConfig."""
+    import itwalks.cli as cli_mod
+
+    objects_dir = tmp_path / "objects"
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="tuned_bot", objects_dir=objects_dir)
+    cfg_path = dest / "object.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["default_steps"] = 320_000
+    raw_cfg["default_envs"] = 16
+    raw_cfg["default_hidden_dim"] = 128
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+    # Also create an object without default_envs / default_hidden_dim to verify fallback to PPOConfig defaults.
+    scaffold_urdf_object(laptop_urdf, name="plain_bot", objects_dir=objects_dir)
+    monkeypatch.setenv("ITWALKS_OBJECTS_DIR", str(objects_dir))
+
+    captured: list[tuple[str, PPOConfig]] = []
+
+    def fake_train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
+        assert config is not None
+        captured.append((object_name, config))
+        return tmp_path / "best.pt"
+
+    monkeypatch.setattr(cli_mod, "train_ppo", fake_train_ppo)
+    runner = CliRunner()
+
+    # 1. Omitted flags inherit object.yaml defaults + eval defaults.
+    res = runner.invoke(cli_app, ["train", "tuned_bot"])
+    assert res.exit_code == 0, res.output
+    name, cfg = captured[-1]
+    assert name == "tuned_bot"
+    assert cfg.total_timesteps == 320_000
+    assert cfg.num_envs == 16
+    assert cfg.hidden_dim == 128
+    assert cfg.eval_interval == 25
+    assert cfg.eval_seeds == 3
+
+    # 2. Explicit CLI flags always override object.yaml defaults.
+    res = runner.invoke(
+        cli_app,
+        [
+            "train",
+            "tuned_bot",
+            "--steps",
+            "512",
+            "--envs",
+            "2",
+            "--hidden-dim",
+            "32",
+            "--eval-interval",
+            "0",
+            "--eval-seeds",
+            "5",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    _, cfg = captured[-1]
+    assert cfg.total_timesteps == 512
+    assert cfg.num_envs == 2
+    assert cfg.hidden_dim == 32
+    assert cfg.eval_interval == 0
+    assert cfg.eval_seeds == 5
+
+    # 3. Unset fields in object.yaml fall back to PPOConfig defaults (envs=8, hidden_dim=64).
+    res = runner.invoke(cli_app, ["train", "plain_bot"])
+    assert res.exit_code == 0, res.output
+    _, cfg = captured[-1]
+    assert cfg.num_envs == PPOConfig().num_envs
+    assert cfg.hidden_dim == PPOConfig().hidden_dim
+
+
+def test_deterministic_eval_selects_best_pt_and_supports_disable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Periodic deterministic evaluation drives best.pt selection and --eval-interval 0 disables it."""
+    import itwalks.ppo as ppo_mod
+
+    # 1. Real end-to-end deterministic eval matches reloaded best.pt exactly and preserves obs_rms.
+    e2e_dir = tmp_path / "e2e"
+    e2e_cfg = PPOConfig(
+        total_timesteps=64,
+        num_envs=1,
+        num_steps=32,
+        num_minibatches=2,
+        update_epochs=1,
+        hidden_dim=16,
+        seed=3,
+        checkpoint_dir=str(e2e_dir),
+        eval_interval=1,
+        eval_seeds=2,
+    )
+    best_path = train_ppo("laptop", config=e2e_cfg)
+    agent, obs_rms, meta = load_policy(best_path)
+    assert meta["eval_deterministic"] is True
+    assert meta["config"]["eval_interval"] == 1
+    assert meta["config"]["eval_seeds"] == 2
+
+    count_before = obs_rms.count
+    mean_before = obs_rms.mean.copy()
+    env = ItWalksEnv("laptop", obs_mode=meta["obs_mode"])
+    try:
+        agent.train()
+        eval_res_1 = evaluate_policy_deterministic(agent, obs_rms, env, num_seeds=2)
+        assert agent.training is True
+        eval_res_2 = evaluate_policy_deterministic(agent, obs_rms, env, num_seeds=2)
+        assert eval_res_1 == eval_res_2
+        assert eval_res_1.mean_return == pytest.approx(meta["mean_return"], rel=1e-5, abs=1e-5)
+        assert eval_res_1.mean_distance == pytest.approx(meta["mean_distance"], rel=1e-5, abs=1e-5)
+        assert obs_rms.count == count_before
+        assert np.allclose(obs_rms.mean, mean_before)
+    finally:
+        env.close()
+
+    # 2. Synthetic eval scores verify best.pt keeps the highest deterministic eval iteration,
+    #    ignores worse subsequent iterations, and runs on cadence + final iteration.
+    for metric, scripted in (
+        (
+            "return",
+            [
+                DeterministicEvalResult(10.0, 0.2, (10.0,), (0.2,)),
+                DeterministicEvalResult(25.0, 0.1, (25.0,), (0.1,)),
+                DeterministicEvalResult(12.0, 0.9, (12.0,), (0.9,)),
+            ],
+        ),
+        (
+            "distance",
+            [
+                DeterministicEvalResult(50.0, 0.4, (50.0,), (0.4,)),
+                DeterministicEvalResult(10.0, 1.5, (10.0,), (1.5,)),
+                DeterministicEvalResult(99.0, 0.8, (99.0,), (0.8,)),
+            ],
+        ),
+    ):
+        call_count = 0
+
+        def scripted_eval(
+            _agent,
+            _obs_rms,
+            _env,
+            num_seeds: int = 3,
+            seed_offset: int = 0,
+            device=None,
+            results: list[DeterministicEvalResult] = scripted,
+        ) -> DeterministicEvalResult:
+            nonlocal call_count
+            res = results[call_count]
+            call_count += 1
+            return res
+
+        monkeypatch.setattr(ppo_mod, "evaluate_policy_deterministic", scripted_eval)
+        ckpt_dir = tmp_path / f"scripted_{metric}"
+        best = train_ppo(
+            "laptop",
+            config=PPOConfig(
+                total_timesteps=96,
+                num_envs=1,
+                num_steps=32,
+                num_minibatches=2,
+                update_epochs=1,
+                hidden_dim=16,
+                seed=4,
+                checkpoint_dir=str(ckpt_dir),
+                checkpoint_metric=metric,  # type: ignore[arg-type]
+                eval_interval=1,
+                eval_seeds=2,
+            ),
+        )
+        assert call_count == 3
+        _, _, best_meta = load_policy(best)
+        _, _, latest_meta = load_policy(ckpt_dir / "laptop" / "latest.pt")
+        # Iteration 2 (global_step=64) won in both cases; iteration 3 (global_step=96) must not overwrite it.
+        assert best_meta["global_step"] == 64
+        assert best_meta["eval_deterministic"] is True
+        assert best_meta["mean_return"] == pytest.approx(scripted[1].mean_return)
+        assert best_meta["mean_distance"] == pytest.approx(scripted[1].mean_distance)
+        assert latest_meta["global_step"] == 96
+        assert latest_meta["mean_return"] == pytest.approx(scripted[2].mean_return)
+        assert latest_meta["mean_distance"] == pytest.approx(scripted[2].mean_distance)
+
+    # 3. Cadence eval_interval=2 on 3 iterations evaluates at iter 2 and iter 3 (final), not iter 1.
+    cadence_calls = 0
+
+    def counting_eval(
+        _agent, _obs_rms, _env, num_seeds: int = 3, seed_offset: int = 0, device=None
+    ) -> DeterministicEvalResult:
+        nonlocal cadence_calls
+        cadence_calls += 1
+        return DeterministicEvalResult(float(cadence_calls), 0.1 * cadence_calls, (1.0,), (0.1,))
+
+    monkeypatch.setattr(ppo_mod, "evaluate_policy_deterministic", counting_eval)
+    train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=96,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=5,
+            checkpoint_dir=str(tmp_path / "cadence"),
+            eval_interval=2,
+            eval_seeds=2,
+        ),
+    )
+    assert cadence_calls == 2
+
+    # 4. Resume from deterministic best.pt preserves best_metric and does not overwrite with worse eval.
+    resume_calls = 0
+
+    def worse_eval(
+        _agent, _obs_rms, _env, num_seeds: int = 3, seed_offset: int = 0, device=None
+    ) -> DeterministicEvalResult:
+        nonlocal resume_calls
+        resume_calls += 1
+        return DeterministicEvalResult(0.5, 0.05, (0.5,), (0.05,))
+
+    monkeypatch.setattr(ppo_mod, "evaluate_policy_deterministic", worse_eval)
+    train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=32,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=6,
+            checkpoint_dir=str(tmp_path / "cadence"),
+            eval_interval=1,
+            eval_seeds=2,
+            resume=True,
+        ),
+    )
+    # Same eval_seeds=2 on a deterministic checkpoint reuses stored best_metric (no extra baseline eval).
+    assert resume_calls == 1
+    _, _, preserved_meta = load_policy(tmp_path / "cadence" / "laptop" / "best.pt")
+    assert preserved_meta["mean_return"] == pytest.approx(2.0)
+
+    # 5. eval_interval=0 disables deterministic evaluation completely.
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("evaluate_policy_deterministic must not run when eval_interval=0")
+
+    monkeypatch.setattr(ppo_mod, "evaluate_policy_deterministic", fail_if_called)
+    disabled_dir = tmp_path / "disabled"
+    disabled_best = train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=7,
+            checkpoint_dir=str(disabled_dir),
+            eval_interval=0,
+        ),
+    )
+    _, _, disabled_meta = load_policy(disabled_best)
+    assert disabled_meta["eval_deterministic"] is False
+
+    # 6. Resuming a non-deterministic checkpoint with eval_interval > 0 runs a baseline eval first.
+    legacy_resume_calls = 0
+
+    def legacy_baseline_eval(
+        _agent, _obs_rms, _env, num_seeds: int = 3, seed_offset: int = 0, device=None
+    ) -> DeterministicEvalResult:
+        nonlocal legacy_resume_calls
+        legacy_resume_calls += 1
+        # Baseline (call 1) gets 5.0; training iter 1 (call 2) gets 2.0 -> should not overwrite.
+        score = 5.0 if legacy_resume_calls == 1 else 2.0
+        return DeterministicEvalResult(score, score * 0.1, (score,), (score * 0.1,))
+
+    monkeypatch.setattr(ppo_mod, "evaluate_policy_deterministic", legacy_baseline_eval)
+    train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=32,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=8,
+            checkpoint_dir=str(disabled_dir),
+            eval_interval=1,
+            eval_seeds=2,
+            resume=True,
+        ),
+    )
+    assert legacy_resume_calls == 2
+    _, _, still_legacy_meta = load_policy(disabled_best)
+    assert still_legacy_meta["eval_deterministic"] is False
+
+    # 7. Validation rejects invalid eval_interval / eval_seeds.
+    with pytest.raises(ValueError, match="eval_interval"):
+        train_ppo("laptop", config=PPOConfig(total_timesteps=32, num_envs=1, num_steps=32, eval_interval=-1))
+    with pytest.raises(ValueError, match="eval_seeds"):
+        train_ppo("laptop", config=PPOConfig(total_timesteps=32, num_envs=1, num_steps=32, eval_seeds=0))
