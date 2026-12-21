@@ -2049,3 +2049,128 @@ def test_desk_lamp_custom_reward_separates_hop_pitch_from_roll_and_yaw() -> None
             mujoco.mj_forward(env.model, env.data)
     finally:
         env.close()
+
+
+def test_reset_settles_10mm_spawn_to_floor_and_zeros_clock(tmp_path: Path) -> None:
+    """reset() settles objects spawned 10 mm above the floor, resets time=0.0, and refreshes data."""
+    urdf_path = tmp_path / "drop_bot.urdf"
+    urdf_path.write_text(
+        """<?xml version="1.0"?>
+<robot name="drop_bot">
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.20 0.20 0.10"/></geometry></collision>
+  </link>
+  <link name="arm">
+    <inertial><mass value="0.2"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.10 0.04 0.04"/></geometry></collision>
+  </link>
+  <joint name="hinge" type="revolute">
+    <parent link="base"/><child link="arm"/>
+    <origin xyz="0.10 0 0.02"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="5.0" velocity="5.0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+    scaffold_urdf_object(urdf_path, name="drop_bot", objects_dir=tmp_path)
+    spec = get_object_spec("drop_bot", objects_dir=tmp_path)
+    # Importer spawns 10 mm above floor (half-height 0.05 + 0.01 = 0.06).
+    assert spec.spawn_z == pytest.approx(0.06, abs=1e-4)
+
+    for obj in (spec, "desk_lamp", "laptop"):
+        env = ItWalksEnv(obj)
+        try:
+            obs, _ = env.reset(seed=0)
+            assert env.data.time == 0.0
+            assert env.data.ncon > 0
+            # Phase clock at t=0.0 is [sin(0), cos(0), sin(0), cos(0)] = [0, 1, 0, 1].
+            assert np.allclose(obs[-4:], [0.0, 1.0, 0.0, 1.0], atol=1e-6)
+
+            # Derived kinematics/contacts match a clean mj_forward at the returned state.
+            ref = mujoco.MjData(env.model)
+            ref.qpos[:] = env.data.qpos
+            ref.qvel[:] = env.data.qvel
+            ref.ctrl[:] = env.data.ctrl
+            ref.time = env.data.time
+            mujoco.mj_forward(env.model, ref)
+            assert np.allclose(env.data.xpos, ref.xpos, atol=1e-9)
+            assert np.allclose(env.data.xmat, ref.xmat, atol=1e-9)
+            assert np.allclose(env.data.subtree_com, ref.subtree_com, atol=1e-9)
+            assert env.data.ncon == ref.ncon
+
+            # First step advances time by exactly env.dt and phase_clock tracks t = env.dt.
+            obs1, _, _, _, _ = env.step(np.zeros(env.act_dim, dtype=np.float32))
+            assert env.data.time == pytest.approx(env.dt, abs=1e-9)
+            expected_clock_1 = np.array(
+                [
+                    np.sin(2.0 * np.pi * 1.0 * env.dt),
+                    np.cos(2.0 * np.pi * 1.0 * env.dt),
+                    np.sin(2.0 * np.pi * 2.5 * env.dt),
+                    np.cos(2.0 * np.pi * 2.5 * env.dt),
+                ],
+                dtype=np.float32,
+            )
+            assert np.allclose(obs1[-4:], expected_clock_1, atol=1e-6)
+        finally:
+            env.close()
+
+
+@pytest.mark.parametrize("obs_mode", ["servo_only", "imu", "full"])
+def test_step_refreshes_kinematics_contacts_and_preserves_actuator_force(
+    obs_mode: str,
+) -> None:
+    """step() refreshes xpos/xmat/subtree_com/contacts to post-mj_step qpos while keeping actuator_force valid."""
+    env = ItWalksEnv("desk_lamp", obs_mode=obs_mode)  # type: ignore[arg-type]
+    checked_steps = 0
+
+    def inspecting_reward(ctx: RewardContext) -> tuple[float, bool]:
+        nonlocal checked_steps
+        ref = mujoco.MjData(ctx.model)
+        ref.qpos[:] = ctx.data.qpos
+        ref.qvel[:] = ctx.data.qvel
+        ref.ctrl[:] = ctx.data.ctrl
+        ref.time = ctx.data.time
+        mujoco.mj_forward(ctx.model, ref)
+
+        assert np.allclose(ctx.data.xpos, ref.xpos, atol=1e-9)
+        assert np.allclose(ctx.data.xmat, ref.xmat, atol=1e-9)
+        assert np.allclose(ctx.data.subtree_com, ref.subtree_com, atol=1e-9)
+        assert np.allclose(ctx.pos, ref.subtree_com[ctx.obj_slice.root_body_id], atol=1e-9)
+        assert ctx.data.ncon == ref.ncon
+
+        forces = ctx.data.actuator_force[ctx.obj_slice.actuator_ids]
+        assert np.all(np.isfinite(forces))
+        assert np.any(np.abs(forces) > 1e-2)
+        checked_steps += 1
+        return 0.0, False
+
+    env._reward_fn = inspecting_reward
+    try:
+        env.reset(seed=0)
+        actions = [
+            np.array([0.8, -0.7, 0.6], dtype=np.float32),
+            np.array([-0.8, 0.7, -0.6], dtype=np.float32),
+            np.array([0.5, 0.8, -0.4], dtype=np.float32),
+        ]
+        for idx, action in enumerate(actions, start=1):
+            obs, _, terminated, truncated, _ = env.step(action)
+            assert not terminated and not truncated
+            assert env.data.time == pytest.approx(idx * env.dt, abs=1e-9)
+
+            # Returned observation must match a freshly forwarded copy of the post-step state.
+            ref = mujoco.MjData(env.model)
+            ref.qpos[:] = env.data.qpos
+            ref.qvel[:] = env.data.qvel
+            ref.ctrl[:] = env.data.ctrl
+            ref.time = env.data.time
+            mujoco.mj_forward(env.model, ref)
+            expected_obs = compute_object_observation(
+                env.model, ref, env.obj_slice, action, obs_mode=obs_mode  # type: ignore[arg-type]
+            )
+            assert np.allclose(obs, expected_obs, atol=1e-6)
+        assert checked_steps == len(actions)
+    finally:
+        env.close()
