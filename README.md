@@ -97,6 +97,29 @@ uv run itwalks race 3d_printer office_chair filing_cabinet laptop desk_lamp stap
 Add `--chaotic` to turn off lane collision isolation and let them crash into each other!
 Add `--allow-untrained` to preview the full race arena before training every object.
 
+### 6. Export a Policy for Hardware (MCU / SBC)
+
+Default training settings (`--obs-mode imu`, `--hidden-dim 64`, `--rollout-steps 128`, `--ent-coef 0.0`) are already tuned for deterministic, MCU-sized (~20 KB FP32) hardware deployment with a 6-axis IMU + servo feedback:
+
+```bash
+# 1. Train (defaults to `obs_mode=imu`, `hidden_dim=64`, ready for direct hardware export)
+uv run itwalks train laptop
+
+# 2. Export best.pt -> exports/laptop/ (policy.h, policy.json, policy.py, README.md)
+uv run itwalks export laptop --out exports/laptop
+
+# 3. Quick zero-dependency smoke test with plain Python
+python3 exports/laptop/policy.py
+```
+
+For IMU-free robots, pass `--obs-mode servo_only`; for sim-only training with privileged `z` and linear velocity, pass `--obs-mode full`.
+
+The export directory contains:
+- **`policy.h`** — single-header C99/C++ library for MCUs (ESP32, RP2040, STM32; zero `malloc`, depends only on `<math.h>`).
+- **`policy.json`** — FP32 weights, `RunningMeanStd` stats, observation slice layout, and actuator `[ctrl_low, ctrl_high]` ranges.
+- **`policy.py`** — pure-Python stdlib runner (`ItWalksPolicy`) for Raspberry Pi / Jetson / Linux SBCs.
+- **`README.md`** — generated pinout/layout table and copy-pasteable C99 & Python snippets for that object.
+
 ---
 
 ## CLI Reference
@@ -117,14 +140,16 @@ Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-sty
 | :--- | :--- | :--- |
 | `--steps INT` | object's `default_steps` | Total environment timesteps to train (e.g. `200000`, `1000000`) |
 | `--envs INT` | `8` | Number of parallel MuJoCo environments (`min=1`) |
-| `--rollout-steps INT` | `256` | Rollout steps collected per environment before each PPO update (`min=16`) |
+| `--rollout-steps INT` | `128` | Rollout steps collected per environment before each PPO update (`min=16`) |
 | `--lr FLOAT` | `3e-4` | Initial Adam learning rate (linearly annealed to `0` over the run) |
 | `--gamma FLOAT` | `0.99` | Discount factor for future rewards (try `0.995` for longer multi-step rocking) |
-| `--ent-coef FLOAT` | `0.001` | Entropy bonus coefficient for exploration (higher = wilder exploration) |
-| `--hidden-dim INT` | `128` | Hidden layer width for the 2-layer Tanh actor & critic MLPs |
+| `--ent-coef FLOAT` | `0.0` | Entropy bonus coefficient for exploration (`0.0` encourages deterministic hardware-ready gaits) |
+| `--hidden-dim INT` | `64` | Hidden layer width for the 2-layer Tanh actor & critic MLPs (~20 KB FP32 for MCUs; try `128`/`256` for complex robots like Poppy) |
 | `--seed INT` | `42` | Random seed for NumPy, PyTorch, and environments |
 | `--device TEXT` | `cpu` | PyTorch device: `cpu`, `mps`, or `cuda` (`cpu` is typically fastest for small MLPs) |
 | `--checkpoint-dir TEXT` | `checkpoints` | Directory where `best.pt` and `latest.pt` are saved |
+| `--checkpoint-metric TEXT` | `return` | Metric used to select `best.pt` (`return` or `distance`) |
+| `--obs-mode TEXT` | object's `obs_mode` (`imu`) | Observation mode: `imu` (default, 6-axis IMU + joints), `servo_only` (IMU-free), or `full` (sim-only privileged state) |
 | `--resume` | `False` | Continue fine-tuning from the existing `best.pt` / `latest.pt` checkpoint instead of starting fresh |
 
 **Training tips to push performance further:**
@@ -191,6 +216,34 @@ Generate a deterministic procedural articulated creature (`random_blob_<seed>`).
 | `--seed INT` | `4` | Deterministic seed (creates `random_blob_<seed>`) |
 | `--save / --no-save` | `--save` | Save `model.xml` + `object.yaml` into `objects/random_blob_<seed>/` |
 
+### `itwalks export <object_name>`
+Export a trained `.pt` checkpoint into a standalone, zero-dependency deployment directory (`policy.h`, `policy.json`, `policy.py`, `README.md`) for MCUs (ESP32, RP2040, STM32) and SBCs.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--out, -o PATH` | `exports/<object>` | Output directory for exported policy artifacts |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+
+**Observation modes (`obs_mode`, configurable via `object.yaml` or `itwalks train --obs-mode`):**
+- `imu` *(default, hardware-ready)*: `[gravity_local(3), ang_vel_local(3), joint_pos, joint_vel, prev_action, phase_clock(4)]` — 6-axis IMU + servo feedback
+- `servo_only`: `[joint_pos, joint_vel, prev_action, phase_clock(4)]` — IMU-free for simple 1–3 hinge robots
+- `full`: `[z, gravity_local(3), lin_vel_local(3), ang_vel_local(3), joint_pos, joint_vel, prev_action, phase_clock(4)]` — sim-only privileged state
+
+**Example C99 / MCU loop (`imu`):**
+```c
+#include "policy.h"
+
+itwalks_policy_state_t state;
+itwalks_policy_reset(&state);
+
+// Call at ITWALKS_CONTROL_HZ (e.g. 50 Hz):
+float ctrl_targets[ITWALKS_ACT_DIM];
+itwalks_policy_step(
+    &state, gravity_local, ang_vel_local, joint_pos, joint_vel, ITWALKS_CONTROL_DT, ctrl_targets
+);
+```
+
 ### `itwalks import-urdf <urdf_path>`
 Import any standard `.urdf` file into `objects/<name>/` with an auto-generated `object.yaml`.
 
@@ -239,6 +292,7 @@ ItWalks/
 │   ├── blob_generator.py    # Seeded procedural `random_blob_<N>` generator
 │   ├── race.py              # Multi-object race runner & leaderboard
 │   ├── render.py            # Offscreen MP4 renderer, overlays & viewer
+│   ├── export.py            # Dependency-free C99 / JSON / Python policy exporter
 │   ├── registry.py          # Auto-discovery for objects/
 │   └── cli.py               # `itwalks` CLI
 └── tests/                   # Physics, URDF, race, and PPO smoke tests

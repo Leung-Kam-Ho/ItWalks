@@ -426,6 +426,7 @@ def scaffold_urdf_object(urdf_path: Path, name: str, objects_dir: Path) -> Path:
         **measurements,
         "friction": [0.9, 0.02, 0.002],
         "self_collision": False,
+        "obs_mode": "imu",
         "default_steps": 250000,
         "actuators": actuators,
     }

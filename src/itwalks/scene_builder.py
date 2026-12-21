@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 
-from itwalks.registry import ObjectSpec
+from itwalks.registry import ObjectSpec, ObsMode, validate_obs_mode
 from itwalks.urdf_loader import load_object_mjspec
 
 ARENA_XML = """
@@ -277,33 +277,64 @@ def set_neutral_actuator_ctrl(
             data.ctrl[aid] = 0.0
 
 
+def describe_observation_layout(
+    obs_mode: ObsMode,
+    num_joints: int,
+    act_dim: int,
+) -> list[dict[str, int | str]]:
+    """Return ordered field slices for a given observation mode."""
+    mode = validate_obs_mode(obs_mode)
+    fields: list[tuple[str, int]] = []
+    if mode == "full":
+        fields.extend(
+            [
+                ("z", 1),
+                ("gravity_local", 3),
+                ("lin_vel_local", 3),
+                ("ang_vel_local", 3),
+            ]
+        )
+    elif mode == "imu":
+        fields.extend(
+            [
+                ("gravity_local", 3),
+                ("ang_vel_local", 3),
+            ]
+        )
+    fields.extend(
+        [
+            ("joint_pos", int(num_joints)),
+            ("joint_vel", int(num_joints)),
+            ("prev_action", int(act_dim)),
+            ("phase_clock", 4),
+        ]
+    )
+    layout: list[dict[str, int | str]] = []
+    cursor = 0
+    for name, size in fields:
+        layout.append({"name": name, "start": cursor, "end": cursor + size, "size": size})
+        cursor += size
+    return layout
+
+
 def compute_object_observation(
     model: mujoco.MjModel,
     data: mujoco.MjData,
     obj_slice: ObjectSlice,
     prev_action: np.ndarray,
+    obs_mode: ObsMode = "imu",
 ) -> np.ndarray:
-    """Compute the standardized yaw-invariant RL observation vector for an object."""
-    qpos_root = data.qpos[obj_slice.root_qpos_adr : obj_slice.root_qpos_adr + 7]
-    qvel_root = data.qvel[obj_slice.root_qvel_adr : obj_slice.root_qvel_adr + 6]
+    """Compute the standardized yaw-invariant RL observation vector for an object.
 
-    # Root CoM height (z) and body-frame orientation/velocity cues (yaw-invariant).
-    com = data.subtree_com[obj_slice.root_body_id]
-    z = float(com[2])
-    quat = qpos_root[3:7]
-
-    # Projected gravity vector in root frame (encodes roll/pitch without world yaw).
-    mat = np.zeros(9, dtype=np.float64)
-    mujoco.mju_quat2Mat(mat, quat)
-    rot = mat.reshape(3, 3)
-    gravity_local = rot.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
-
-    # Root linear and angular velocities in local frame.
-    lin_vel_local = rot.T @ qvel_root[0:3]
-    ang_vel_local = rot.T @ qvel_root[3:6]
+    Supported ``obs_mode`` values:
+    - ``"full"``: ``[z, gravity_local, lin_vel_local, ang_vel_local, j_pos, j_vel, prev_action, phase_clock]``
+    - ``"imu"``: ``[gravity_local, ang_vel_local, j_pos, j_vel, prev_action, phase_clock]``
+    - ``"servo_only"``: ``[j_pos, j_vel, prev_action, phase_clock]``
+    """
+    mode = validate_obs_mode(obs_mode)
 
     j_pos = data.qpos[obj_slice.joint_qpos_adrs]
-    j_vel = data.qvel[obj_slice.joint_qvel_adrs]
+    j_vel = np.clip(data.qvel[obj_slice.joint_qvel_adrs], -20.0, 20.0)
 
     # Multi-frequency phase clock (1.0 Hz & 2.5 Hz) lets deterministic policies
     # sustain rhythmic shaking, rocking, and hopping gaits instead of getting stuck
@@ -319,18 +350,42 @@ def compute_object_observation(
         dtype=np.float64,
     )
 
-    obs = np.concatenate(
+    parts: list[np.ndarray] = []
+    if mode in ("full", "imu"):
+        qpos_root = data.qpos[obj_slice.root_qpos_adr : obj_slice.root_qpos_adr + 7]
+        qvel_root = data.qvel[obj_slice.root_qvel_adr : obj_slice.root_qvel_adr + 6]
+
+        # Projected gravity vector in root frame (encodes roll/pitch without world yaw).
+        mat = np.zeros(9, dtype=np.float64)
+        mujoco.mju_quat2Mat(mat, qpos_root[3:7])
+        rot = mat.reshape(3, 3)
+        gravity_local = rot.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        ang_vel_local = rot.T @ qvel_root[3:6]
+
+        if mode == "full":
+            com = data.subtree_com[obj_slice.root_body_id]
+            z = float(com[2])
+            lin_vel_local = rot.T @ qvel_root[0:3]
+            parts.extend(
+                [
+                    np.array([z], dtype=np.float64),
+                    gravity_local,
+                    lin_vel_local,
+                    ang_vel_local,
+                ]
+            )
+        else:
+            parts.extend([gravity_local, ang_vel_local])
+
+    parts.extend(
         [
-            np.array([z], dtype=np.float64),
-            gravity_local,
-            lin_vel_local,
-            ang_vel_local,
             j_pos,
-            np.clip(j_vel, -20.0, 20.0),
+            j_vel,
             prev_action.astype(np.float64),
             phase_clock,
         ]
     )
+    obs = np.concatenate(parts)
     return obs.astype(np.float32)
 
 

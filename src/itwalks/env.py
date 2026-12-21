@@ -8,7 +8,7 @@ import gymnasium as gym
 import mujoco
 import numpy as np
 
-from itwalks.registry import ObjectSpec, get_object_spec
+from itwalks.registry import ObjectSpec, ObsMode, get_object_spec, validate_obs_mode
 from itwalks.rewards import RewardContext, evaluate_reward, load_reward_fn
 from itwalks.scene_builder import (
     build_single_object_model,
@@ -34,10 +34,14 @@ class ItWalksEnv(gym.Env):
         render_mode: str | None = None,
         render_width: int = 1280,
         render_height: int = 720,
+        obs_mode: ObsMode | None = None,
     ) -> None:
         super().__init__()
         self.spec_obj: ObjectSpec = (
             get_object_spec(object_spec) if isinstance(object_spec, str) else object_spec
+        )
+        self.obs_mode: ObsMode = validate_obs_mode(
+            obs_mode if obs_mode is not None else self.spec_obj.obs_mode
         )
         self.render_mode = render_mode
         self.render_width = render_width
@@ -106,7 +110,13 @@ class ItWalksEnv(gym.Env):
         self._camera.lookat[:] = [0.0, 0.0, 0.25]
 
     def _get_obs(self) -> np.ndarray:
-        return compute_object_observation(self.model, self.data, self.obj_slice, self.prev_action)
+        return compute_object_observation(
+            self.model,
+            self.data,
+            self.obj_slice,
+            self.prev_action,
+            obs_mode=self.obs_mode,
+        )
 
     def _root_pos(self) -> np.ndarray:
         return self.data.subtree_com[self.obj_slice.root_body_id].copy()

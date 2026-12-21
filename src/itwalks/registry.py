@@ -9,6 +9,18 @@ from typing import Literal
 
 import yaml
 
+ObsMode = Literal["full", "imu", "servo_only"]
+VALID_OBS_MODES: tuple[ObsMode, ...] = ("full", "imu", "servo_only")
+
+
+def validate_obs_mode(obs_mode: str) -> ObsMode:
+    """Validate an observation mode string and return it typed as ObsMode."""
+    if obs_mode not in VALID_OBS_MODES:
+        raise ValueError(
+            f"Unsupported obs_mode '{obs_mode}'. Expected one of: {', '.join(VALID_OBS_MODES)}."
+        )
+    return obs_mode  # type: ignore[return-value]
+
 
 @dataclass
 class ActuatorConfig:
@@ -45,6 +57,7 @@ class ObjectSpec:
     default_steps: int = 250_000
     frame_skip: int = 5
     episode_steps: int = 500
+    obs_mode: ObsMode = "imu"
     ctrl_cost_weight: float = 0.001
     lateral_cost_weight: float = 0.05
     camera_distance: float = 2.6
@@ -122,6 +135,7 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         reward_path = None
 
     actuators = [_parse_actuator(a) for a in data.get("actuators", [])]
+    obs_mode = validate_obs_mode(str(data.get("obs_mode", "imu")))
 
     return ObjectSpec(
         name=name,
@@ -144,6 +158,7 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         default_steps=int(data.get("default_steps", 250_000)),
         frame_skip=int(data.get("frame_skip", 5)),
         episode_steps=int(data.get("episode_steps", 500)),
+        obs_mode=obs_mode,
         ctrl_cost_weight=float(data.get("ctrl_cost_weight", 0.001)),
         lateral_cost_weight=float(data.get("lateral_cost_weight", 0.05)),
         camera_distance=float(data.get("camera_distance", 2.6)),

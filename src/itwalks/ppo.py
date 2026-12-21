@@ -18,7 +18,7 @@ from torch import nn
 from torch.distributions.normal import Normal
 
 from itwalks.env import ItWalksEnv
-from itwalks.registry import ObjectSpec, get_object_spec
+from itwalks.registry import ObjectSpec, ObsMode, get_object_spec, validate_obs_mode
 
 # ---------------------------------------------------------------------------
 # Online Observation & Reward Normalization (stored cleanly in checkpoints)
@@ -142,7 +142,7 @@ class ActorCritic(nn.Module):
 class PPOConfig:
     total_timesteps: int = 250_000
     num_envs: int = 8
-    num_steps: int = 256
+    num_steps: int = 128
     learning_rate: float = 3e-4
     anneal_lr: bool = True
     gamma: float = 0.99
@@ -152,20 +152,21 @@ class PPOConfig:
     norm_adv: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
-    ent_coef: float = 0.001
+    ent_coef: float = 0.0
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
-    hidden_dim: int = 128
+    hidden_dim: int = 64
     seed: int = 42
     device: str = "cpu"
     checkpoint_dir: str = "checkpoints"
     checkpoint_metric: Literal["return", "distance"] = "return"
+    obs_mode: ObsMode | None = None
     resume: bool = False
 
 
-def _make_env_fn(object_name: str, seed: int):
+def _make_env_fn(object_name: str, seed: int, obs_mode: ObsMode | None = None):
     def _thunk() -> ItWalksEnv:
-        env = ItWalksEnv(object_name)
+        env = ItWalksEnv(object_name, obs_mode=obs_mode)
         env.action_space.seed(seed)
         return env
 
@@ -181,11 +182,13 @@ def save_checkpoint(
     global_step: int,
     mean_distance: float,
     mean_return: float,
+    obs_mode: ObsMode = "imu",
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "object_name": spec.name,
+            "obs_mode": obs_mode,
             "obs_dim": int(obs_rms.mean.shape[0]),
             "act_dim": int(agent.actor_logstd.shape[1]),
             "hidden_dim": config.hidden_dim,
@@ -291,9 +294,49 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     torch.manual_seed(cfg.seed)
     device = torch.device(cfg.device)
 
+    save_dir = Path(cfg.checkpoint_dir) / spec.name
+    best_path = save_dir / "best.pt"
+    latest_path = save_dir / "latest.pt"
+
+    resumed_from: Path | None = None
+    best_metric = -float("inf")
+    loaded_agent: ActorCritic | None = None
+    loaded_obs_rms: RunningMeanStd | None = None
+
+    if cfg.resume:
+        ckpt_path = default_checkpoint_path(spec.name, cfg.checkpoint_dir)
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(
+                f"Cannot resume: no checkpoint found at {ckpt_path}. "
+                f"Run without --resume first."
+            )
+        loaded_agent, loaded_obs_rms, ckpt_meta = load_policy(ckpt_path, device=str(device))
+        ckpt_obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
+        if cfg.obs_mode is not None:
+            resolved_obs_mode = validate_obs_mode(cfg.obs_mode)
+            if resolved_obs_mode != ckpt_obs_mode:
+                raise ValueError(
+                    f"Cannot resume from {ckpt_path}: checkpoint obs_mode='{ckpt_obs_mode}' "
+                    f"does not match requested obs_mode='{resolved_obs_mode}'."
+                )
+        else:
+            resolved_obs_mode = ckpt_obs_mode
+        cfg.hidden_dim = int(ckpt_meta.get("hidden_dim", cfg.hidden_dim))
+        metric_key = "mean_return" if cfg.checkpoint_metric == "return" else "mean_distance"
+        best_metric = float(ckpt_meta.get(metric_key, -float("inf")))
+        resumed_from = ckpt_path
+    else:
+        resolved_obs_mode = validate_obs_mode(
+            cfg.obs_mode if cfg.obs_mode is not None else spec.obs_mode
+        )
+    cfg.obs_mode = resolved_obs_mode
+
     # Parallel vectorized environments (Sync for 1 env, Async multiprocessing for >=2 envs).
     # Use SAME_STEP autoreset so done steps expose final_obs/final_info without dummy transitions.
-    env_fns = [_make_env_fn(spec.name, cfg.seed + i) for i in range(cfg.num_envs)]
+    env_fns = [
+        _make_env_fn(spec.name, cfg.seed + i, obs_mode=resolved_obs_mode)
+        for i in range(cfg.num_envs)
+    ]
     if cfg.num_envs == 1:
         envs: gym.vector.VectorEnv = gym.vector.SyncVectorEnv(
             env_fns, autoreset_mode=gym.vector.AutoresetMode.SAME_STEP
@@ -310,32 +353,16 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     minibatch_size = max(1, batch_size // cfg.num_minibatches)
     num_iterations = max(1, cfg.total_timesteps // batch_size)
 
-    save_dir = Path(cfg.checkpoint_dir) / spec.name
-    best_path = save_dir / "best.pt"
-    latest_path = save_dir / "latest.pt"
-
-    resumed_from: Path | None = None
-    best_metric = -float("inf")
-    if cfg.resume:
-        ckpt_path = default_checkpoint_path(spec.name, cfg.checkpoint_dir)
-        if not ckpt_path.is_file():
-            envs.close()
-            raise FileNotFoundError(
-                f"Cannot resume: no checkpoint found at {ckpt_path}. "
-                f"Run without --resume first."
-            )
-        agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device=str(device))
-        if int(obs_rms.mean.shape[0]) != obs_dim:
+    if loaded_agent is not None and loaded_obs_rms is not None:
+        if int(loaded_obs_rms.mean.shape[0]) != obs_dim:
             envs.close()
             raise ValueError(
-                f"Cannot resume from {ckpt_path}: checkpoint obs_dim={int(obs_rms.mean.shape[0])} "
+                f"Cannot resume from {resumed_from}: checkpoint obs_dim={int(loaded_obs_rms.mean.shape[0])} "
                 f"does not match environment obs_dim={obs_dim}. Run without --resume to train fresh."
             )
+        agent = loaded_agent
+        obs_rms = loaded_obs_rms
         agent.train()
-        cfg.hidden_dim = int(ckpt_meta.get("hidden_dim", cfg.hidden_dim))
-        metric_key = "mean_return" if cfg.checkpoint_metric == "return" else "mean_distance"
-        best_metric = float(ckpt_meta.get(metric_key, -float("inf")))
-        resumed_from = ckpt_path
     else:
         agent = ActorCritic(obs_dim, act_dim, hidden_dim=cfg.hidden_dim).to(device)
         obs_rms = RunningMeanStd(shape=(obs_dim,))
@@ -361,8 +388,8 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     resume_note = f", resumed={resumed_from}" if resumed_from is not None else ""
     print(
         f"[ItWalks CleanRL PPO] Training '{spec.display_name}' ({spec.name}) | "
-        f"obs_dim={obs_dim}, act_dim={act_dim}, envs={cfg.num_envs}, "
-        f"steps={cfg.total_timesteps:,}, iters={num_iterations}{resume_note}"
+        f"obs_mode={resolved_obs_mode}, obs_dim={obs_dim}, act_dim={act_dim}, "
+        f"envs={cfg.num_envs}, steps={cfg.total_timesteps:,}, iters={num_iterations}{resume_note}"
     )
 
     global_step = 0
@@ -531,7 +558,15 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
             if has_metric and current_metric > best_metric:
                 best_metric = current_metric
                 save_checkpoint(
-                    best_path, agent, obs_rms, spec, cfg, global_step, mean_dist, mean_ret
+                    best_path,
+                    agent,
+                    obs_rms,
+                    spec,
+                    cfg,
+                    global_step,
+                    mean_dist,
+                    mean_ret,
+                    obs_mode=resolved_obs_mode,
                 )
 
             if iteration == 1 or iteration % max(1, num_iterations // 20) == 0 or iteration == num_iterations:
@@ -547,11 +582,27 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 )
 
         save_checkpoint(
-            latest_path, agent, obs_rms, spec, cfg, global_step, mean_dist, mean_ret
+            latest_path,
+            agent,
+            obs_rms,
+            spec,
+            cfg,
+            global_step,
+            mean_dist,
+            mean_ret,
+            obs_mode=resolved_obs_mode,
         )
         if not best_path.is_file():
             save_checkpoint(
-                best_path, agent, obs_rms, spec, cfg, global_step, mean_dist, mean_ret
+                best_path,
+                agent,
+                obs_rms,
+                spec,
+                cfg,
+                global_step,
+                mean_dist,
+                mean_ret,
+                obs_mode=resolved_obs_mode,
             )
     finally:
         envs.close()

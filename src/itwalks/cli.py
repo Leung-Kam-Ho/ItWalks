@@ -9,9 +9,10 @@ import torch
 import typer
 
 from itwalks.blob_generator import save_random_blob
+from itwalks.export import export_policy
 from itwalks.ppo import PPOConfig, default_checkpoint_path, train_ppo
 from itwalks.race import run_race
-from itwalks.registry import get_objects_dir, list_objects
+from itwalks.registry import ObsMode, get_objects_dir, list_objects
 from itwalks.render import evaluate_interactive, render_object_video
 from itwalks.urdf_loader import scaffold_urdf_object
 
@@ -51,11 +52,11 @@ def train_cmd(
     object_name: str = typer.Argument(..., help="Object name (e.g. laptop, 3d_printer, random_blob_4)."),
     steps: int | None = typer.Option(None, help="Total training timesteps (defaults to object's default_steps)."),
     envs: int = typer.Option(8, min=1, help="Number of parallel MuJoCo environments."),
-    rollout_steps: int = typer.Option(256, min=16, help="Rollout steps per env per PPO iteration."),
+    rollout_steps: int = typer.Option(128, min=16, help="Rollout steps per env per PPO iteration."),
     lr: float = typer.Option(3e-4, help="Initial Adam learning rate."),
     gamma: float = typer.Option(0.99, help="Discount factor for future rewards."),
-    ent_coef: float = typer.Option(0.001, help="Entropy bonus coefficient for exploration."),
-    hidden_dim: int = typer.Option(128, help="MLP hidden width for actor & critic."),
+    ent_coef: float = typer.Option(0.0, help="Entropy bonus coefficient for exploration."),
+    hidden_dim: int = typer.Option(64, help="MLP hidden width for actor & critic."),
     seed: int = typer.Option(42, help="Random seed."),
     device: str = typer.Option("cpu", help="PyTorch device ('cpu', 'mps', or 'cuda')."),
     checkpoint_dir: str = typer.Option("checkpoints", help="Where to save .pt checkpoints."),
@@ -63,6 +64,11 @@ def train_cmd(
         "return",
         "--checkpoint-metric",
         help="Metric used to select best.pt ('return' or 'distance').",
+    ),
+    obs_mode: ObsMode | None = typer.Option(
+        None,
+        "--obs-mode",
+        help="Observation mode ('full', 'imu', or 'servo_only'; defaults to object.yaml).",
     ),
     resume: bool = typer.Option(
         False, "--resume", help="Continue fine-tuning from existing best.pt/latest.pt checkpoint."
@@ -84,6 +90,7 @@ def train_cmd(
         device=device,
         checkpoint_dir=checkpoint_dir,
         checkpoint_metric=checkpoint_metric,
+        obs_mode=obs_mode,
         resume=resume,
     )
     train_ppo(object_name, config=cfg)
@@ -201,6 +208,27 @@ def generate_blob_cmd(
         typer.echo(f"Saved procedural blob -> {dest}")
     else:
         typer.echo(f"You can use `random_blob_{seed}` directly in `itwalks train` / `render` / `race`!")
+
+
+@app.command("export")
+def export_cmd(
+    object_name: str = typer.Argument(..., help="Object name to export (e.g. laptop, poppy)."),
+    out: Path | None = typer.Option(
+        None, "--out", "-o", help="Output directory (default: exports/<object>)."
+    ),
+    checkpoint: Path | None = typer.Option(None, help="Explicit path to a .pt checkpoint."),
+    checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
+) -> None:
+    """Export a trained policy to dependency-free C99, JSON, and Python files."""
+    result = export_policy(
+        object_name=object_name,
+        output_dir=out,
+        checkpoint_path=checkpoint,
+        checkpoint_dir=checkpoint_dir,
+    )
+    typer.echo(f"Exported {result.object_name} ({result.obs_mode}) -> {result.output_dir}")
+    for file_path in result.files:
+        typer.echo(f"  - {file_path.name}")
 
 
 @app.command("import-urdf")

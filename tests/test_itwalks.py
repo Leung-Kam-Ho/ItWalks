@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
+import shutil
 import struct
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,13 +15,21 @@ import numpy as np
 import pytest
 import torch
 import yaml
+from typer.testing import CliRunner
 
+from itwalks.cli import app as cli_app
 from itwalks.env import ItWalksEnv
-from itwalks.ppo import PPOConfig, _compute_gae, load_policy, train_ppo
+from itwalks.export import export_policy
+from itwalks.ppo import PPOConfig, _compute_gae, load_policy, select_policy_action, train_ppo
 from itwalks.race import run_race
 from itwalks.registry import ActuatorConfig, ObjectSpec, get_object_spec, list_objects
 from itwalks.render import draw_video_overlay
-from itwalks.scene_builder import build_race_model, compute_object_observation
+from itwalks.scene_builder import (
+    build_race_model,
+    compute_object_observation,
+    describe_observation_layout,
+    map_normalized_action,
+)
 from itwalks.urdf_loader import load_object_mjspec, scaffold_urdf_object
 
 ALL_OBJECT_NAMES = [
@@ -825,3 +837,263 @@ def test_poppy_reward_upper_body_cost_independent_of_actuator_order() -> None:
     finally:
         env_normal.close()
         env_reversed.close()
+
+
+def test_obs_modes_dimensions_and_sensor_invariance(tmp_path: Path) -> None:
+    """full, imu, and servo_only expose only the sensors available in each mode."""
+    # Hardware-ready defaults out of the box.
+    default_cfg = PPOConfig()
+    assert default_cfg.hidden_dim == 64
+    assert default_cfg.num_steps == 128
+    assert default_cfg.ent_coef == 0.0
+    assert get_object_spec("laptop").obs_mode == "imu"
+
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="imu_laptop", objects_dir=tmp_path)
+    cfg = yaml.safe_load((dest / "object.yaml").read_text(encoding="utf-8"))
+    assert cfg["obs_mode"] == "imu"
+    cfg["obs_mode"] = "servo_only"
+    (dest / "object.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    spec_yaml = get_object_spec("imu_laptop", objects_dir=tmp_path)
+    assert spec_yaml.obs_mode == "servo_only"
+
+    cfg["obs_mode"] = "invalid_mode"
+    (dest / "object.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported obs_mode"):
+        get_object_spec("imu_laptop", objects_dir=tmp_path)
+
+    env = ItWalksEnv("laptop")
+    try:
+        env.reset(seed=0)
+        qpos_adr = env.obj_slice.root_qpos_adr
+        qvel_adr = env.obj_slice.root_qvel_adr
+        n_j = len(env.obj_slice.joint_qpos_adrs)
+        n_a = len(env.obj_slice.actuator_ids)
+        prev = np.array([0.3], dtype=np.float32)
+
+        obs_full_0 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "full")
+        obs_imu_0 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "imu")
+        obs_srv_0 = compute_object_observation(
+            env.model, env.data, env.obj_slice, prev, "servo_only"
+        )
+        assert obs_full_0.shape == (describe_observation_layout("full", n_j, n_a)[-1]["end"],)
+        assert obs_imu_0.shape == (describe_observation_layout("imu", n_j, n_a)[-1]["end"],)
+        assert obs_srv_0.shape == (describe_observation_layout("servo_only", n_j, n_a)[-1]["end"],)
+        assert obs_full_0.shape[0] - obs_imu_0.shape[0] == 4  # z(1) + lin_vel(3)
+        assert obs_imu_0.shape[0] - obs_srv_0.shape[0] == 6  # gravity(3) + ang_vel(3)
+
+        # Changing z and linear velocity affects only `full`, not `imu` or `servo_only`.
+        env.data.qpos[qpos_adr + 2] += 0.5
+        env.data.qvel[qvel_adr : qvel_adr + 3] = [1.2, -0.4, 0.8]
+        mujoco.mj_forward(env.model, env.data)
+        obs_full_1 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "full")
+        obs_imu_1 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "imu")
+        obs_srv_1 = compute_object_observation(
+            env.model, env.data, env.obj_slice, prev, "servo_only"
+        )
+        assert not np.allclose(obs_full_0, obs_full_1)
+        assert np.allclose(obs_imu_0, obs_imu_1)
+        assert np.allclose(obs_srv_0, obs_srv_1)
+
+        # Pitching the base and adding angular velocity affects `imu`, not `servo_only`.
+        pitch = 0.4
+        env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = [np.cos(0.5 * pitch), 0.0, np.sin(0.5 * pitch), 0.0]
+        env.data.qvel[qvel_adr + 3 : qvel_adr + 6] = [0.2, -0.7, 0.5]
+        mujoco.mj_forward(env.model, env.data)
+        obs_imu_2 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "imu")
+        obs_srv_2 = compute_object_observation(
+            env.model, env.data, env.obj_slice, prev, "servo_only"
+        )
+        assert not np.allclose(obs_imu_1, obs_imu_2)
+        assert np.allclose(obs_srv_1, obs_srv_2)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("obs_mode", ["full", "imu", "servo_only"])
+def test_train_resume_and_export_parity_python_and_c99(tmp_path: Path, obs_mode: str) -> None:
+    """Train with obs_mode, export standalone bundle, and verify PyTorch == Python == C99."""
+    ckpt_dir = tmp_path / "ckpts"
+    cfg = PPOConfig(
+        total_timesteps=128,
+        num_envs=1,
+        num_steps=64,
+        num_minibatches=2,
+        update_epochs=1,
+        hidden_dim=16,
+        seed=5,
+        checkpoint_dir=str(ckpt_dir),
+        obs_mode=obs_mode,  # type: ignore[arg-type]
+    )
+    ckpt_path = train_ppo("laptop", config=cfg)
+    agent, obs_rms, meta = load_policy(ckpt_path)
+    assert meta["obs_mode"] == obs_mode
+
+    # Resuming with obs_mode=None inherits checkpoint obs_mode; conflicting mode raises ValueError.
+    train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=64,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=6,
+            checkpoint_dir=str(ckpt_dir),
+            resume=True,
+        ),
+    )
+    other_mode = "imu" if obs_mode != "imu" else "servo_only"
+    with pytest.raises(ValueError, match="obs_mode"):
+        train_ppo(
+            "laptop",
+            config=PPOConfig(
+                total_timesteps=64,
+                num_envs=1,
+                num_steps=64,
+                num_minibatches=2,
+                update_epochs=1,
+                hidden_dim=16,
+                seed=7,
+                checkpoint_dir=str(ckpt_dir),
+                obs_mode=other_mode,  # type: ignore[arg-type]
+                resume=True,
+            ),
+        )
+
+    # Race runner loads checkpoint and honors its saved obs_mode.
+    race_results = run_race(["laptop"], output_path=None, checkpoint_dir=ckpt_dir, steps=3)
+    assert len(race_results) == 1 and race_results[0].trained
+
+    # Export via CLI command and verify generated artifacts.
+    out_dir = tmp_path / f"export_{obs_mode}"
+    runner = CliRunner()
+    cli_res = runner.invoke(
+        cli_app,
+        ["export", "laptop", "--out", str(out_dir), "--checkpoint-dir", str(ckpt_dir)],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    for fname in ("policy.json", "policy.h", "policy.py", "README.md"):
+        assert (out_dir / fname).is_file()
+
+    payload = json.loads((out_dir / "policy.json").read_text(encoding="utf-8"))
+    assert payload["obs_mode"] == obs_mode
+    assert payload["obs_dim"] == meta["obs_dim"]
+    assert payload["act_dim"] == meta["act_dim"]
+    assert payload["hidden_dim"] == 16
+
+    # Reload freshly exported checkpoint weights for exact parity comparison.
+    agent, obs_rms, _ = load_policy(ckpt_path)
+
+    # Load standalone policy.py dynamically (no ItWalks/PyTorch imports).
+    mod_spec = importlib.util.spec_from_file_location(f"exported_policy_{obs_mode}", out_dir / "policy.py")
+    assert mod_spec is not None and mod_spec.loader is not None
+    exported_mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(exported_mod)
+    py_policy = exported_mod.ItWalksPolicy(out_dir / "policy.json")
+
+    env = ItWalksEnv("laptop", obs_mode=obs_mode)  # type: ignore[arg-type]
+    try:
+        env.reset(seed=3)
+        dt = env.dt
+        z_val = 0.25
+        grav = [0.1, -0.05, -0.99]
+        lin_vel = [0.3, -0.1, 0.02]
+        ang_vel = [0.05, -0.2, 0.15]
+        j_pos = [0.8]
+        j_vel = [-1.4]
+
+        # Multi-step parity between standalone policy.py and PyTorch select_policy_action.
+        py_policy.reset()
+        prev_act = np.zeros(env.act_dim, dtype=np.float32)
+        py_ctrls: list[list[float]] = []
+        torch_ctrls: list[np.ndarray] = []
+        for step_idx in range(3):
+            t_sec = step_idx * dt
+            obs_py = py_policy.build_obs(
+                j_pos,
+                j_vel,
+                gravity_local=grav,
+                ang_vel_local=ang_vel,
+                z=z_val,
+                lin_vel_local=lin_vel,
+                prev_action=prev_act.tolist(),
+                time_sec=t_sec,
+            )
+            obs_np = np.asarray(obs_py, dtype=np.float32)
+            torch_act = select_policy_action(agent, obs_rms, obs_np, stochastic=False)
+            py_act = np.asarray(py_policy.forward(obs_py), dtype=np.float32)
+            assert np.allclose(py_act, torch_act, atol=1e-5)
+
+            py_ctrl = py_policy.step(
+                j_pos,
+                j_vel,
+                gravity_local=grav,
+                ang_vel_local=ang_vel,
+                z=z_val,
+                lin_vel_local=lin_vel,
+                dt=dt,
+            )
+            torch_ctrl = map_normalized_action(env.obj_slice, torch_act)
+            assert np.allclose(py_ctrl, torch_ctrl, atol=1e-5)
+            py_ctrls.append(py_ctrl)
+            torch_ctrls.append(torch_ctrl)
+            prev_act = torch_act
+    finally:
+        env.close()
+
+    # Compile and execute generated C99 policy.h if a C compiler is installed.
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if cc is not None:
+        if obs_mode == "servo_only":
+            c_step = "itwalks_policy_step(&st, jpos, jvel, dt, ctrl);"
+        elif obs_mode == "imu":
+            c_step = "itwalks_policy_step(&st, grav, avel, jpos, jvel, dt, ctrl);"
+        else:
+            c_step = "itwalks_policy_step(&st, 0.25f, grav, lvel, avel, jpos, jvel, dt, ctrl);"
+
+        c_src = tmp_path / f"test_{obs_mode}.c"
+        c_bin = tmp_path / f"test_{obs_mode}"
+        c_src.write_text(
+            f"""#include <stdio.h>
+#include "policy.h"
+
+int main(void) {{
+    itwalks_policy_state_t st;
+    itwalks_policy_reset(&st);
+    const float grav[3] = {{0.1f, -0.05f, -0.99f}};
+    const float lvel[3] = {{0.3f, -0.1f, 0.02f}};
+    const float avel[3] = {{0.05f, -0.2f, 0.15f}};
+    const float jpos[1] = {{0.8f}};
+    const float jvel[1] = {{-1.4f}};
+    const float dt = ITWALKS_CONTROL_DT;
+    float ctrl[ITWALKS_ACT_DIM];
+    (void)grav; (void)lvel; (void)avel;
+    for (int k = 0; k < 3; ++k) {{
+        {c_step}
+        printf("%.8f\\n", ctrl[0]);
+    }}
+    return 0;
+}}
+""",
+            encoding="utf-8",
+        )
+        compile_res = subprocess.run(
+            [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{out_dir}", str(c_src), "-lm", "-o", str(c_bin)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert compile_res.returncode == 0, f"C99 compile failed:\n{compile_res.stderr}"
+        run_res = subprocess.run([str(c_bin)], capture_output=True, text=True, check=True)
+        c_vals = [float(line.strip()) for line in run_res.stdout.strip().splitlines()]
+        assert len(c_vals) == 3
+        for c_val, torch_ctrl in zip(c_vals, torch_ctrls):
+            assert c_val == pytest.approx(float(torch_ctrl[0]), abs=1e-4)
+
+    # Also exercise export_policy() directly with explicit checkpoint path.
+    direct_res = export_policy("laptop", output_dir=tmp_path / f"direct_{obs_mode}", checkpoint_path=ckpt_path)
+    assert direct_res.obs_mode == obs_mode
+    assert direct_res.fp32_bytes > 0

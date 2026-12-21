@@ -1,0 +1,741 @@
+"""Export trained ItWalks policies to dependency-free C99, JSON, and Python artifacts."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import mujoco
+import numpy as np
+
+from itwalks.ppo import default_checkpoint_path, load_policy
+from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
+from itwalks.scene_builder import build_single_object_model, describe_observation_layout
+
+_OBS_CLIP = 10.0
+_JOINT_VEL_CLIP = 20.0
+_PHASE_CLOCK_HZ = (1.0, 2.5)
+_OBS_MODE_IDS: dict[ObsMode, int] = {"full": 0, "imu": 1, "servo_only": 2}
+
+
+@dataclass(frozen=True)
+class ExportResult:
+    """Summary of exported policy artifacts."""
+
+    output_dir: Path
+    object_name: str
+    obs_mode: ObsMode
+    obs_dim: int
+    act_dim: int
+    hidden_dim: int
+    fp32_bytes: int
+    files: tuple[Path, ...]
+
+
+def _c_float(value: float) -> str:
+    val = float(np.float32(value))
+    if val == 0.0:
+        return "0.0f"
+    text = f"{val:.9g}"
+    if "." not in text and "e" not in text and "E" not in text:
+        text += ".0"
+    return f"{text}f"
+
+
+def _format_c_array(name: str, values: np.ndarray, per_line: int = 8) -> str:
+    flat = np.asarray(values, dtype=np.float32).ravel()
+    lines = [f"static const float {name}[{flat.size}] = {{"]
+    for start in range(0, flat.size, per_line):
+        chunk = ", ".join(_c_float(float(v)) for v in flat[start : start + per_line])
+        suffix = "," if start + per_line < flat.size else ""
+        lines.append(f"    {chunk}{suffix}")
+    lines.append("};")
+    return "\n".join(lines)
+
+
+def _infer_actuator_type(model: mujoco.MjModel, aid: int) -> str:
+    if int(model.actuator_biastype[aid]) == int(mujoco.mjtBias.mjBIAS_AFFINE):
+        return "position" if float(model.actuator_biasprm[aid, 1]) != 0.0 else "velocity"
+    return "motor"
+
+
+def _render_c_header(payload: dict[str, Any]) -> str:
+    obs_mode: ObsMode = payload["obs_mode"]
+    obs_dim = int(payload["obs_dim"])
+    act_dim = int(payload["act_dim"])
+    hidden_dim = int(payload["hidden_dim"])
+    num_joints = int(payload["num_joints"])
+    ctrl_low = np.asarray([a["ctrl_low"] for a in payload["actuators"]], dtype=np.float32)
+    ctrl_high = np.asarray([a["ctrl_high"] for a in payload["actuators"]], dtype=np.float32)
+    obs_mean = np.asarray(payload["normalization"]["mean"], dtype=np.float32)
+    obs_inv_std = np.asarray(payload["normalization"]["inv_std"], dtype=np.float32)
+    w0 = np.asarray(payload["layers"][0]["weight"], dtype=np.float32)
+    b0 = np.asarray(payload["layers"][0]["bias"], dtype=np.float32)
+    w1 = np.asarray(payload["layers"][1]["weight"], dtype=np.float32)
+    b1 = np.asarray(payload["layers"][1]["bias"], dtype=np.float32)
+    w2 = np.asarray(payload["layers"][2]["weight"], dtype=np.float32)
+    b2 = np.asarray(payload["layers"][2]["bias"], dtype=np.float32)
+
+    layout_defines = []
+    for field in payload["obs_layout"]:
+        key = str(field["name"]).upper()
+        layout_defines.append(f"#define ITWALKS_OBS_OFFSET_{key} {int(field['start'])}")
+        layout_defines.append(f"#define ITWALKS_OBS_SIZE_{key} {int(field['size'])}")
+
+    if obs_mode == "servo_only":
+        step_signature = """static inline void itwalks_policy_step(
+    itwalks_policy_state_t *state,
+    const float *joint_pos,
+    const float *joint_vel,
+    float dt,
+    float *ctrl_out
+)"""
+        pack_body = """    for (int i = 0; i < ITWALKS_NUM_JOINTS; ++i) {
+        obs[idx++] = joint_pos[i];
+    }
+    for (int i = 0; i < ITWALKS_NUM_JOINTS; ++i) {
+        obs[idx++] = itwalks_clampf(joint_vel[i], -ITWALKS_JVEL_CLIP, ITWALKS_JVEL_CLIP);
+    }"""
+    elif obs_mode == "imu":
+        step_signature = """static inline void itwalks_policy_step(
+    itwalks_policy_state_t *state,
+    const float gravity_local[3],
+    const float ang_vel_local[3],
+    const float *joint_pos,
+    const float *joint_vel,
+    float dt,
+    float *ctrl_out
+)"""
+        pack_body = """    for (int i = 0; i < 3; ++i) {
+        obs[idx++] = gravity_local[i];
+    }
+    for (int i = 0; i < 3; ++i) {
+        obs[idx++] = ang_vel_local[i];
+    }
+    for (int i = 0; i < ITWALKS_NUM_JOINTS; ++i) {
+        obs[idx++] = joint_pos[i];
+    }
+    for (int i = 0; i < ITWALKS_NUM_JOINTS; ++i) {
+        obs[idx++] = itwalks_clampf(joint_vel[i], -ITWALKS_JVEL_CLIP, ITWALKS_JVEL_CLIP);
+    }"""
+    else:
+        step_signature = """static inline void itwalks_policy_step(
+    itwalks_policy_state_t *state,
+    float z,
+    const float gravity_local[3],
+    const float lin_vel_local[3],
+    const float ang_vel_local[3],
+    const float *joint_pos,
+    const float *joint_vel,
+    float dt,
+    float *ctrl_out
+)"""
+        pack_body = """    obs[idx++] = z;
+    for (int i = 0; i < 3; ++i) {
+        obs[idx++] = gravity_local[i];
+    }
+    for (int i = 0; i < 3; ++i) {
+        obs[idx++] = lin_vel_local[i];
+    }
+    for (int i = 0; i < 3; ++i) {
+        obs[idx++] = ang_vel_local[i];
+    }
+    for (int i = 0; i < ITWALKS_NUM_JOINTS; ++i) {
+        obs[idx++] = joint_pos[i];
+    }
+    for (int i = 0; i < ITWALKS_NUM_JOINTS; ++i) {
+        obs[idx++] = itwalks_clampf(joint_vel[i], -ITWALKS_JVEL_CLIP, ITWALKS_JVEL_CLIP);
+    }"""
+
+    joint_comment = ", ".join(payload["joints"])
+    actuator_comment = ", ".join(
+        f"{a['joint']} [{a['ctrl_low']:.4g}, {a['ctrl_high']:.4g}]" for a in payload["actuators"]
+    )
+
+    sections = [
+        "/*",
+        f" * Auto-generated by ItWalks (`itwalks export {payload['object_name']}`).",
+        f" * Object: {payload['display_name']} ({payload['object_name']})",
+        f" * Observation mode: {obs_mode} (obs_dim={obs_dim}, act_dim={act_dim}, hidden_dim={hidden_dim})",
+        f" * Control rate: {payload['control_hz']:.2f} Hz (dt={payload['control_dt']:.4f} s)",
+        f" * Joints ({num_joints}): {joint_comment}",
+        f" * Actuators ({act_dim}): {actuator_comment}",
+        " * Zero heap allocations; depends only on <math.h>.",
+        " */",
+        "#ifndef ITWALKS_POLICY_H",
+        "#define ITWALKS_POLICY_H",
+        "",
+        "#include <math.h>",
+        "",
+        "#ifdef __cplusplus",
+        'extern "C" {',
+        "#endif",
+        "",
+        f'#define ITWALKS_OBJECT_NAME "{payload["object_name"]}"',
+        f'#define ITWALKS_OBS_MODE "{obs_mode}"',
+        "#define ITWALKS_OBS_MODE_FULL 0",
+        "#define ITWALKS_OBS_MODE_IMU 1",
+        "#define ITWALKS_OBS_MODE_SERVO_ONLY 2",
+        f"#define ITWALKS_OBS_MODE_ID {_OBS_MODE_IDS[obs_mode]}",
+        "",
+        f"#define ITWALKS_OBS_DIM {obs_dim}",
+        f"#define ITWALKS_ACT_DIM {act_dim}",
+        f"#define ITWALKS_HIDDEN_DIM {hidden_dim}",
+        f"#define ITWALKS_NUM_JOINTS {num_joints}",
+        f"#define ITWALKS_CONTROL_DT {_c_float(payload['control_dt'])}",
+        f"#define ITWALKS_CONTROL_HZ {_c_float(payload['control_hz'])}",
+        f"#define ITWALKS_OBS_CLIP {_c_float(_OBS_CLIP)}",
+        f"#define ITWALKS_JVEL_CLIP {_c_float(_JOINT_VEL_CLIP)}",
+        "#define ITWALKS_TWO_PI 6.28318530717958647692f",
+        "",
+        *layout_defines,
+        "",
+        _format_c_array("ITWALKS_OBS_MEAN", obs_mean),
+        "",
+        _format_c_array("ITWALKS_OBS_INV_STD", obs_inv_std),
+        "",
+        _format_c_array("ITWALKS_CTRL_LOW", ctrl_low),
+        "",
+        _format_c_array("ITWALKS_CTRL_HIGH", ctrl_high),
+        "",
+        _format_c_array("ITWALKS_W0", w0),
+        "",
+        _format_c_array("ITWALKS_B0", b0),
+        "",
+        _format_c_array("ITWALKS_W1", w1),
+        "",
+        _format_c_array("ITWALKS_B1", b1),
+        "",
+        _format_c_array("ITWALKS_W2", w2),
+        "",
+        _format_c_array("ITWALKS_B2", b2),
+        "",
+        "typedef struct {",
+        "    float prev_action[ITWALKS_ACT_DIM];",
+        "    float time_sec;",
+        "} itwalks_policy_state_t;",
+        "",
+        "static inline float itwalks_clampf(float x, float lo, float hi) {",
+        "    return fminf(fmaxf(x, lo), hi);",
+        "}",
+        "",
+        "static inline void itwalks_policy_reset(itwalks_policy_state_t *state) {",
+        "    for (int i = 0; i < ITWALKS_ACT_DIM; ++i) {",
+        "        state->prev_action[i] = 0.0f;",
+        "    }",
+        "    state->time_sec = 0.0f;",
+        "}",
+        "",
+        "static inline void itwalks_phase_clock(float time_sec, float clock_out[4]) {",
+        "    const float a1 = ITWALKS_TWO_PI * 1.0f * time_sec;",
+        "    const float a2 = ITWALKS_TWO_PI * 2.5f * time_sec;",
+        "    clock_out[0] = sinf(a1);",
+        "    clock_out[1] = cosf(a1);",
+        "    clock_out[2] = sinf(a2);",
+        "    clock_out[3] = cosf(a2);",
+        "}",
+        "",
+        "static inline void itwalks_policy_forward(const float *obs, float *action_out) {",
+        "    float x[ITWALKS_OBS_DIM];",
+        "    float h0[ITWALKS_HIDDEN_DIM];",
+        "    float h1[ITWALKS_HIDDEN_DIM];",
+        "",
+        "    for (int i = 0; i < ITWALKS_OBS_DIM; ++i) {",
+        "        const float normed = (obs[i] - ITWALKS_OBS_MEAN[i]) * ITWALKS_OBS_INV_STD[i];",
+        "        x[i] = itwalks_clampf(normed, -ITWALKS_OBS_CLIP, ITWALKS_OBS_CLIP);",
+        "    }",
+        "",
+        "    for (int o = 0; o < ITWALKS_HIDDEN_DIM; ++o) {",
+        "        float acc = ITWALKS_B0[o];",
+        "        const float *row = &ITWALKS_W0[o * ITWALKS_OBS_DIM];",
+        "        for (int i = 0; i < ITWALKS_OBS_DIM; ++i) {",
+        "            acc += row[i] * x[i];",
+        "        }",
+        "        h0[o] = tanhf(acc);",
+        "    }",
+        "",
+        "    for (int o = 0; o < ITWALKS_HIDDEN_DIM; ++o) {",
+        "        float acc = ITWALKS_B1[o];",
+        "        const float *row = &ITWALKS_W1[o * ITWALKS_HIDDEN_DIM];",
+        "        for (int i = 0; i < ITWALKS_HIDDEN_DIM; ++i) {",
+        "            acc += row[i] * h0[i];",
+        "        }",
+        "        h1[o] = tanhf(acc);",
+        "    }",
+        "",
+        "    for (int o = 0; o < ITWALKS_ACT_DIM; ++o) {",
+        "        float acc = ITWALKS_B2[o];",
+        "        const float *row = &ITWALKS_W2[o * ITWALKS_HIDDEN_DIM];",
+        "        for (int i = 0; i < ITWALKS_HIDDEN_DIM; ++i) {",
+        "            acc += row[i] * h1[i];",
+        "        }",
+        "        action_out[o] = itwalks_clampf(tanhf(acc), -1.0f, 1.0f);",
+        "    }",
+        "}",
+        "",
+        "static inline void itwalks_map_action(const float *action, float *ctrl_out) {",
+        "    for (int i = 0; i < ITWALKS_ACT_DIM; ++i) {",
+        "        const float a = itwalks_clampf(action[i], -1.0f, 1.0f);",
+        "        ctrl_out[i] = 0.5f * (a + 1.0f) * (ITWALKS_CTRL_HIGH[i] - ITWALKS_CTRL_LOW[i])",
+        "                      + ITWALKS_CTRL_LOW[i];",
+        "    }",
+        "}",
+        "",
+        f"{step_signature} {{",
+        "    float obs[ITWALKS_OBS_DIM];",
+        "    float action[ITWALKS_ACT_DIM];",
+        "    float clock_vals[4];",
+        "    int idx = 0;",
+        "",
+        pack_body,
+        "    for (int i = 0; i < ITWALKS_ACT_DIM; ++i) {",
+        "        obs[idx++] = state->prev_action[i];",
+        "    }",
+        "    itwalks_phase_clock(state->time_sec, clock_vals);",
+        "    for (int i = 0; i < 4; ++i) {",
+        "        obs[idx++] = clock_vals[i];",
+        "    }",
+        "",
+        "    itwalks_policy_forward(obs, action);",
+        "    for (int i = 0; i < ITWALKS_ACT_DIM; ++i) {",
+        "        state->prev_action[i] = action[i];",
+        "    }",
+        "    state->time_sec += dt;",
+        "    itwalks_map_action(action, ctrl_out);",
+        "}",
+        "",
+        "#ifdef __cplusplus",
+        "}",
+        "#endif",
+        "",
+        "#endif /* ITWALKS_POLICY_H */",
+        "",
+    ]
+    return "\n".join(sections)
+
+
+_PYTHON_RUNNER_SOURCE = '''"""Standalone zero-dependency runner for an exported ItWalks policy.
+
+Requires only the Python standard library (json, math, pathlib) -- no PyTorch,
+MuJoCo, NumPy, or ItWalks installation needed.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else (high if value > high else value)
+
+
+class ItWalksPolicy:
+    """Pure-Python inference wrapper around an exported ``policy.json``."""
+
+    def __init__(self, policy_path: str | Path | None = None) -> None:
+        path = Path(policy_path) if policy_path is not None else Path(__file__).with_name("policy.json")
+        self.meta: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        self.object_name: str = str(self.meta["object_name"])
+        self.obs_mode: str = str(self.meta["obs_mode"])
+        self.obs_dim: int = int(self.meta["obs_dim"])
+        self.act_dim: int = int(self.meta["act_dim"])
+        self.hidden_dim: int = int(self.meta["hidden_dim"])
+        self.num_joints: int = int(self.meta["num_joints"])
+        self.control_dt: float = float(self.meta["control_dt"])
+        self.control_hz: float = float(self.meta["control_hz"])
+        self.obs_clip: float = float(self.meta["normalization"]["clip"])
+        self.joint_vel_clip: float = float(self.meta["joint_vel_clip"])
+
+        self._obs_mean: list[float] = [float(x) for x in self.meta["normalization"]["mean"]]
+        self._obs_inv_std: list[float] = [float(x) for x in self.meta["normalization"]["inv_std"]]
+        self._ctrl_low: list[float] = [float(a["ctrl_low"]) for a in self.meta["actuators"]]
+        self._ctrl_high: list[float] = [float(a["ctrl_high"]) for a in self.meta["actuators"]]
+        self._layers: list[tuple[list[list[float]], list[float]]] = [
+            (
+                [[float(v) for v in row] for row in layer["weight"]],
+                [float(v) for v in layer["bias"]],
+            )
+            for layer in self.meta["layers"]
+        ]
+
+        self.prev_action: list[float] = [0.0] * self.act_dim
+        self.time_sec: float = 0.0
+
+    def reset(self) -> None:
+        self.prev_action = [0.0] * self.act_dim
+        self.time_sec = 0.0
+
+    @staticmethod
+    def phase_clock(time_sec: float) -> list[float]:
+        two_pi = 2.0 * math.pi
+        return [
+            math.sin(two_pi * 1.0 * time_sec),
+            math.cos(two_pi * 1.0 * time_sec),
+            math.sin(two_pi * 2.5 * time_sec),
+            math.cos(two_pi * 2.5 * time_sec),
+        ]
+
+    def build_obs(
+        self,
+        joint_pos: Sequence[float],
+        joint_vel: Sequence[float],
+        *,
+        gravity_local: Sequence[float] | None = None,
+        ang_vel_local: Sequence[float] | None = None,
+        z: float | None = None,
+        lin_vel_local: Sequence[float] | None = None,
+        prev_action: Sequence[float] | None = None,
+        time_sec: float | None = None,
+    ) -> list[float]:
+        if len(joint_pos) != self.num_joints or len(joint_vel) != self.num_joints:
+            raise ValueError(
+                f"Expected {self.num_joints} joint positions/velocities, "
+                f"got {len(joint_pos)} and {len(joint_vel)}."
+            )
+        prev = list(self.prev_action if prev_action is None else prev_action)
+        if len(prev) != self.act_dim:
+            raise ValueError(f"Expected prev_action of length {self.act_dim}, got {len(prev)}.")
+        t = self.time_sec if time_sec is None else float(time_sec)
+
+        obs: list[float] = []
+        if self.obs_mode == "full":
+            if z is None or gravity_local is None or lin_vel_local is None or ang_vel_local is None:
+                raise ValueError(
+                    "obs_mode='full' requires z, gravity_local, lin_vel_local, and ang_vel_local."
+                )
+            obs.append(float(z))
+            obs.extend(float(v) for v in gravity_local)
+            obs.extend(float(v) for v in lin_vel_local)
+            obs.extend(float(v) for v in ang_vel_local)
+        elif self.obs_mode == "imu":
+            if gravity_local is None or ang_vel_local is None:
+                raise ValueError("obs_mode='imu' requires gravity_local and ang_vel_local.")
+            obs.extend(float(v) for v in gravity_local)
+            obs.extend(float(v) for v in ang_vel_local)
+
+        obs.extend(float(v) for v in joint_pos)
+        obs.extend(_clamp(float(v), -self.joint_vel_clip, self.joint_vel_clip) for v in joint_vel)
+        obs.extend(float(v) for v in prev)
+        obs.extend(self.phase_clock(t))
+        return obs
+
+    def forward(self, obs: Sequence[float]) -> list[float]:
+        if len(obs) != self.obs_dim:
+            raise ValueError(f"Expected obs of length {self.obs_dim}, got {len(obs)}.")
+        x = [
+            _clamp((float(obs[i]) - self._obs_mean[i]) * self._obs_inv_std[i], -self.obs_clip, self.obs_clip)
+            for i in range(self.obs_dim)
+        ]
+        for weight, bias in self._layers:
+            x = [
+                math.tanh(bias[o] + sum(w_oi * x_i for w_oi, x_i in zip(weight[o], x)))
+                for o in range(len(bias))
+            ]
+        return [_clamp(v, -1.0, 1.0) for v in x]
+
+    def map_action(self, action: Sequence[float]) -> list[float]:
+        if len(action) != self.act_dim:
+            raise ValueError(f"Expected action of length {self.act_dim}, got {len(action)}.")
+        return [
+            0.5 * (_clamp(float(action[i]), -1.0, 1.0) + 1.0) * (self._ctrl_high[i] - self._ctrl_low[i])
+            + self._ctrl_low[i]
+            for i in range(self.act_dim)
+        ]
+
+    def step(
+        self,
+        joint_pos: Sequence[float],
+        joint_vel: Sequence[float],
+        *,
+        gravity_local: Sequence[float] | None = None,
+        ang_vel_local: Sequence[float] | None = None,
+        z: float | None = None,
+        lin_vel_local: Sequence[float] | None = None,
+        dt: float | None = None,
+    ) -> list[float]:
+        obs = self.build_obs(
+            joint_pos,
+            joint_vel,
+            gravity_local=gravity_local,
+            ang_vel_local=ang_vel_local,
+            z=z,
+            lin_vel_local=lin_vel_local,
+        )
+        action = self.forward(obs)
+        self.prev_action = action
+        self.time_sec += self.control_dt if dt is None else float(dt)
+        return self.map_action(action)
+
+
+if __name__ == "__main__":
+    policy = ItWalksPolicy()
+    sample_action = policy.forward([0.0] * policy.obs_dim)
+    sample_ctrl = policy.map_action(sample_action)
+    print(
+        f"Loaded {policy.object_name} | obs_mode={policy.obs_mode} | "
+        f"obs_dim={policy.obs_dim} | act_dim={policy.act_dim} | "
+        f"control_hz={policy.control_hz:.1f} Hz"
+    )
+    print("Zero-obs action:", [round(v, 4) for v in sample_action])
+    print("Mapped ctrl:    ", [round(v, 4) for v in sample_ctrl])
+'''
+
+
+def _render_readme(payload: dict[str, Any]) -> str:
+    obs_mode: ObsMode = payload["obs_mode"]
+    fp32_kb = payload["fp32_bytes"] / 1024.0
+    layout_rows = "\n".join(
+        f"| `{f['start']}:{f['end']}` | `{f['name']}` | {f['size']} |"
+        for f in payload["obs_layout"]
+    )
+    actuator_rows = "\n".join(
+        f"| {idx} | `{a['joint']}` | `{a['type']}` | `{a['ctrl_low']:.4g}` | `{a['ctrl_high']:.4g}` |"
+        for idx, a in enumerate(payload["actuators"])
+    )
+
+    if obs_mode == "servo_only":
+        c_call = (
+            "itwalks_policy_step(&state, joint_pos, joint_vel, ITWALKS_CONTROL_DT, ctrl_targets);"
+        )
+        py_call = "ctrl = policy.step(joint_pos, joint_vel)"
+    elif obs_mode == "imu":
+        c_call = (
+            "itwalks_policy_step(&state, gravity_local, ang_vel_local, "
+            "joint_pos, joint_vel, ITWALKS_CONTROL_DT, ctrl_targets);"
+        )
+        py_call = (
+            "ctrl = policy.step(joint_pos, joint_vel, "
+            "gravity_local=gravity_local, ang_vel_local=ang_vel_local)"
+        )
+    else:
+        c_call = (
+            "itwalks_policy_step(&state, z, gravity_local, lin_vel_local, ang_vel_local, "
+            "joint_pos, joint_vel, ITWALKS_CONTROL_DT, ctrl_targets);"
+        )
+        py_call = (
+            "ctrl = policy.step(joint_pos, joint_vel, z=z, gravity_local=gravity_local, "
+            "lin_vel_local=lin_vel_local, ang_vel_local=ang_vel_local)"
+        )
+
+    return f"""# Exported ItWalks Policy: `{payload['object_name']}`
+
+Self-contained deployment bundle with **zero** PyTorch, MuJoCo, or ItWalks dependencies.
+
+## Model Summary
+
+- **Object:** {payload['display_name']} (`{payload['object_name']}`)
+- **Observation mode:** `{obs_mode}`
+- **Dimensions:** `obs_dim={payload['obs_dim']}`, `hidden_dim={payload['hidden_dim']}`, `act_dim={payload['act_dim']}`
+- **Control rate:** `{payload['control_hz']:.2f} Hz` (`dt = {payload['control_dt']:.4f} s`)
+- **FP32 weight footprint:** `{payload['fp32_bytes']:,} bytes` (`{fp32_kb:.2f} KB`)
+
+## Files
+
+- `policy.h` — Single-header C99/C++ library for MCUs (ESP32, RP2040, STM32). Zero malloc; depends only on `<math.h>`.
+- `policy.json` — Weights, `RunningMeanStd` normalization stats, observation layout, and actuator ranges.
+- `policy.py` — Pure-Python stdlib runner for SBCs (Raspberry Pi, Jetson, Linux/macOS) with zero external packages.
+
+## Observation Layout (`obs_mode = "{obs_mode}"`)
+
+| Slice | Field | Size |
+|---|---|---|
+{layout_rows}
+
+## Actuator Mapping
+
+Normalized policy outputs in `[-1, 1]` are mapped linearly to `[ctrl_low, ctrl_high]`:
+
+| Index | Joint | Type | `ctrl_low` | `ctrl_high` |
+|---|---|---|---|---|
+{actuator_rows}
+
+## C99 / MCU Usage
+
+```c
+#include "policy.h"
+
+itwalks_policy_state_t state;
+itwalks_policy_reset(&state);
+
+// Run at ITWALKS_CONTROL_HZ ({payload['control_hz']:.1f} Hz):
+float ctrl_targets[ITWALKS_ACT_DIM];
+{c_call}
+```
+
+## Pure-Python / SBC Usage
+
+```python
+from policy import ItWalksPolicy
+
+policy = ItWalksPolicy()
+policy.reset()
+{py_call}
+```
+"""
+
+
+def export_policy(
+    object_name: str,
+    output_dir: str | Path | None = None,
+    checkpoint_path: str | Path | None = None,
+    checkpoint_dir: str | Path = "checkpoints",
+) -> ExportResult:
+    """Export a trained CleanRL PPO checkpoint into standalone C99, JSON, and Python files."""
+    spec = get_object_spec(object_name)
+    ckpt_path = (
+        Path(checkpoint_path)
+        if checkpoint_path is not None
+        else default_checkpoint_path(spec.name, checkpoint_dir)
+    )
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"No checkpoint found at {ckpt_path}. "
+            f"Train first with `itwalks train {spec.name}` or pass `--checkpoint`."
+        )
+
+    agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
+    obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
+
+    model, obj_slice = build_single_object_model(spec)
+    prefix = obj_slice.prefix
+
+    qpos_adr_to_name = {
+        int(model.jnt_qposadr[jid]): (
+            mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid) or f"joint_{jid}"
+        ).removeprefix(prefix)
+        for jid in range(model.njnt)
+        if int(model.jnt_type[jid])
+        in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
+    }
+    joint_names = [
+        qpos_adr_to_name.get(int(qadr), f"joint_{idx}")
+        for idx, qadr in enumerate(obj_slice.joint_qpos_adrs)
+    ]
+
+    actuators_meta: list[dict[str, Any]] = []
+    for idx, aid in enumerate(obj_slice.actuator_ids):
+        aid_int = int(aid)
+        aname = (
+            mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, aid_int) or f"act_{idx}"
+        ).removeprefix(prefix)
+        jid = int(model.actuator_trnid[aid_int, 0])
+        jname = (
+            mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid) or f"joint_{jid}"
+        ).removeprefix(prefix)
+        actuators_meta.append(
+            {
+                "name": aname,
+                "joint": jname,
+                "type": _infer_actuator_type(model, aid_int),
+                "ctrl_low": float(obj_slice.ctrl_low[idx]),
+                "ctrl_high": float(obj_slice.ctrl_high[idx]),
+            }
+        )
+
+    obs_dim = int(ckpt_meta["obs_dim"])
+    act_dim = int(ckpt_meta["act_dim"])
+    hidden_dim = int(ckpt_meta.get("hidden_dim", agent.actor_mean[0].out_features))
+    obs_layout = describe_observation_layout(obs_mode, len(joint_names), len(actuators_meta))
+    expected_obs_dim = int(obs_layout[-1]["end"]) if obs_layout else 0
+    if obs_dim != expected_obs_dim:
+        raise ValueError(
+            f"Checkpoint obs_dim={obs_dim} does not match obs_mode='{obs_mode}' layout "
+            f"(expected {expected_obs_dim}). Retrain or check obs_mode before exporting."
+        )
+    if act_dim != len(actuators_meta):
+        raise ValueError(
+            f"Checkpoint act_dim={act_dim} does not match object actuator count ({len(actuators_meta)})."
+        )
+
+    # Extract 2-layer Tanh MLP weights from ActorCritic.actor_mean.
+    linear_layers = [module for module in agent.actor_mean if hasattr(module, "weight")]
+    if len(linear_layers) != 3:
+        raise ValueError(f"Expected 3 linear layers in actor_mean, found {len(linear_layers)}.")
+
+    obs_mean = np.asarray(obs_rms.mean, dtype=np.float32)
+    obs_inv_std = (1.0 / np.sqrt(np.asarray(obs_rms.var, dtype=np.float64) + 1e-8)).astype(
+        np.float32
+    )
+
+    layers_meta: list[dict[str, Any]] = []
+    fp32_params = obs_mean.size + obs_inv_std.size + 2 * act_dim
+    for layer in linear_layers:
+        weight = layer.weight.detach().cpu().numpy().astype(np.float32)
+        bias = layer.bias.detach().cpu().numpy().astype(np.float32)
+        fp32_params += weight.size + bias.size
+        layers_meta.append(
+            {
+                "in_features": int(weight.shape[1]),
+                "out_features": int(weight.shape[0]),
+                "activation": "tanh",
+                "weight": weight.tolist(),
+                "bias": bias.tolist(),
+            }
+        )
+
+    dt = float(model.opt.timestep) * spec.frame_skip
+    fp32_bytes = int(fp32_params * 4)
+
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "object_name": spec.name,
+        "display_name": spec.display_name,
+        "obs_mode": obs_mode,
+        "obs_dim": obs_dim,
+        "act_dim": act_dim,
+        "hidden_dim": hidden_dim,
+        "num_joints": len(joint_names),
+        "control_dt": dt,
+        "control_hz": 1.0 / dt,
+        "joint_vel_clip": _JOINT_VEL_CLIP,
+        "phase_clock_hz": list(_PHASE_CLOCK_HZ),
+        "obs_layout": obs_layout,
+        "joints": joint_names,
+        "actuators": actuators_meta,
+        "normalization": {
+            "mean": obs_mean.tolist(),
+            "inv_std": obs_inv_std.tolist(),
+            "clip": _OBS_CLIP,
+        },
+        "layers": layers_meta,
+        "fp32_bytes": fp32_bytes,
+        "checkpoint_metrics": {
+            "global_step": int(ckpt_meta.get("global_step", 0)),
+            "mean_distance": float(ckpt_meta.get("mean_distance", 0.0)),
+            "mean_return": float(ckpt_meta.get("mean_return", 0.0)),
+        },
+    }
+
+    out_dir = Path(output_dir) if output_dir is not None else Path("exports") / spec.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    json_path = out_dir / "policy.json"
+    header_path = out_dir / "policy.h"
+    py_path = out_dir / "policy.py"
+    readme_path = out_dir / "README.md"
+
+    json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    header_path.write_text(_render_c_header(payload), encoding="utf-8")
+    py_path.write_text(_PYTHON_RUNNER_SOURCE, encoding="utf-8")
+    readme_path.write_text(_render_readme(payload), encoding="utf-8")
+
+    print(
+        f"[ItWalks] Exported '{spec.name}' (obs_mode={obs_mode}, "
+        f"{fp32_bytes / 1024.0:.1f} KB FP32) -> {out_dir}/"
+    )
+    return ExportResult(
+        output_dir=out_dir,
+        object_name=spec.name,
+        obs_mode=obs_mode,
+        obs_dim=obs_dim,
+        act_dim=act_dim,
+        hidden_dim=hidden_dim,
+        fp32_bytes=fp32_bytes,
+        files=(json_path, header_path, py_path, readme_path),
+    )
