@@ -74,7 +74,7 @@ uv run itwalks eval office_chair --random
 uv run itwalks render office_chair --random --steps 200
 ```
 
-**During training** — `itwalks train` runs headless across parallel CPU workers for speed (~4,000+ steps/sec) and continuously saves `checkpoints/<object>/best.pt` whenever mean distance improves. You can peek at the latest best policy live in a **second terminal** at any time without stopping training:
+**During training** — `itwalks train` runs headless across parallel CPU workers for speed (~4,000+ steps/sec) and continuously saves `checkpoints/<object>/best.pt` whenever the selected `--checkpoint-metric` improves (`return` by default, or `distance` with `--checkpoint-metric distance`). You can peek at the latest best policy live in a **second terminal** at any time without stopping training:
 
 ```bash
 uv run itwalks eval laptop
