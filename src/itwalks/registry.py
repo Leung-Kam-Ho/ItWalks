@@ -53,7 +53,7 @@ class ObjectSpec:
     friction: tuple[float, float, float] | None = None
     joint_damping: float | None = None
     joint_armature: float | None = None
-    self_collision: bool = True
+    self_collision: bool = False
     default_steps: int = 250_000
     frame_skip: int = 5
     episode_steps: int = 500
@@ -158,7 +158,7 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         joint_armature=(
             float(data["joint_armature"]) if data.get("joint_armature") is not None else None
         ),
-        self_collision=bool(data.get("self_collision", True)),
+        self_collision=bool(data.get("self_collision", False)),
         default_steps=int(data.get("default_steps", 250_000)),
         frame_skip=int(data.get("frame_skip", 5)),
         episode_steps=int(data.get("episode_steps", 500)),

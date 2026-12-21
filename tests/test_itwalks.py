@@ -144,17 +144,19 @@ def test_import_uses_urdf_effort_and_model_scale(tmp_path: Path, size: float, ef
     actuator = spec.actuators[0]
     assert actuator.forcerange == pytest.approx((-effort, effort))
     assert actuator.kp == pytest.approx(effort / 0.35, abs=1e-4)
-    assert actuator.kv == pytest.approx(0.05 * actuator.kp, abs=1e-4)
+    assert actuator.kv <= 0.05 * actuator.kp + 1e-4
     # The rotated tip extends another half-width down. Ignore the lower visual.
     assert spec.spawn_z == pytest.approx(2.5 * size + 0.01, abs=1e-4)
     assert spec.joint_armature is not None and spec.joint_armature > 0
+    assert spec.joint_damping is not None and spec.joint_damping > 0
     env = ItWalksEnv(spec)
     try:
         env.reset(seed=0)
         assert env.model.actuator_forcerange[0] == pytest.approx((-effort, effort))
-        obs, _, _, _, info = env.step(np.ones(1, dtype=np.float32))
-        assert not info.get("unstable", False)
-        assert np.all(np.isfinite(obs))
+        for step in range(100):
+            obs, _, _, _, info = env.step(np.full(1, (-1.0) ** step, dtype=np.float32))
+            assert not info.get("unstable", False)
+            assert np.all(np.isfinite(obs))
     finally:
         env.close()
 
@@ -163,10 +165,15 @@ def test_import_uses_urdf_effort_and_model_scale(tmp_path: Path, size: float, ef
     armature = spec.joint_armature
     spec.joint_armature = None
     model = load_object_mjspec(spec).compile()
+    raw_inertia = float(model.dof_M0[0])
     assert model.actuator_forcerange[0] == pytest.approx((-effort, effort))
     assert model.actuator_gainprm[0, 0] == pytest.approx(actuator.kp)
     assert spec.camera_distance == pytest.approx(max(0.6, 3 * model.stat.extent), abs=1e-4)
-    assert armature < model.dof_M0[0]
+    # Explicit damping stability bound must always hold at arena dt = 0.004 s.
+    assert actuator.kv * 0.004 / (raw_inertia + armature) <= 0.25 + 1e-9
+    if size >= 1.0:
+        assert actuator.kv == pytest.approx(0.05 * actuator.kp, abs=1e-4)
+        assert armature < raw_inertia
 
 
 @pytest.mark.parametrize(
@@ -218,7 +225,7 @@ def test_import_floating_root_ignores_free_dofs_and_skips_floating_actuator(
     <child link="finger"/>
     <origin xyz="0 0 0.12"/>
     <axis xyz="0 1 0"/>
-    <limit lower="-1.0" upper="1.0" effort="25.0" velocity="5.0"/>
+    <limit lower="-1.0" upper="1.0" effort="0.002" velocity="5.0"/>
   </joint>
 </robot>
 """,
@@ -317,7 +324,7 @@ def test_import_yaml_float_rounding_and_tiny_inertia_precision(tmp_path: Path) -
     <child link="pin"/>
     <origin xyz="0 0 0"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-1.0" upper="1.0" effort="25.0" velocity="5.0"/>
+    <limit lower="-1.0" upper="1.0" effort="0.002" velocity="5.0"/>
   </joint>
 </robot>
 """,
@@ -330,20 +337,19 @@ def test_import_yaml_float_rounding_and_tiny_inertia_precision(tmp_path: Path) -
     # No numpy tags, negative zero, or raw IEEE-754 noise in object.yaml.
     assert "!!python" not in yaml_text
     assert "numpy" not in yaml_text
-    assert "-0.0" not in yaml_text
-    assert "71.428571" not in yaml_text
+    assert all(
+        line.strip() != "-0.0" and not line.endswith(": -0.0") for line in yaml_text.splitlines()
+    )
     assert "0.026000000" not in yaml_text
 
-    # 4-decimal rounding for spawn_z, camera_distance, kp, kv.
+    # 4-decimal rounding for spawn_z, camera_distance, kp, and kv.
     assert raw_cfg["spawn_z"] == 0.026
     assert "spawn_z: 0.026\n" in yaml_text
     assert raw_cfg["camera_distance"] == round(raw_cfg["camera_distance"], 4)
     assert raw_cfg["camera_distance"] == pytest.approx(1.569, abs=1e-3)
     act = raw_cfg["actuators"][0]
-    assert act["kp"] == 71.4286
-    assert act["kv"] == 3.5714
-    assert "kp: 71.4286\n" in yaml_text
-    assert "kv: 3.5714\n" in yaml_text
+    assert act["kp"] == 0.0057
+    assert act["kv"] == 0.0003
 
     # 4-significant-digit rounding preserves tiny inertias instead of truncating to 0.0.
     armature = raw_cfg["joint_armature"]
@@ -354,6 +360,39 @@ def test_import_yaml_float_rounding_and_tiny_inertia_precision(tmp_path: Path) -
     assert damping == float(f"{damping:.4g}")
     assert armature == pytest.approx(1.235e-6)
     assert damping == pytest.approx(2.469e-5)
+
+    # Also verify 4-decimal rounding of larger unguarded kp/kv (25/0.35 = 71.428571...).
+    heavy_src = tmp_path / "heavy_clean.urdf"
+    heavy_src.write_text(
+        """<?xml version="1.0"?>
+<robot name="heavy_clean">
+  <link name="base">
+    <inertial><mass value="5.0"/><inertia ixx="0.2" iyy="0.2" izz="0.2" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.4 0.4 0.2"/></geometry></collision>
+  </link>
+  <link name="boom">
+    <inertial><mass value="2.0"/><inertia ixx="0.1" iyy="0.1" izz="0.1" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.4 0.1 0.1"/></geometry></collision>
+  </link>
+  <joint name="boom_hinge" type="revolute">
+    <parent link="base"/>
+    <child link="boom"/>
+    <origin xyz="0 0 0.1"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="25.0" velocity="5.0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+    heavy_dest = scaffold_urdf_object(heavy_src, "heavy_clean", tmp_path)
+    heavy_yaml = (heavy_dest / "object.yaml").read_text(encoding="utf-8")
+    heavy_cfg = yaml.safe_load(heavy_yaml)
+    assert "71.428571" not in heavy_yaml
+    assert heavy_cfg["actuators"][0]["kp"] == 71.4286
+    assert heavy_cfg["actuators"][0]["kv"] == 3.5714
+    assert "kp: 71.4286\n" in heavy_yaml
+    assert "kv: 3.5714\n" in heavy_yaml
 
 
 @pytest.mark.parametrize("seed", [0, 7])
@@ -1519,3 +1558,156 @@ def test_default_reward_penalizes_action_rate_jitter(tmp_path: Path) -> None:
         assert rew_smooth - rew_jitter == pytest.approx(0.1, abs=1e-6)
     finally:
         env.close()
+
+
+def test_self_collision_defaults_to_false_and_can_be_opted_in(tmp_path: Path) -> None:
+    """ObjectSpec and hand-written object.yaml default self_collision=False unless opted in."""
+    assert ObjectSpec(name="x", display_name="X", caption="", format="urdf").self_collision is False
+
+    obj_dir = tmp_path / "mini_bot"
+    obj_dir.mkdir()
+    (obj_dir / "model.urdf").write_text(
+        """<?xml version="1.0"?>
+<robot name="mini_bot">
+  <link name="base">
+    <inertial><mass value="0.5"/><inertia ixx="0.002" iyy="0.002" izz="0.002" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.1 0.1 0.05"/></geometry></collision>
+  </link>
+  <link name="arm">
+    <inertial><mass value="0.1"/><inertia ixx="0.0005" iyy="0.0005" izz="0.0005" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.08 0.04 0.02"/></geometry></collision>
+  </link>
+  <joint name="hinge" type="revolute">
+    <parent link="base"/><child link="arm"/>
+    <origin xyz="0.05 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="2.0" velocity="5.0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+
+    # Omitting self_collision in hand-written object.yaml disables internal link collisions.
+    (obj_dir / "object.yaml").write_text(
+        "name: mini_bot\nmodel: model.urdf\nspawn_z: 0.1\n",
+        encoding="utf-8",
+    )
+    spec_default = get_object_spec("mini_bot", objects_dir=tmp_path)
+    assert spec_default.self_collision is False
+    model_default = load_object_mjspec(spec_default).compile()
+    colliding_default = [
+        gid
+        for gid in range(model_default.ngeom)
+        if model_default.geom_contype[gid] or model_default.geom_conaffinity[gid]
+    ]
+    assert colliding_default
+    for gid in colliding_default:
+        assert model_default.geom_contype[gid] == 0
+        assert model_default.geom_conaffinity[gid] == 1
+
+    # Explicitly setting self_collision: true preserves internal collision masks.
+    (obj_dir / "object.yaml").write_text(
+        "name: mini_bot\nmodel: model.urdf\nspawn_z: 0.1\nself_collision: true\n",
+        encoding="utf-8",
+    )
+    spec_enabled = get_object_spec("mini_bot", objects_dir=tmp_path)
+    assert spec_enabled.self_collision is True
+    model_enabled = load_object_mjspec(spec_enabled).compile()
+    assert any(model_enabled.geom_contype[gid] != 0 for gid in range(model_enabled.ngeom))
+
+
+def test_import_lightweight_crawler_stability_guard_and_tiny_urdf_damping(tmp_path: Path) -> None:
+    """Imported lightweight 45g-link / 2.0 N*m-servo URDF stays QACC-stable for 500+ harsh steps."""
+    urdf_path = tmp_path / "st3215_crawler.urdf"
+    urdf_path.write_text(
+        """<?xml version="1.0"?>
+<robot name="st3215_crawler">
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.26"/>
+      <inertia ixx="0.000144" ixy="0" ixz="0" iyy="0.000300" iyz="0" izz="0.000368"/>
+    </inertial>
+    <collision><geometry><box size="0.110 0.070 0.042"/></geometry></collision>
+  </link>
+  <link name="front_leg">
+    <inertial>
+      <origin xyz="0.0425 0 0" rpy="0 0 0"/>
+      <mass value="0.045"/>
+      <inertia ixx="0.000018" ixy="0" ixz="0" iyy="0.000028" iyz="0" izz="0.000044"/>
+    </inertial>
+    <collision><origin xyz="0.0425 0 0"/><geometry><box size="0.085 0.068 0.014"/></geometry></collision>
+    <collision><origin xyz="0.085 0 0" rpy="1.57079632679 0 0"/><geometry><cylinder radius="0.009" length="0.068"/></geometry></collision>
+  </link>
+  <link name="rear_leg">
+    <inertial>
+      <origin xyz="-0.0425 0 0" rpy="0 0 0"/>
+      <mass value="0.045"/>
+      <inertia ixx="0.000018" ixy="0" ixz="0" iyy="0.000028" iyz="0" izz="0.000044"/>
+    </inertial>
+    <collision><origin xyz="-0.0425 0 0"/><geometry><box size="0.085 0.068 0.014"/></geometry></collision>
+    <collision><origin xyz="-0.085 0 0" rpy="1.57079632679 0 0"/><geometry><cylinder radius="0.009" length="0.068"/></geometry></collision>
+  </link>
+  <joint name="front_hinge" type="revolute">
+    <parent link="base_link"/><child link="front_leg"/>
+    <origin xyz="0.055 0 0" rpy="0 0.6 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.9" upper="0.9" effort="2.0" velocity="6.0"/>
+    <dynamics damping="0.001" friction="0.0"/>
+  </joint>
+  <joint name="rear_hinge" type="revolute">
+    <parent link="base_link"/><child link="rear_leg"/>
+    <origin xyz="-0.055 0 0" rpy="0 -0.6 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.9" upper="0.9" effort="2.0" velocity="6.0"/>
+    <dynamics damping="0.001" friction="0.0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+
+    scaffold_urdf_object(urdf_path, name="st3215_crawler", objects_dir=tmp_path)
+    spec = get_object_spec("st3215_crawler", objects_dir=tmp_path)
+    assert spec.self_collision is False
+    assert spec.joint_armature is not None and spec.joint_armature > 0.0
+    assert spec.joint_damping is not None and spec.joint_damping > 0.05
+
+    # Measure raw link inertia without armature and verify the explicit kv stability bound.
+    raw_spec = replace(spec, joint_armature=None, joint_damping=None)
+    raw_model = load_object_mjspec(raw_spec).compile()
+    raw_min_inertia = float(np.min(raw_model.dof_M0))
+    for act in spec.actuators:
+        assert act.kv * 0.004 / (raw_min_inertia + spec.joint_armature) <= 0.25 + 1e-9
+
+    warnings_seen: list[str] = []
+    mujoco.set_mju_user_warning(warnings_seen.append)
+    env = ItWalksEnv(spec)
+    try:
+        # Tiny URDF <dynamics damping="0.001"/> must NOT prevent spec.joint_damping from applying.
+        assert np.allclose(env.model.dof_damping[env.obj_slice.joint_qvel_adrs], spec.joint_damping)
+        assert np.allclose(env.model.dof_armature[env.obj_slice.joint_qvel_adrs], spec.joint_armature)
+
+        # 1. 600 steps of harsh 50 Hz (-1)^step bang-bang actuation.
+        env.reset(seed=0)
+        for step in range(600):
+            obs, rew, _, _, info = env.step(np.full(env.act_dim, (-1.0) ** step, dtype=np.float32))
+            assert not info.get("unstable", False)
+            assert np.all(np.isfinite(obs))
+            assert np.isfinite(rew)
+
+        # 2. 600 steps of random full-range actuation.
+        env.reset(seed=1)
+        rng = np.random.default_rng(123)
+        for _ in range(600):
+            act = rng.uniform(-1.0, 1.0, size=env.act_dim).astype(np.float32)
+            obs, rew, _, _, info = env.step(act)
+            assert not info.get("unstable", False)
+            assert np.all(np.isfinite(obs))
+            assert np.isfinite(rew)
+
+        assert not warnings_seen, f"Unexpected MuJoCo warnings: {warnings_seen}"
+    finally:
+        env.close()
+        mujoco.set_mju_user_warning(None)

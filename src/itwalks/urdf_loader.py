@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import struct
 import xml.etree.ElementTree as ET
@@ -24,6 +25,9 @@ _INTERNAL_JOINT_TYPES = frozenset(
         int(mujoco.mjtJoint.mjJNT_SLIDE),
     }
 )
+_ARENA_DT = 0.004  # Matches ARENA_XML <option timestep="0.004"/>.
+_MAX_EXPLICIT_KV_RATIO = 0.25  # kv * dt / (I + armature) <= 0.25 for explicit actuator damping.
+_MAX_EXPLICIT_KP_RATIO = 0.08  # kp * dt^2 / (I + armature) <= 0.08 for explicit stiffness.
 
 
 def _round_decimal(value: float, digits: int = 4) -> float:
@@ -47,6 +51,21 @@ def _round_gain(value: float, digits: int = 4) -> float:
     if rounded == 0.0 and value != 0.0:
         return _round_sig(value, digits)
     return rounded
+
+
+def _floor_gain(value: float, digits: int = 4) -> float:
+    """Floor a non-negative gain so stability caps remain strictly satisfied after YAML rounding."""
+    val = float(value)
+    if val <= 0.0:
+        return 0.0
+    scale = 10**digits
+    floored = round(math.floor(val * scale) / scale, digits)
+    if floored > 0.0:
+        return 0.0 if floored == 0.0 else float(floored)
+    exp = math.floor(math.log10(val))
+    factor = 10 ** (digits - 1 - exp)
+    sig_floored = float(f"{math.floor(val * factor) / factor:.{digits}g}")
+    return 0.0 if sig_floored == 0.0 else sig_floored
 
 
 def _parse_ascii_stl_vertices(raw: bytes) -> np.ndarray | None:
@@ -220,7 +239,7 @@ def _geom_bottom(model: mujoco.MjModel, data: mujoco.MjData, i: int) -> float:
     return z - np.abs(vertical) @ size  # box
 
 
-def _measure_urdf(path: Path) -> dict:
+def _measure_urdf(path: Path) -> tuple[dict, dict[str, float]]:
     """Inspect the source next to its mesh assets before copying the URDF."""
     spec = ObjectSpec(
         name=path.stem, display_name=path.stem, caption="", format="urdf", model_path=path
@@ -233,23 +252,72 @@ def _measure_urdf(path: Path) -> dict:
         for i in range(model.ngeom)
         if model.geom_contype[i] or model.geom_conaffinity[i]
     ]
-    # YAML has one armature and damping for all joints. Use mean inertia at
-    # rest across internal hinge/slide DOFs (excluding free/ball DOFs): the
-    # lightest joint alone can underdamp coupled models like Poppy.
-    internal_dofs = [
-        int(model.jnt_dofadr[jid])
-        for jid in range(model.njnt)
-        if int(model.jnt_type[jid]) in _INTERNAL_JOINT_TYPES
-    ]
-    inertia = float(np.mean(model.dof_M0[internal_dofs])) if internal_dofs else 0.0
+    # Measure raw link inertia at rest across internal hinge/slide DOFs only
+    # (excluding free/ball root DOFs).
+    joint_inertias: dict[str, float] = {}
+    for jid in range(model.njnt):
+        if int(model.jnt_type[jid]) not in _INTERNAL_JOINT_TYPES:
+            continue
+        jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+        if jname:
+            joint_inertias[jname] = float(model.dof_M0[int(model.jnt_dofadr[jid])])
+
+    inertia = float(np.mean(list(joint_inertias.values()))) if joint_inertias else 0.0
     spawn_z = float(0.01 - min(bottoms)) if bottoms else 0.45
     camera_distance = max(0.6, 3.0 * float(model.stat.extent))
-    return {
+    measurements = {
         "spawn_z": _round_decimal(spawn_z),
         "camera_distance": _round_decimal(camera_distance),
         "joint_armature": _round_sig(0.1 * inertia),
         "joint_damping": _round_sig(2.0 * inertia),
     }
+    return measurements, joint_inertias
+
+
+def _stabilize_urdf_defaults(
+    joint_inertias: dict[str, float],
+    actuators: list[dict],
+) -> tuple[float, float]:
+    """Enforce arena-dt stability bounds on imported armature, damping, and explicit actuator kv.
+
+    MuJoCo's ``implicitfast`` integrator integrates passive ``joint_damping`` and
+    ``joint_armature`` implicitly, while actuator position stiffness (``-kp``) and
+    damping (``-kv``) are explicit. For lightweight links driven by strong servos,
+    this adds a physically realistic armature floor and shifts excess explicit ``kv``
+    onto implicit ``joint_damping`` so ``kv * dt / (I + armature) <= 0.25``.
+    """
+    mean_inertia = float(np.mean(list(joint_inertias.values()))) if joint_inertias else 0.0
+    armature = 0.1 * mean_inertia
+    damping = 2.0 * mean_inertia
+
+    for act in actuators:
+        if act.get("type") != "position":
+            continue
+        j_inertia = joint_inertias.get(str(act["joint"]))
+        if j_inertia is None:
+            continue
+        min_eff_inertia = (float(act["kp"]) * (_ARENA_DT**2)) / _MAX_EXPLICIT_KP_RATIO
+        armature = max(armature, min_eff_inertia - j_inertia)
+
+    armature = _round_sig(armature)
+
+    excess_position_kvs: list[float] = []
+    for act in actuators:
+        j_inertia = joint_inertias.get(str(act["joint"]))
+        if j_inertia is None:
+            continue
+        kv_max = _MAX_EXPLICIT_KV_RATIO * (j_inertia + armature) / _ARENA_DT
+        raw_kv = float(act["kv"])
+        if raw_kv > kv_max:
+            capped_kv = _floor_gain(kv_max)
+            if act.get("type") == "position":
+                excess_position_kvs.append(raw_kv - capped_kv)
+            act["kv"] = capped_kv
+
+    if excess_position_kvs:
+        damping += max(excess_position_kvs)
+    damping = _round_sig(damping)
+    return armature, damping
 
 
 def _apply_actuators_and_physics(
@@ -273,18 +341,16 @@ def _apply_actuators_and_physics(
             continue
         if spec.joint_damping is not None:
             damping_arr = np.asarray(j.damping)
-            if np.all(damping_arr == 0.0):
-                if damping_arr.ndim == 0:
-                    j.damping = spec.joint_damping
-                else:
-                    j.damping[:] = spec.joint_damping
+            if damping_arr.ndim == 0:
+                j.damping = max(float(damping_arr), spec.joint_damping)
+            else:
+                j.damping[:] = np.maximum(damping_arr, spec.joint_damping)
         if spec.joint_armature is not None:
             armature_arr = np.asarray(j.armature)
-            if np.all(armature_arr == 0.0):
-                if armature_arr.ndim == 0:
-                    j.armature = spec.joint_armature
-                else:
-                    j.armature[:] = spec.joint_armature
+            if armature_arr.ndim == 0:
+                j.armature = max(float(armature_arr), spec.joint_armature)
+            else:
+                j.armature[:] = np.maximum(armature_arr, spec.joint_armature)
 
     if spec.friction is not None:
         for geom in mj_spec.geoms:
@@ -407,7 +473,7 @@ def scaffold_urdf_object(urdf_path: Path, name: str, objects_dir: Path) -> Path:
     if not urdf_path.is_file():
         raise FileNotFoundError(f"URDF file not found: {urdf_path}")
 
-    measurements = _measure_urdf(urdf_path)
+    measurements, joint_inertias = _measure_urdf(urdf_path)
     dest_dir = objects_dir / name
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_urdf = dest_dir / "model.urdf"
@@ -417,6 +483,9 @@ def scaffold_urdf_object(urdf_path: Path, name: str, objects_dir: Path) -> Path:
     joints = _extract_urdf_joint_info(urdf_text)
 
     actuators = [{"joint": jname, **_actuator_defaults(info)} for jname, info in joints.items()]
+    armature, damping = _stabilize_urdf_defaults(joint_inertias, actuators)
+    measurements["joint_armature"] = armature
+    measurements["joint_damping"] = damping
 
     config = {
         "name": name,
