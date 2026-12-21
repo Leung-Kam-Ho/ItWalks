@@ -1917,5 +1917,35 @@ def test_desk_lamp_custom_reward_separates_hop_pitch_from_roll_and_yaw() -> None
         )
         assert term_yaw
         assert extra_yaw["yaw_cos"] == pytest.approx(np.cos(yaw), abs=1e-6)
+
+        # During the settle window (phase in [0.60, 0.95)), calm flat posture beats frantic motion.
+        env.data.time = 0.75
+        rot_flat = np.eye(3, dtype=np.float64)
+        rew_calm, term_calm, _ = evaluate_reward(
+            reward_fn,
+            RewardContext(
+                root_rot=rot_flat,
+                upright=1.0,
+                heading_cos=1.0,
+                **{**base_kwargs, "forward_vel": 0.0},
+            ),
+        )
+        rew_frantic, term_frantic, _ = evaluate_reward(
+            reward_fn,
+            RewardContext(
+                root_rot=rot_flat,
+                upright=1.0,
+                heading_cos=1.0,
+                **{
+                    **base_kwargs,
+                    "forward_vel": 0.8,
+                    "action": np.ones(env.act_dim, dtype=np.float32),
+                    "prev_action": -np.ones(env.act_dim, dtype=np.float32),
+                    "joint_vel": np.full(env.act_dim, 6.0, dtype=np.float64),
+                },
+            ),
+        )
+        assert not term_calm and not term_frantic
+        assert rew_calm > rew_frantic
     finally:
         env.close()
