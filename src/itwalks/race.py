@@ -9,6 +9,7 @@ import imageio.v2 as imageio
 import mujoco
 import numpy as np
 
+from itwalks.env import RESET_SETTLE_SUBSTEPS
 from itwalks.ppo import (
     ActorCritic,
     RunningMeanStd,
@@ -75,13 +76,15 @@ def run_race(
                 f"Run `itwalks train {spec.name}` first, or pass `--allow-untrained` for a physics preview."
             )
 
-    # Reset and let objects settle briefly on the starting line with neutral position targets.
+    # Reset and let objects settle cleanly on the starting line with neutral position targets.
     mujoco.mj_resetData(model, data)
     for obj_slice in slices:
         set_neutral_actuator_ctrl(model, data, obj_slice)
     mujoco.mj_forward(model, data)
-    for _ in range(10):
+    for _ in range(RESET_SETTLE_SUBSTEPS):
         mujoco.mj_step(model, data)
+    data.time = 0.0
+    mujoco.mj_forward(model, data)
 
     start_xs = [float(data.subtree_com[s.root_body_id][0]) for s in slices]
     prev_actions = [np.zeros(len(s.actuator_ids), dtype=np.float32) for s in slices]

@@ -1,1 +1,384 @@
 PLACEHOLDER_FOR_FULL_CONTENT
+# ItWalks
+
+**Making non-walking objects walk (weirdly)** using **MuJoCo**, **URDF / MJCF**, and **CleanRL-style single-file PPO**.
+
+Every object spawns on a free-floating 6-DoF root joint and can **only actuate its own realistic hinges, drawers, and motors**. There is no "stay upright" termination—tipping over, hopping, flapping, drawer-slamming, and throwing yourself across the floor are all fair game.
+
+![ItWalks Multi-Object Race Arena](assets/race.png)
+
+| 3D Printer | Laptop | Office Chair |
+| :---: | :---: | :---: |
+| ![3D Printer](assets/3d_printer.png) | ![Laptop](assets/laptop.png) | ![Office Chair](assets/office_chair.png) |
+
+---
+
+## Highlights
+
+- **Beginner-friendly CleanRL PPO** — The entire RL algorithm lives in one readable PyTorch file ([`src/itwalks/ppo.py`](src/itwalks/ppo.py)): no black-box RL wrappers, no external tracking APIs or accounts required.
+- **URDF + MJCF Hybrid Object Library** — Drop in any standard `.urdf` with a tiny `object.yaml` (and optional `reward.py`), or author native MuJoCo `.xml` models.
+- **Built-in Cast of Everyday Objects + Procedural Blobs:**
+  - `3d_printer` — shakes its X, Y, and Z axes until it hops
+  - `office_chair` — pumps its gas lift, swivel, and backrest to roll on passive casters... then throws itself over
+  - `filing_cabinet` — slams 3 sliding drawers in and out to scoot forward
+  - `laptop` — flaps its hinged display like a clam
+  - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a balanced Z-stance URDF and custom 4-phase 1 Hz crouch → single-arc hop → cushion → forward-scan settle reward — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
+  - `stapler` — tries its best with one hinge (often flips over and gives up)
+  - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
+- **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
+- **Fast on a Laptop CPU** — Runs natively on macOS (Apple Silicon), Linux, and Windows without requiring an NVIDIA GPU.
+
+---
+
+## Quickstart
+
+### 1. Install
+
+Requires Python 3.11+ and [`uv`](https://docs.astral.sh/uv/) (or standard `pip`):
+
+```bash
+git clone https://github.com/<your-username>/ItWalks.git
+cd ItWalks
+uv sync
+```
+
+*(With `pip`: `python -m venv .venv && source .venv/bin/activate && pip install -e .`)*
+
+### 2. List Available Objects
+
+```bash
+uv run itwalks list
+```
+
+### 3. Train an Object with CleanRL PPO
+
+```bash
+# Train the laptop to flap across the floor (takes ~30-60s on a modern laptop)
+uv run itwalks train laptop --steps 200000 --envs 8
+
+# Train any procedural random blob on the fly
+uv run itwalks train random_blob_4 --steps 250000 --envs 8
+```
+
+Checkpoints are saved locally as plain PyTorch `.pt` files in `checkpoints/<object>/best.pt` and `latest.pt`.
+
+### 4. Inspect the MuJoCo Environment (Before & During Training)
+
+**Before training** — preview an object's joints, contacts, and physics with `--random` (drives every hinge/drawer with smooth sine waves):
+
+```bash
+# Live interactive 3D MuJoCo viewer (orbit, zoom, Space to pause, Ctrl+right-click to drag)
+# Works directly on macOS (auto-launches via mjpython), Linux, and Windows:
+uv run itwalks eval office_chair --random
+
+# Or export a quick MP4 preview without opening a GUI window:
+uv run itwalks render office_chair --random --steps 200
+```
+
+**During training** — `itwalks train` runs headless across parallel CPU workers for speed (~4,000+ steps/sec) and continuously saves `checkpoints/<object>/best.pt` whenever the selected `--checkpoint-metric` improves (`return` by default, or `distance` with `--checkpoint-metric distance`). You can peek at the latest best policy live in a **second terminal** at any time without stopping training:
+
+```bash
+uv run itwalks eval laptop
+```
+
+**After training** — export a 720p MP4 clip with title/caption overlay:
+
+```bash
+uv run itwalks render laptop
+```
+
+### 5. Run a Multi-Object Group Race
+
+Once you've trained a few objects, race them side-by-side in one MuJoCo scene:
+
+```bash
+uv run itwalks race 3d_printer office_chair filing_cabinet laptop desk_lamp stapler random_blob_4
+```
+
+Add `--chaotic` to turn off lane collision isolation and let them crash into each other!
+Add `--allow-untrained` to preview the full race arena before training every object.
+
+### 6. Export a Policy for Hardware (MCU / SBC)
+
+Default training settings (`--obs-mode imu`, `--hidden-dim 64`, `--rollout-steps 128`, `--ent-coef 0.0`) are already tuned for deterministic, MCU-sized (~20 KB FP32) hardware deployment with a 6-axis IMU + servo feedback:
+
+```bash
+# 1. Train (defaults to `obs_mode=imu`, `hidden_dim=64`, ready for direct hardware export)
+uv run itwalks train laptop
+
+# 2. Export best.pt -> exports/laptop/ (policy.h, policy.json, policy.py, policy_torch.py, policy.pt, README.md)
+uv run itwalks export laptop --out exports/laptop
+
+# 3. Quick zero-dependency smoke test with plain Python (or PyTorch via policy_torch.py)
+python3 exports/laptop/policy.py
+```
+
+For IMU-free robots, pass `--obs-mode servo_only`; for sim-only training with privileged `z` and linear velocity, pass `--obs-mode full`.
+
+The export directory contains:
+- **`policy.h`** — single-header C99/C++ library for MCUs (ESP32, RP2040, STM32; zero `malloc`, depends only on `<math.h>`).
+- **`policy.json`** — FP32 weights, `RunningMeanStd` stats, observation slice layout, and actuator `[ctrl_low, ctrl_high]` ranges.
+- **`policy.py`** — pure-Python stdlib runner (`ItWalksPolicy`) for Raspberry Pi / Jetson / Linux SBCs.
+- **`policy_torch.py` + `policy.pt`** — standalone PyTorch runner and bundled `.pt` checkpoint (requires only `torch`, no `itwalks` or `mujoco`).
+- **`README.md`** — generated pinout/layout table and copy-pasteable C99, pure-Python & PyTorch snippets for that object.
+
+---
+
+## CLI Reference
+
+Run `uv run itwalks --help` or `uv run itwalks <command> --help` at any time.
+
+### `itwalks list`
+List all registered objects, their format (`urdf` / `mjcf`), training status, and captions.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory where trained checkpoints are stored |
+
+### `itwalks train <object_name>`
+Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-style PPO.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--steps INT` | object's `default_steps` | Total environment timesteps to train (e.g. `200000`, `1000000`) |
+| `--envs INT` | `8` | Number of parallel MuJoCo environments (`min=1`) |
+| `--rollout-steps INT` | `128` | Rollout steps collected per environment before each PPO update (`min=16`) |
+| `--lr FLOAT` | `3e-4` | Initial Adam learning rate (linearly annealed to `0` over the run) |
+| `--gamma FLOAT` | `0.99` | Discount factor for future rewards (try `0.995` for longer multi-step rocking) |
+| `--ent-coef FLOAT` | `0.0` | Entropy bonus coefficient for exploration (`0.0` encourages deterministic hardware-ready gaits) |
+| `--hidden-dim INT` | `64` | Hidden layer width for the 2-layer Tanh actor & critic MLPs (~20 KB FP32 for MCUs; try `128`/`256` for complex robots like Poppy) |
+| `--seed INT` | `42` | Random seed for NumPy, PyTorch, and environments |
+| `--device TEXT` | `cpu` | PyTorch device: `cpu`, `mps`, or `cuda` (`cpu` is typically fastest for small MLPs) |
+| `--checkpoint-dir TEXT` | `checkpoints` | Directory where `best.pt` and `latest.pt` are saved |
+| `--checkpoint-metric TEXT` | `return` | Metric used to select `best.pt` (`return` or `distance`) |
+| `--obs-mode TEXT` | object's `obs_mode` (`imu`) | Observation mode: `imu` (default, 6-axis IMU + joints), `servo_only` (IMU-free), or `full` (sim-only privileged state) |
+| `--resume` | `False` | Continue fine-tuning from the existing `best.pt` / `latest.pt` checkpoint instead of starting fresh |
+
+**Training tips to push performance further:**
+- **Keep PPO updates frequent when scaling `--envs`**: `batch_size = envs × rollout_steps`. If you double `--envs` to `16`, pair it with `--rollout-steps 128` and increase `--steps` (e.g. `1000000`) so the policy gets plenty of gradient updates before LR annealing finishes.
+- **Continue training with `--resume`**:
+  ```bash
+  uv run itwalks train laptop --steps 1000000 --envs 16 --rollout-steps 128 --resume
+  ```
+- **Try multiple seeds & wider MLPs**: Different `--seed` values often discover completely different gaits, and `--hidden-dim 256` helps multi-joint objects (`office_chair`, `desk_lamp`, `random_blob_*`).
+
+### `itwalks eval <object_name>`
+Watch an object live in the interactive 3D MuJoCo viewer (automatically uses `mjpython` on macOS).
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+| `--steps INT` | `1000` | Number of control steps to play before exiting |
+| `--random` | `False` | Preview physics using smooth sinusoidal test motions (no checkpoint required) |
+| `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
+| `--seed INT` | `0` | Environment reset seed |
+
+### `itwalks render <object_name>`
+Render an offscreen MP4 video of a single object walking with optional caption overlays.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--out PATH` | `renders/<object>.mp4` | Output MP4 file path |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+| `--steps INT` | `400` | Duration in control steps (`50` steps = `1` second at `50` fps) |
+| `--width INT` | `1280` | Video width in pixels |
+| `--height INT` | `720` | Video height in pixels |
+| `--title TEXT` | `None` | Optional top title banner text |
+| `--caption TEXT` | `None` | Optional custom bottom caption (`\n` supported for two lines) |
+| `--no-overlay` | `False` | Disable the distance label and all text overlays (raw MuJoCo video) |
+| `--random` | `False` | Render a physics preview with sinusoidal motions (no checkpoint required) |
+| `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
+| `--seed INT` | `0` | Environment reset seed |
+
+### `itwalks race <object_1> <object_2> [...]`
+Pit multiple objects side-by-side in one combined MuJoCo race arena, print final standings, and export an MP4.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--out PATH` | `renders/race.mp4` | Output race MP4 file path |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to load each racer's `best.pt` / `latest.pt` |
+| `--steps INT` | `500` | Race duration in control steps (`50` steps = `1` second at `50` fps) |
+| `--lane-spacing FLOAT` | `1.6` | Distance in meters between adjacent starting lanes |
+| `--chaotic` | `False` | Disable per-lane collision isolation so racers can bump into each other |
+| `--width INT` | `1280` | Video width in pixels |
+| `--height INT` | `720` | Video height in pixels |
+| `--title TEXT` | `None` | Optional top banner title text |
+| `--subtitle TEXT` | `None` | Optional bottom caption text |
+| `--no-overlay` | `False` | Disable distance standings HUD and all text overlays |
+| `--allow-untrained` | `False` | Preview objects that don't have checkpoints yet using sinusoidal test motions |
+| `--stochastic` | `False` | Sample actions from each policy's learned distribution instead of deterministic mean |
+
+### `itwalks generate-blob`
+Generate a deterministic procedural articulated creature (`random_blob_<seed>`).
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--seed INT` | `4` | Deterministic seed (creates `random_blob_<seed>`) |
+| `--save / --no-save` | `--save` | Save `model.xml` + `object.yaml` into `objects/random_blob_<seed>/` |
+
+### `itwalks export <object_name>`
+Export a trained `.pt` checkpoint into a standalone deployment directory (`policy.h`, `policy.json`, `policy.py`, `policy_torch.py`, `policy.pt`, `README.md`) for MCUs (ESP32, RP2040, STM32) and SBCs.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--out, -o PATH` | `exports/<object>` | Output directory for exported policy artifacts |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+
+**Observation modes (`obs_mode`, configurable via `object.yaml` or `itwalks train --obs-mode`):**
+- `imu` *(default, hardware-ready)*: `[gravity_local(3), ang_vel_local(3), joint_pos, joint_vel, prev_action, phase_clock(4)]` — 6-axis IMU + servo feedback
+- `servo_only`: `[joint_pos, joint_vel, prev_action, phase_clock(4)]` — IMU-free for simple 1–3 hinge robots
+- `full`: `[z, gravity_local(3), lin_vel_local(3), ang_vel_local(3), joint_pos, joint_vel, prev_action, phase_clock(4)]` — sim-only privileged state
+
+**Virtual IMU placement (`imu_body`, optional in `object.yaml`):**
+By default, `gravity_local` and `ang_vel_local` are computed in the object's root body frame. When a URDF's kinematic root link is not where the physical 6-axis IMU is mounted, set `imu_body` in `object.yaml` to the target link name (e.g. `imu_body: chest_1` or `imu_body: pelvis_1`). The configured link is saved in checkpoints and exported to `policy.json`, `policy.h` (`ITWALKS_IMU_BODY`), and the export `README.md`.
+
+**Example C99 / MCU loop (`imu`):**
+```c
+#include "policy.h"
+
+itwalks_policy_state_t state;
+itwalks_policy_reset(&state);
+
+// Call at ITWALKS_CONTROL_HZ (e.g. 50 Hz):
+float ctrl_targets[ITWALKS_ACT_DIM];
+itwalks_policy_step(
+    &state, gravity_local, ang_vel_local, joint_pos, joint_vel, ITWALKS_CONTROL_DT, ctrl_targets
+);
+```
+
+### `itwalks import-urdf <urdf_path>`
+Import any standard `.urdf` file into `objects/<name>/` with an auto-generated `object.yaml`.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--name, -n TEXT` | *(required)* | Folder & object name to create under `objects/` |
+
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ITWALKS_OBJECTS_DIR` | `./objects` | Override the directory scanned for custom/built-in object folders |
+
+---
+
+## Add Your Own Object (URDF)
+
+Have a `.urdf` of a toaster, door, chair, or robot arm? Import it in one command:
+
+```bash
+uv run itwalks import-urdf ./path/to/toaster.urdf --name toaster
+uv run itwalks train toaster
+```
+
+`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: chest_1` or `pelvis_1`) if the physical 6-axis IMU is mounted on a non-root link, per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
+
+### URDF Design Tips (for 3D-Printed Hardware & Sim-to-Real)
+
+- **Align axes & neutral pose (`q = 0`):** Point forward along **`+X`**, left along **`+Y`**, and up along **`+Z`** (or set `spawn_yaw` in `object.yaml`). Bake resting limb angles into `<joint><origin rpy="..."/>` so `q = 0` is a clean ready/arch pose with symmetric limits (e.g. `[-0.9, 0.9]` rad), matching servo zeroing at power-on.
+- **Use real masses, inertias, and servo effort:** Include the weight of servos, battery, MCU, and 3D-printed parts (e.g. Feetech ST3215 ≈ `55 g`, `effort="2.0"` N·m at `7.4 V`), and never leave links massless or with zero inertia.
+- **Simple `<collision>` primitives & rounded feet:** Use primitive boxes/cylinders/capsules for `<collision>` even if `<visual>` uses detailed STL meshes, and put small rounded cylinder/capsule tips where feet or paddles contact the floor.
+- **Mount & declare your IMU link (`imu_body`):** In default `obs_mode: imu`, the virtual 6-axis IMU sits on the URDF root link (or any rigid link set via `imu_body: <link_name>` in `object.yaml`). Mount your physical IMU rigidly on that same link with matching `+X / +Y / +Z` axes (not on a moving leg).
+- **Prevent `QACC` instability on light 3D-printed links:** Geared bus servos have reflected rotor inertia (`joint_armature: 0.001–0.005`) and gearbox damping (`joint_damping: 0.03–0.10`, integrated implicitly by MuJoCo). Keep explicit actuator `kv` small so `kv * 0.004 / (I_link + joint_armature) < 0.25`, and keep `self_collision: false` unless internal contacts are needed.
+- **Tune gait smoothness for real servos:** Default `action_rate_cost_weight: 0.08` suppresses 50 Hz bang-bang vibration; raise it to `0.15–0.25` in `object.yaml` for slower, gentler sweeps.
+
+---
+
+## Project Structure
+
+```text
+ItWalks/
+├── objects/                 # Community-extensible URDF & MJCF object library
+│   ├── 3d_printer/          # MJCF (3-axis gantry)
+│   ├── office_chair/        # MJCF (5 passive casters + lift/swivel/recline)
+│   ├── filing_cabinet/      # URDF + object.yaml (3 sliding drawers)
+│   ├── laptop/              # URDF + object.yaml (1 screen hinge)
+│   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
+│   └── stapler/             # URDF + object.yaml (1 top hinge)
+├── src/itwalks/
+│   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO
+│   ├── env.py               # Gymnasium `ItWalksEnv`
+│   ├── rewards.py           # Default & per-object `reward.py` loader
+│   ├── scene_builder.py     # MuJoCo MjSpec solo & multi-lane race compiler
+│   ├── urdf_loader.py       # URDF -> MuJoCo MjSpec loader + importer
+│   ├── blob_generator.py    # Seeded procedural `random_blob_<N>` generator
+│   ├── race.py              # Multi-object race runner & leaderboard
+│   ├── render.py            # Offscreen MP4 renderer, overlays & viewer
+│   ├── export.py            # Dependency-free C99 / JSON / Python policy exporter
+│   ├── registry.py          # Auto-discovery for objects/
+│   └── cli.py               # `itwalks` CLI
+└── tests/                   # Physics, URDF, race, and PPO smoke tests
+```
+
+---
+
+## Hacking the RL Algorithm
+
+Everything PPO does is in [`src/itwalks/ppo.py`](src/itwalks/ppo.py):
+- `ActorCritic` — 2-layer Tanh MLP with orthogonal init and learnable `log_std`
+- `RunningMeanStd` — online observation normalization (saved inside each `.pt` checkpoint)
+- `train_ppo()` — rollout collection, GAE advantage calculation, clipped surrogate + value loss, linear LR annealing
+
+### Reward Function
+
+The default reward lives in [`src/itwalks/rewards.py`](src/itwalks/rewards.py) (`default_reward`) and is called on every step of `ItWalksEnv`:
+
+```python
+upright_reward = ctx.spec.upright_reward_weight * float(ctx.upright)
+ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
+action_rate_cost = ctx.spec.action_rate_cost_weight * float(np.mean(np.square(ctx.action - ctx.prev_action)))
+lateral_cost = ctx.spec.lateral_cost_weight * abs(float(ctx.pos[1]))
+reward = float(ctx.forward_vel + upright_reward - ctrl_cost - action_rate_cost - lateral_cost)
+```
+
+- **`forward_vel`**: Center-of-mass speed moving forward along `+X` (m/s).
+- **`upright_reward`**: Gentle uprightness bonus (`upright_reward_weight * upright`, default `0.10`) encouraging objects to stay or self-right upright without terminating if they tip over.
+- **`ctrl_cost`**: Tiny squared-action penalty (default `ctrl_cost_weight: 0.001`).
+- **`action_rate_cost`**: Smoothness penalty on `(action - prev_action)²` (default `action_rate_cost_weight: 0.08`) that suppresses 50 Hz bang-bang vibration so learned gaits transfer cleanly to physical servos.
+- **`lateral_cost`**: Mild lane-keeping penalty on `|y|` (default `lateral_cost_weight: 0.05`).
+- **No uprightness termination by default**: Objects are only terminated (`-5.0`) if physics becomes unstable—tipping, rolling, and flipping over are still fair game.
+
+Global defaults live in [`src/itwalks/registry.py`](src/itwalks/registry.py), and any object can override `upright_reward_weight`, `ctrl_cost_weight`, `action_rate_cost_weight`, or `lateral_cost_weight` in its `object.yaml` (e.g. `objects/3d_printer/object.yaml`). CleanRL's running return-std reward scaling happens in [`src/itwalks/ppo.py`](src/itwalks/ppo.py) during rollouts.
+
+#### Custom Per-Object Rewards (`reward.py`)
+
+If an object needs a specialized reward or termination rule (for example, upright bipedal walking with smoothness penalties and fall termination), drop a `reward.py` file directly inside `objects/<name>/` defining `compute_reward(ctx)`:
+
+```python
+# objects/<name>/reward.py
+import numpy as np
+from itwalks.rewards import RewardContext
+
+def compute_reward(ctx: RewardContext):
+    fallen = bool(ctx.pos[2] < 0.34 or ctx.upright < 0.60)
+    alive = 0.0 if fallen else 1.0
+    action_rate = 0.025 * float(np.sum(np.square(ctx.action - ctx.prev_action)))
+    reward = (
+        2.5 * min(ctx.forward_vel, 0.8)
+        + alive
+        + 0.8 * max(0.0, ctx.upright)
+        + 0.4 * max(0.0, ctx.heading_cos)
+        - action_rate
+    )
+    return reward, fallen  # or just `reward`, or `(reward, fallen, extra_info_dict)`
+```
+
+- **Auto-discovered**: `ItWalksEnv` automatically loads `objects/<name>/reward.py` if present (or a custom filename via `reward: my_reward.py` in `object.yaml`); otherwise it uses `default_reward`. See [`objects/desk_lamp/reward.py`](objects/desk_lamp/reward.py) (and its step-by-step case study in [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)) or [`objects/poppy/reward.py`](objects/poppy/reward.py) for complete examples.
+- **Available on `ctx` (`RewardContext`)**: `pos`, `prev_pos`, `forward_vel`, `lateral_vel`, `action`, `prev_action`, `upright`, `heading_cos`, `root_rot`, `joint_pos`, `joint_vel`, `step_count`, `dt`, `start_x`, plus raw `model`, `data`, `obj_slice`, and `spec`.
+- **Return formats**: `float` (reward only), `(reward, terminated)`, or `(reward, terminated, extra_info)`.
+
+---
+
+## Development & Tests
+
+```bash
+uv sync --extra dev
+uv run pytest -v
+uv run ruff check src tests
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
