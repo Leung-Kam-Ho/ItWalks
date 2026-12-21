@@ -21,7 +21,7 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
   - `office_chair` — pumps its gas lift, swivel, and backrest to roll on passive casters... then throws itself over
   - `filing_cabinet` — slams 3 sliding drawers in and out to scoot forward
   - `laptop` — flaps its hinged display like a clam
-  - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a custom 1 Hz hop-and-settle reward for smooth, servo-safe upright hopping — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
+  - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a custom 4-phase 1 Hz crouch → single-arc hop → land → settle reward for smooth, servo-safe Pixar-style hopping — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
@@ -294,7 +294,7 @@ ItWalks/
 │   ├── office_chair/        # MJCF (5 passive casters + lift/swivel/recline)
 │   ├── filing_cabinet/      # URDF + object.yaml (3 sliding drawers)
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
-│   ├── desk_lamp/           # URDF + object.yaml + custom 1 Hz hop-and-settle reward.py & TUNING.md
+│   ├── desk_lamp/           # URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO
@@ -325,19 +325,21 @@ Everything PPO does is in [`src/itwalks/ppo.py`](src/itwalks/ppo.py):
 The default reward lives in [`src/itwalks/rewards.py`](src/itwalks/rewards.py) (`default_reward`) and is called on every step of `ItWalksEnv`:
 
 ```python
+upright_reward = ctx.spec.upright_reward_weight * float(ctx.upright)
 ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
 action_rate_cost = ctx.spec.action_rate_cost_weight * float(np.mean(np.square(ctx.action - ctx.prev_action)))
 lateral_cost = ctx.spec.lateral_cost_weight * abs(float(ctx.pos[1]))
-reward = float(ctx.forward_vel - ctrl_cost - action_rate_cost - lateral_cost)
+reward = float(ctx.forward_vel + upright_reward - ctrl_cost - action_rate_cost - lateral_cost)
 ```
 
 - **`forward_vel`**: Center-of-mass speed moving forward along `+X` (m/s).
+- **`upright_reward`**: Gentle uprightness bonus (`upright_reward_weight * upright`, default `0.10`) encouraging objects to stay or self-right upright without terminating if they tip over.
 - **`ctrl_cost`**: Tiny squared-action penalty (default `ctrl_cost_weight: 0.001`).
 - **`action_rate_cost`**: Smoothness penalty on `(action - prev_action)²` (default `action_rate_cost_weight: 0.08`) that suppresses 50 Hz bang-bang vibration so learned gaits transfer cleanly to physical servos.
 - **`lateral_cost`**: Mild lane-keeping penalty on `|y|` (default `lateral_cost_weight: 0.05`).
-- **No uprightness termination by default**: Objects are only terminated (`-5.0`) if physics becomes unstable—tipping, rolling, and flipping over are encouraged.
+- **No uprightness termination by default**: Objects are only terminated (`-5.0`) if physics becomes unstable—tipping, rolling, and flipping over are still fair game.
 
-Global defaults live in [`src/itwalks/registry.py`](src/itwalks/registry.py), and any object can override `ctrl_cost_weight`, `action_rate_cost_weight`, or `lateral_cost_weight` in its `object.yaml` (e.g. `objects/3d_printer/object.yaml`). CleanRL's running return-std reward scaling happens in [`src/itwalks/ppo.py`](src/itwalks/ppo.py) during rollouts.
+Global defaults live in [`src/itwalks/registry.py`](src/itwalks/registry.py), and any object can override `upright_reward_weight`, `ctrl_cost_weight`, `action_rate_cost_weight`, or `lateral_cost_weight` in its `object.yaml` (e.g. `objects/3d_printer/object.yaml`). CleanRL's running return-std reward scaling happens in [`src/itwalks/ppo.py`](src/itwalks/ppo.py) during rollouts.
 
 #### Custom Per-Object Rewards (`reward.py`)
 

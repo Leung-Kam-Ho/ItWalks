@@ -1918,7 +1918,7 @@ def test_desk_lamp_custom_reward_separates_hop_pitch_from_roll_and_yaw() -> None
         assert term_yaw
         assert extra_yaw["yaw_cos"] == pytest.approx(np.cos(yaw), abs=1e-6)
 
-        # During the settle window (phase in [0.60, 0.95)), calm flat posture beats frantic motion.
+        # During the settle window (phase in [0.68, 1.00)), calm flat posture beats frantic motion.
         env.data.time = 0.75
         rot_flat = np.eye(3, dtype=np.float64)
         rew_calm, term_calm, _ = evaluate_reward(
@@ -1947,5 +1947,105 @@ def test_desk_lamp_custom_reward_separates_hop_pitch_from_roll_and_yaw() -> None
         )
         assert not term_calm and not term_frantic
         assert rew_calm > rew_frantic
+
+        # During the crouch window (phase in [0.00, 0.22)), staying grounded beats lifting early,
+        # and coiling toward the Z-crouch beats staying hyper-extended.
+        env.data.time = 0.18
+        rew_grounded_crouch, term_gc, _ = evaluate_reward(
+            reward_fn,
+            RewardContext(
+                root_rot=rot_flat,
+                upright=1.0,
+                heading_cos=1.0,
+                **{
+                    **base_kwargs,
+                    "forward_vel": 0.0,
+                    "joint_pos": np.array([-0.38, 0.78, -0.25], dtype=np.float64),
+                },
+            ),
+        )
+        rew_grounded_stiff, _, _ = evaluate_reward(
+            reward_fn,
+            RewardContext(
+                root_rot=rot_flat,
+                upright=1.0,
+                heading_cos=1.0,
+                **{
+                    **base_kwargs,
+                    "forward_vel": 0.0,
+                    "joint_pos": np.array([0.20, -1.10, -0.34], dtype=np.float64),
+                },
+            ),
+        )
+        assert not term_gc
+        assert rew_grounded_crouch > rew_grounded_stiff
+
+        # Lift the lamp cleanly off the floor: at hop apex (phase=0.38) airborne forward flight
+        # beats staying on the floor, whereas in landing (phase=0.60) bouncing airborne is penalized.
+        saved_qpos = env.data.qpos.copy()
+        saved_qvel = env.data.qvel.copy()
+        try:
+            # Place base_link firmly in floor contact first.
+            env.data.qpos[env.obj_slice.root_qpos_adr + 2] = 0.0158
+            env.data.qvel[:] = 0.0
+            mujoco.mj_forward(env.model, env.data)
+            grounded_qpos = env.data.qpos.copy()
+
+            env.data.time = 0.38
+            rew_apex_ground, _, extra_ground = evaluate_reward(
+                reward_fn,
+                RewardContext(
+                    root_rot=rot_flat,
+                    upright=1.0,
+                    heading_cos=1.0,
+                    **{**base_kwargs, "forward_vel": 0.0},
+                ),
+            )
+            assert extra_ground["base_in_air"] == 0.0
+
+            env.data.qpos[env.obj_slice.root_qpos_adr + 2] = 0.147
+            env.data.qvel[env.obj_slice.root_qvel_adr + 0] = 0.85
+            mujoco.mj_forward(env.model, env.data)
+            rew_apex_air, term_air, extra_air = evaluate_reward(
+                reward_fn,
+                RewardContext(
+                    root_rot=rot_flat,
+                    upright=1.0,
+                    heading_cos=1.0,
+                    **{**base_kwargs, "forward_vel": 0.85},
+                ),
+            )
+            assert not term_air
+            assert extra_air["base_in_air"] == 1.0
+            assert rew_apex_air > rew_apex_ground
+
+            # In the landing window (phase=0.60), being airborne loses to staying grounded.
+            env.data.time = 0.60
+            rew_land_air, _, _ = evaluate_reward(
+                reward_fn,
+                RewardContext(
+                    root_rot=rot_flat,
+                    upright=1.0,
+                    heading_cos=1.0,
+                    **{**base_kwargs, "forward_vel": 0.0},
+                ),
+            )
+            env.data.qpos[:] = grounded_qpos
+            env.data.qvel[:] = 0.0
+            mujoco.mj_forward(env.model, env.data)
+            rew_land_ground, _, _ = evaluate_reward(
+                reward_fn,
+                RewardContext(
+                    root_rot=rot_flat,
+                    upright=1.0,
+                    heading_cos=1.0,
+                    **{**base_kwargs, "forward_vel": 0.0},
+                ),
+            )
+            assert rew_land_ground > rew_land_air
+        finally:
+            env.data.qpos[:] = saved_qpos
+            env.data.qvel[:] = saved_qvel
+            mujoco.mj_forward(env.model, env.data)
     finally:
         env.close()
