@@ -175,6 +175,19 @@ Watch an object live in the interactive 3D MuJoCo viewer (automatically uses `mj
 | `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
 | `--seed INT` | `0` | Environment reset seed |
 
+### `itwalks bench <object_name>`
+Run a headless multi-seed evaluation, hardware/servo telemetry summary, `implicitfast` joint stability audit, and custom `reward.py` `extra_info` breakdown.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--seeds INT` | `10` | Number of evaluation seeds (`0..seeds-1`, `min=1`) |
+| `--steps INT` | object's `episode_steps` | Max control steps per episode (`min=1`) |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+| `--random` | `False` | Run untrained physics & stability audit using smooth sinusoidal test motions |
+| `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
+| `--json` | `False` | Emit machine-readable JSON instead of the formatted summary table |
+
 ### `itwalks render <object_name>`
 Render an offscreen MP4 video of a single object walking with optional caption overlays.
 
@@ -306,6 +319,7 @@ ItWalks/
 │   ├── urdf_loader.py       # URDF -> MuJoCo MjSpec loader + importer
 │   ├── blob_generator.py    # Seeded procedural `random_blob_<N>` generator
 │   ├── race.py              # Multi-object race runner & leaderboard
+│   ├── bench.py             # Headless multi-seed benchmark, servo telemetry & stability audit
 │   ├── render.py            # Offscreen MP4 renderer, overlays & viewer
 │   ├── export.py            # Dependency-free C99 / JSON / Python policy exporter
 │   ├── registry.py          # Auto-discovery for objects/

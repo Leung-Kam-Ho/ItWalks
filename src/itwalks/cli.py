@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Literal
 
 import torch
 import typer
 
+from itwalks.bench import benchmark_object, format_benchmark_report
 from itwalks.blob_generator import save_random_blob
 from itwalks.export import export_policy
 from itwalks.ppo import (
@@ -151,6 +153,48 @@ def eval_cmd(
         stochastic=stochastic,
         seed=seed,
     )
+
+
+@app.command("bench")
+def bench_cmd(
+    object_name: str = typer.Argument(
+        ..., help="Object name to benchmark (e.g. laptop, desk_lamp, random_blob_4)."
+    ),
+    seeds: int = typer.Option(10, "--seeds", min=1, help="Number of evaluation seeds (0..seeds-1)."),
+    steps: int | None = typer.Option(
+        None,
+        "--steps",
+        min=1,
+        help="Max control steps per episode (defaults to object's episode_steps).",
+    ),
+    checkpoint: Path | None = typer.Option(None, "--checkpoint", help="Explicit path to a .pt checkpoint."),
+    checkpoint_dir: Path = typer.Option(
+        Path("checkpoints"), "--checkpoint-dir", help="Checkpoint root directory."
+    ),
+    random: bool = typer.Option(
+        False, "--random", help="Benchmark with smooth sinusoidal test motions (no checkpoint required)."
+    ),
+    stochastic: bool = typer.Option(
+        False, "--stochastic", help="Sample actions from policy std instead of deterministic mean."
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="Emit machine-readable JSON instead of the formatted table."
+    ),
+) -> None:
+    """Run headless multi-seed benchmark, servo telemetry, and stability audit."""
+    result = benchmark_object(
+        object_name=object_name,
+        seeds=seeds,
+        steps=steps,
+        checkpoint_path=checkpoint,
+        checkpoint_dir=checkpoint_dir,
+        random_policy=random,
+        stochastic=stochastic,
+    )
+    if json_output:
+        typer.echo(json.dumps(result.to_dict(), indent=2, allow_nan=False))
+    else:
+        typer.echo(format_benchmark_report(result))
 
 
 @app.command("render")
