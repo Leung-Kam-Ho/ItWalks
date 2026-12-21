@@ -1960,7 +1960,7 @@ def test_desk_lamp_custom_reward_separates_hop_pitch_from_roll_and_yaw() -> None
                 **{
                     **base_kwargs,
                     "forward_vel": 0.0,
-                    "joint_pos": np.array([-0.38, 0.78, -0.25], dtype=np.float64),
+                    "joint_pos": np.array([-0.24, 0.60, -0.28], dtype=np.float64),
                 },
             ),
         )
@@ -1980,13 +1980,19 @@ def test_desk_lamp_custom_reward_separates_hop_pitch_from_roll_and_yaw() -> None
         assert not term_gc
         assert rew_grounded_crouch > rew_grounded_stiff
 
+        # Verify balanced Z-stance URDF: CoM sits well inside the 0.12 m base footprint at q=0,
+        # and upper_arm_hinge enforces its downward mechanical stop (<= 0.78 rad).
+        assert abs(float(env.data.subtree_com[env.obj_slice.root_body_id, 0])) < 0.06
+        upper_jid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_JOINT, "obj_upper_arm_hinge")
+        assert float(env.model.jnt_range[upper_jid, 1]) <= 0.80 + 1e-6
+
         # Lift the lamp cleanly off the floor: at hop apex (phase=0.38) airborne forward flight
         # beats staying on the floor, whereas in landing (phase=0.60) bouncing airborne is penalized.
         saved_qpos = env.data.qpos.copy()
         saved_qvel = env.data.qvel.copy()
         try:
             # Place base_link firmly in floor contact first.
-            env.data.qpos[env.obj_slice.root_qpos_adr + 2] = 0.0158
+            env.data.qpos[env.obj_slice.root_qpos_adr + 2] = 0.0135
             env.data.qvel[:] = 0.0
             mujoco.mj_forward(env.model, env.data)
             grounded_qpos = env.data.qpos.copy()
