@@ -105,10 +105,10 @@ Default training settings (`--obs-mode imu`, `--hidden-dim 64`, `--rollout-steps
 # 1. Train (defaults to `obs_mode=imu`, `hidden_dim=64`, ready for direct hardware export)
 uv run itwalks train laptop
 
-# 2. Export best.pt -> exports/laptop/ (policy.h, policy.json, policy.py, README.md)
+# 2. Export best.pt -> exports/laptop/ (policy.h, policy.json, policy.py, policy_torch.py, policy.pt, README.md)
 uv run itwalks export laptop --out exports/laptop
 
-# 3. Quick zero-dependency smoke test with plain Python
+# 3. Quick zero-dependency smoke test with plain Python (or PyTorch via policy_torch.py)
 python3 exports/laptop/policy.py
 ```
 
@@ -118,7 +118,8 @@ The export directory contains:
 - **`policy.h`** — single-header C99/C++ library for MCUs (ESP32, RP2040, STM32; zero `malloc`, depends only on `<math.h>`).
 - **`policy.json`** — FP32 weights, `RunningMeanStd` stats, observation slice layout, and actuator `[ctrl_low, ctrl_high]` ranges.
 - **`policy.py`** — pure-Python stdlib runner (`ItWalksPolicy`) for Raspberry Pi / Jetson / Linux SBCs.
-- **`README.md`** — generated pinout/layout table and copy-pasteable C99 & Python snippets for that object.
+- **`policy_torch.py` + `policy.pt`** — standalone PyTorch runner and bundled `.pt` checkpoint (requires only `torch`, no `itwalks` or `mujoco`).
+- **`README.md`** — generated pinout/layout table and copy-pasteable C99, pure-Python & PyTorch snippets for that object.
 
 ---
 
@@ -217,7 +218,7 @@ Generate a deterministic procedural articulated creature (`random_blob_<seed>`).
 | `--save / --no-save` | `--save` | Save `model.xml` + `object.yaml` into `objects/random_blob_<seed>/` |
 
 ### `itwalks export <object_name>`
-Export a trained `.pt` checkpoint into a standalone, zero-dependency deployment directory (`policy.h`, `policy.json`, `policy.py`, `README.md`) for MCUs (ESP32, RP2040, STM32) and SBCs.
+Export a trained `.pt` checkpoint into a standalone deployment directory (`policy.h`, `policy.json`, `policy.py`, `policy_torch.py`, `policy.pt`, `README.md`) for MCUs (ESP32, RP2040, STM32) and SBCs.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
