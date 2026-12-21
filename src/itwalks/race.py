@@ -16,7 +16,7 @@ from itwalks.ppo import (
     load_policy,
     select_policy_action,
 )
-from itwalks.registry import get_object_spec
+from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
 from itwalks.render import draw_video_overlay
 from itwalks.scene_builder import (
     build_race_model,
@@ -55,15 +55,20 @@ def run_race(
     model, slices = build_race_model(specs, lane_spacing=lane_spacing, chaotic=chaotic)
     data = mujoco.MjData(model)
 
-    # Load each racer's CleanRL PPO policy.
+    # Load each racer's CleanRL PPO policy (and its trained obs_mode).
     policies: list[tuple[ActorCritic | None, RunningMeanStd | None]] = []
+    policy_obs_modes: list[ObsMode] = []
     for spec in specs:
         ckpt = default_checkpoint_path(spec.name, checkpoint_dir)
         if ckpt.is_file():
-            agent, rms, _ = load_policy(ckpt, device="cpu")
+            agent, rms, ckpt_meta = load_policy(ckpt, device="cpu")
             policies.append((agent, rms))
+            policy_obs_modes.append(
+                validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
+            )
         elif allow_untrained:
             policies.append((None, None))
+            policy_obs_modes.append(spec.obs_mode)
         else:
             raise FileNotFoundError(
                 f"No trained checkpoint found for '{spec.name}' at {ckpt}. "
@@ -111,7 +116,13 @@ def run_race(
                 for idx, (obj_slice, (agent, rms)) in enumerate(zip(slices, policies)):
                     if substep_idx % racer_frame_skips[idx] != 0:
                         continue
-                    obs = compute_object_observation(model, data, obj_slice, prev_actions[idx])
+                    obs = compute_object_observation(
+                        model,
+                        data,
+                        obj_slice,
+                        prev_actions[idx],
+                        obs_mode=policy_obs_modes[idx],
+                    )
                     if agent is not None and rms is not None:
                         action = select_policy_action(agent, rms, obs, stochastic=stochastic)
                     else:

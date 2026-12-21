@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from itwalks.env import ItWalksEnv
 from itwalks.ppo import default_checkpoint_path, load_policy, select_policy_action
-from itwalks.registry import get_object_spec
+from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -168,6 +168,7 @@ def render_object_video(
 
     agent = None
     obs_rms = None
+    obs_mode: ObsMode = spec.obs_mode
     if not random_policy:
         ckpt_path = (
             Path(checkpoint_path)
@@ -179,9 +180,16 @@ def render_object_video(
                 f"No checkpoint found at {ckpt_path}. "
                 f"Train first with `itwalks train {spec.name}` or pass `--random` to preview physics."
             )
-        agent, obs_rms, _ = load_policy(ckpt_path, device="cpu")
+        agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
+        obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
 
-    env = ItWalksEnv(spec, render_mode="rgb_array", render_width=width, render_height=height)
+    env = ItWalksEnv(
+        spec,
+        render_mode="rgb_array",
+        render_width=width,
+        render_height=height,
+        obs_mode=obs_mode,
+    )
     env.max_steps = max(env.max_steps, steps)
     obs, info = env.reset(seed=seed)
 
@@ -270,6 +278,7 @@ def evaluate_interactive(
     spec = get_object_spec(object_name)
     agent = None
     obs_rms = None
+    obs_mode: ObsMode = spec.obs_mode
     if not random_policy:
         ckpt_path = (
             Path(checkpoint_path)
@@ -281,9 +290,10 @@ def evaluate_interactive(
                 f"No checkpoint found at {ckpt_path}. "
                 f"Train first with `itwalks train {spec.name}` or pass `--random`."
             )
-        agent, obs_rms, _ = load_policy(ckpt_path, device="cpu")
+        agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
+        obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
 
-    env = ItWalksEnv(spec)
+    env = ItWalksEnv(spec, obs_mode=obs_mode)
     obs, _ = env.reset(seed=seed)
 
     try:
