@@ -11,7 +11,8 @@ friction:
 joint_damping: 0.5
 joint_armature: 0.05
 self_collision: false
-default_steps: 1000000
+default_steps: 2000000
+episode_steps: 1000
 camera_distance: 2.2
 actuators:
 # Head / neck
@@ -40,50 +41,50 @@ actuators:
   kp: 30.0
   kv: 2.5
   forcerange: [-20.0, 20.0]
-  ctrlrange: [-0.5, 0.5]
+  ctrlrange: [-0.3, 0.3]
 - joint: Revolute_5
   type: position
   kp: 30.0
   kv: 2.5
   forcerange: [-20.0, 20.0]
-  ctrlrange: [-0.5, 0.5]
+  ctrlrange: [-0.3, 0.3]
 - joint: Revolute_6
   type: position
   kp: 30.0
   kv: 2.5
   forcerange: [-20.0, 20.0]
-  ctrlrange: [-0.5, 0.5]
+  ctrlrange: [-0.3, 0.3]
 - joint: Revolute_7
   type: position
   kp: 30.0
   kv: 2.5
   forcerange: [-20.0, 20.0]
-  ctrlrange: [-0.5, 0.5]
+  ctrlrange: [-0.3, 0.3]
 # Left arm
 - joint: Revolute_8
   type: position
   kp: 30.0
   kv: 2.5
   forcerange: [-20.0, 20.0]
-  ctrlrange: [-0.5, 0.5]
+  ctrlrange: [-0.3, 0.3]
 - joint: Revolute_9
   type: position
   kp: 30.0
   kv: 2.5
   forcerange: [-20.0, 20.0]
-  ctrlrange: [-0.5, 0.5]
+  ctrlrange: [-0.3, 0.3]
 - joint: Revolute_10
   type: position
   kp: 30.0
   kv: 2.5
   forcerange: [-20.0, 20.0]
-  ctrlrange: [-0.5, 0.5]
+  ctrlrange: [-0.3, 0.3]
 - joint: Revolute_11
   type: position
   kp: 30.0
   kv: 2.5
   forcerange: [-20.0, 20.0]
-  ctrlrange: [-0.5, 0.5]
+  ctrlrange: [-0.3, 0.3]
 # Spine / abdomen / pelvis
 - joint: Revolute_12
   type: position

@@ -1,8 +1,9 @@
 """Custom bipedal walking reward for Poppy.
 
 Uses pelvis & chest orientation (instead of the neck-mounted head root),
-encourages smooth alternating single-support steps, and penalizes bang-bang
-action jitter, yaw drift, and wild upper-body motion.
+ties alternating left/right foot clearance to the observable 1.0 Hz gait clock,
+penalizes observable yaw-rate & lateral-velocity drift, and applies stronger
+smoothness & upper-body regularization.
 """
 
 from __future__ import annotations
@@ -12,12 +13,15 @@ import numpy as np
 
 from itwalks.rewards import RewardContext
 
-TARGET_FORWARD_VEL = 0.75  # m/s target walking speed
+TARGET_FORWARD_VEL = 0.85  # m/s target walking speed
 MIN_COM_Z = 0.35           # meters (standing CoM is ~0.49 m)
 MIN_UPRIGHT = 0.65         # cos(~49 deg) max pelvis/chest tilt
 MIN_HEADING = 0.50         # cos(60 deg) max yaw deviation from +X
 FOOT_CONTACT_Z = 0.045     # foot geom center z when planted (~0.025 m at rest)
-MAX_FOOT_LIFT_Z = 0.14     # discourage extreme karate-kick foot height
+TARGET_FOOT_LIFT_Z = 0.105 # ideal swing-foot apex height (~6 cm above planted)
+MAX_FOOT_LIFT_Z = 0.145    # discourage extreme high kicks
+GAIT_FREQ_HZ = 1.0         # matches the 1.0 Hz phase clock in compute_object_observation
+SWING_PHASE_DEADZONE = 0.15
 
 # Head, chest roll, arms, and spine/abdomen joints (legs are Revolute_16..25).
 UPPER_BODY_JOINTS = frozenset(f"Revolute_{i}" for i in range(1, 16))
@@ -61,7 +65,7 @@ def _get_ids(
 
 
 def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
-    """Compute smooth, upright bipedal walking reward and fall termination for Poppy."""
+    """Compute smooth, symmetric bipedal walking reward and fall termination for Poppy."""
     pelvis_bid, chest_bid, rf_gid, lf_gid, upper_body_indices = _get_ids(
         ctx.model, ctx.obj_slice.prefix, ctx.obj_slice.actuator_ids
     )
@@ -87,41 +91,62 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         or pelvis_heading < MIN_HEADING
     )
 
-    # 1. Forward velocity reward: linear up to TARGET_FORWARD_VEL, capped above.
+    # 1. Forward velocity along +X (capped at TARGET_FORWARD_VEL) plus observable
+    #    pelvis-frame lateral velocity and yaw-rate penalties (matching yaw-invariant obs).
     capped_vel = min(ctx.forward_vel, TARGET_FORWARD_VEL)
     overspeed = max(0.0, ctx.forward_vel - TARGET_FORWARD_VEL)
     vel_reward = 2.5 * capped_vel - 0.5 * overspeed
 
+    fwd_xy = np.array([r_pelvis[0, 1], r_pelvis[1, 1]], dtype=np.float64)
+    fwd_norm = float(np.linalg.norm(fwd_xy))
+    if fwd_norm > 1e-6:
+        fwd_xy /= fwd_norm
+        left_xy = np.array([-fwd_xy[1], fwd_xy[0]], dtype=np.float64)
+        vel_xy = (ctx.pos[:2] - ctx.prev_pos[:2]) / ctx.dt
+        body_lat_vel = float(np.dot(vel_xy, left_xy))
+    else:
+        body_lat_vel = float(ctx.lateral_vel)
+    yaw_rate = float(ctx.data.qvel[ctx.obj_slice.root_qvel_adr + 5])
+
     # 2. Survival + vertical pelvis/chest posture + straight +X heading.
     alive_reward = 0.0 if fallen else 1.0
     upright_reward = 1.0 * max(0.0, upright)
-    heading_reward = 0.7 * max(0.0, heading)
+    heading_reward = 0.6 * max(0.0, heading)
 
-    # 3. Single-support stride shaping: encourage lifting one foot cleanly while
-    #    planting the other when moving forward, and discourage extreme high kicks.
+    # 3. Phase-locked alternating left/right stride shaping (uses the 1.0 Hz clock
+    #    already in obs so the policy gets an explicit, Markov left-vs-right step cue).
     rf_z = float(ctx.data.geom_xpos[rf_gid][2])
     lf_z = float(ctx.data.geom_xpos[lf_gid][2])
     r_planted = rf_z < FOOT_CONTACT_Z
     l_planted = lf_z < FOOT_CONTACT_Z
-    single_support = r_planted != l_planted
-    swing_z = lf_z if r_planted else rf_z
-    stride_bonus = (
-        0.25 * min(1.0, max(0.0, (swing_z - FOOT_CONTACT_Z) / 0.06))
-        if (single_support and ctx.forward_vel > 0.15)
-        else 0.0
-    )
+
+    phase_sin = float(np.sin(2.0 * np.pi * GAIT_FREQ_HZ * float(ctx.data.time)))
+    clearance_span = TARGET_FOOT_LIFT_Z - FOOT_CONTACT_Z
+    stride_bonus = 0.0
+    if ctx.forward_vel > 0.15:
+        if phase_sin > SWING_PHASE_DEADZONE and l_planted and not r_planted:
+            # Right-foot swing half-cycle
+            lift = min(1.0, max(0.0, (rf_z - FOOT_CONTACT_Z) / clearance_span))
+            stride_bonus = 0.45 * lift
+        elif phase_sin < -SWING_PHASE_DEADZONE and r_planted and not l_planted:
+            # Left-foot swing half-cycle
+            lift = min(1.0, max(0.0, (lf_z - FOOT_CONTACT_Z) / clearance_span))
+            stride_bonus = 0.45 * lift
+
     high_kick_penalty = 1.5 * (
         max(0.0, rf_z - MAX_FOOT_LIFT_Z) + max(0.0, lf_z - MAX_FOOT_LIFT_Z)
     )
 
-    # 4. Strong smoothness & energy regularization (kills 50 Hz bang-bang jitter).
+    # 4. Smoothness, drift, and upper-body regularization.
     action_delta = ctx.action - ctx.prev_action
-    action_rate_cost = 0.08 * float(np.sum(np.square(action_delta)))
+    action_rate_cost = 0.14 * float(np.sum(np.square(action_delta)))
     ctrl_cost = 0.015 * float(np.sum(np.square(ctx.action)))
     joint_vel_cost = 0.002 * float(np.sum(np.square(ctx.joint_vel)))
     # Penalize upper-body actuators resolved by joint name (independent of YAML ordering).
-    upper_body_cost = 0.025 * float(np.sum(np.square(ctx.action[upper_body_indices])))
-    lateral_cost = 0.25 * abs(float(ctx.pos[1]))
+    upper_body_cost = 0.04 * float(np.sum(np.square(ctx.action[upper_body_indices])))
+    lateral_vel_cost = 0.35 * abs(body_lat_vel)
+    yaw_rate_cost = 0.25 * abs(yaw_rate)
+    lateral_pos_cost = 0.15 * abs(float(ctx.pos[1]))
 
     reward = float(
         vel_reward
@@ -134,7 +159,9 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         - ctrl_cost
         - joint_vel_cost
         - upper_body_cost
-        - lateral_cost
+        - lateral_vel_cost
+        - yaw_rate_cost
+        - lateral_pos_cost
     )
     extra = {
         "upright": upright,
