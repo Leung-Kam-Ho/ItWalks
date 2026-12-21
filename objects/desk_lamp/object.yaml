@@ -8,6 +8,7 @@ joint_armature: 0.008
 joint_damping: 0.5
 action_rate_cost_weight: 0.48
 default_steps: 1000000
+default_envs: 16
 camera_distance: 2.0
 actuators:
   - joint: lower_arm_hinge

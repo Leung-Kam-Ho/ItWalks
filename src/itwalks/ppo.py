@@ -161,7 +161,102 @@ class PPOConfig:
     checkpoint_dir: str = "checkpoints"
     checkpoint_metric: Literal["return", "distance"] = "return"
     obs_mode: ObsMode | None = None
+    eval_interval: int = 25
+    eval_seeds: int = 3
     resume: bool = False
+
+
+@dataclass(frozen=True)
+class DeterministicEvalResult:
+    """Aggregated metrics from deterministic multi-seed policy evaluation."""
+
+    mean_return: float
+    mean_distance: float
+    returns: tuple[float, ...]
+    distances: tuple[float, ...]
+
+
+def resolve_object_ppo_defaults(
+    spec: ObjectSpec,
+    *,
+    steps: int | None = None,
+    envs: int | None = None,
+    hidden_dim: int | None = None,
+) -> tuple[int, int, int]:
+    """Resolve (steps, envs, hidden_dim) with precedence: explicit > object.yaml > PPOConfig."""
+    defaults = PPOConfig()
+    resolved_steps = steps if steps is not None else spec.default_steps
+    resolved_envs = (
+        envs
+        if envs is not None
+        else (spec.default_envs if spec.default_envs is not None else defaults.num_envs)
+    )
+    resolved_hidden_dim = (
+        hidden_dim
+        if hidden_dim is not None
+        else (
+            spec.default_hidden_dim
+            if spec.default_hidden_dim is not None
+            else defaults.hidden_dim
+        )
+    )
+    return resolved_steps, resolved_envs, resolved_hidden_dim
+
+
+def evaluate_policy_deterministic(
+    agent: ActorCritic,
+    obs_rms: RunningMeanStd,
+    env: ItWalksEnv,
+    num_seeds: int = 3,
+    seed_offset: int = 0,
+    device: torch.device | str | None = None,
+) -> DeterministicEvalResult:
+    """Evaluate a policy deterministically across fixed seeds without mutating obs_rms."""
+    if num_seeds < 1:
+        raise ValueError(f"num_seeds must be >= 1, got {num_seeds}.")
+
+    target_device = (
+        torch.device(device) if device is not None else next(agent.parameters()).device
+    )
+    was_training = agent.training
+    agent.eval()
+
+    ep_returns: list[float] = []
+    ep_distances: list[float] = []
+    try:
+        with torch.no_grad():
+            for seed_idx in range(num_seeds):
+                obs, info = env.reset(seed=seed_offset + seed_idx)
+                ep_ret = 0.0
+                terminated = False
+                truncated = False
+                while not (terminated or truncated):
+                    norm_obs = torch.tensor(
+                        obs_rms.normalize(obs),
+                        dtype=torch.float32,
+                        device=target_device,
+                    ).unsqueeze(0)
+                    action = (
+                        agent.get_deterministic_action(norm_obs)
+                        .squeeze(0)
+                        .cpu()
+                        .numpy()
+                        .astype(np.float32)
+                    )
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    ep_ret += float(reward)
+                ep_returns.append(ep_ret)
+                ep_distances.append(float(info.get("distance_x", 0.0)))
+    finally:
+        if was_training:
+            agent.train()
+
+    return DeterministicEvalResult(
+        mean_return=float(np.mean(ep_returns)),
+        mean_distance=float(np.mean(ep_distances)),
+        returns=tuple(ep_returns),
+        distances=tuple(ep_distances),
+    )
 
 
 def _make_env_fn(object_name: str, seed: int, obs_mode: ObsMode | None = None):
@@ -183,6 +278,7 @@ def save_checkpoint(
     mean_distance: float,
     mean_return: float,
     obs_mode: ObsMode = "imu",
+    eval_deterministic: bool = False,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
@@ -199,6 +295,7 @@ def save_checkpoint(
             "global_step": global_step,
             "mean_distance": float(mean_distance),
             "mean_return": float(mean_return),
+            "eval_deterministic": bool(eval_deterministic),
         },
         path,
     )
@@ -283,12 +380,24 @@ def default_checkpoint_path(object_name: str, checkpoint_dir: str | Path = "chec
 def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     """Train a CleanRL-style PPO policy for any registered ItWalks object."""
     spec = get_object_spec(object_name)
-    cfg = config or PPOConfig(total_timesteps=spec.default_steps)
+    if config is None:
+        resolved_steps, resolved_envs, resolved_hidden_dim = resolve_object_ppo_defaults(spec)
+        cfg = PPOConfig(
+            total_timesteps=resolved_steps,
+            num_envs=resolved_envs,
+            hidden_dim=resolved_hidden_dim,
+        )
+    else:
+        cfg = config
     if cfg.checkpoint_metric not in ("return", "distance"):
         raise ValueError(
             f"Unsupported checkpoint_metric '{cfg.checkpoint_metric}'. "
             "Expected 'return' or 'distance'."
         )
+    if cfg.eval_interval < 0:
+        raise ValueError(f"eval_interval must be >= 0, got {cfg.eval_interval}.")
+    if cfg.eval_seeds < 1:
+        raise ValueError(f"eval_seeds must be >= 1, got {cfg.eval_seeds}.")
 
     # Seed everything for reproducibility.
     np.random.seed(cfg.seed)
@@ -301,6 +410,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
 
     resumed_from: Path | None = None
     best_metric = -float("inf")
+    needs_resume_baseline_eval = False
     loaded_agent: ActorCritic | None = None
     loaded_obs_rms: RunningMeanStd | None = None
 
@@ -332,7 +442,14 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 )
         cfg.hidden_dim = int(ckpt_meta.get("hidden_dim", cfg.hidden_dim))
         metric_key = "mean_return" if cfg.checkpoint_metric == "return" else "mean_distance"
-        best_metric = float(ckpt_meta.get(metric_key, -float("inf")))
+        ckpt_eval_seeds = ckpt_meta.get("config", {}).get("eval_seeds")
+        if cfg.eval_interval > 0 and (
+            not bool(ckpt_meta.get("eval_deterministic", False))
+            or ckpt_eval_seeds != cfg.eval_seeds
+        ):
+            needs_resume_baseline_eval = True
+        else:
+            best_metric = float(ckpt_meta.get(metric_key, -float("inf")))
         resumed_from = ckpt_path
     else:
         resolved_obs_mode = validate_obs_mode(
@@ -395,10 +512,16 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     recent_distances: list[float] = []
 
     resume_note = f", resumed={resumed_from}" if resumed_from is not None else ""
+    eval_note = (
+        f", eval=every {cfg.eval_interval} iters ({cfg.eval_seeds} seeds)"
+        if cfg.eval_interval > 0
+        else ", eval=off"
+    )
     print(
         f"[ItWalks CleanRL PPO] Training '{spec.display_name}' ({spec.name}) | "
         f"obs_mode={resolved_obs_mode}, obs_dim={obs_dim}, act_dim={act_dim}, "
-        f"envs={cfg.num_envs}, steps={cfg.total_timesteps:,}, iters={num_iterations}{resume_note}"
+        f"hidden_dim={cfg.hidden_dim}, envs={cfg.num_envs}, steps={cfg.total_timesteps:,}, "
+        f"iters={num_iterations}{eval_note}{resume_note}"
     )
 
     global_step = 0
@@ -409,7 +532,25 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     next_obs = torch.tensor(obs_rms.normalize(raw_obs), dtype=torch.float32, device=device)
     next_done = torch.zeros(cfg.num_envs, dtype=torch.float32, device=device)
 
+    eval_env: ItWalksEnv | None = None
+    last_eval_res: DeterministicEvalResult | None = None
+
     try:
+        if cfg.eval_interval > 0:
+            eval_env = ItWalksEnv(spec, obs_mode=resolved_obs_mode)
+            if needs_resume_baseline_eval:
+                baseline_eval = evaluate_policy_deterministic(
+                    agent,
+                    obs_rms,
+                    eval_env,
+                    num_seeds=cfg.eval_seeds,
+                    device=device,
+                )
+                best_metric = (
+                    baseline_eval.mean_return
+                    if cfg.checkpoint_metric == "return"
+                    else baseline_eval.mean_distance
+                )
         for iteration in range(1, num_iterations + 1):
             if cfg.anneal_lr:
                 frac = 1.0 - (iteration - 1.0) / num_iterations
@@ -558,38 +699,95 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
             mean_ret = float(np.mean(recent_returns[-20:])) if recent_returns else 0.0
             mean_dist = float(np.mean(recent_distances[-20:])) if recent_distances else 0.0
 
-            current_metric = mean_ret if cfg.checkpoint_metric == "return" else mean_dist
-            has_metric = (
-                bool(recent_returns)
-                if cfg.checkpoint_metric == "return"
-                else bool(recent_distances)
-            )
-            if has_metric and current_metric > best_metric:
-                best_metric = current_metric
-                save_checkpoint(
-                    best_path,
-                    agent,
-                    obs_rms,
-                    spec,
-                    cfg,
-                    global_step,
-                    mean_dist,
-                    mean_ret,
-                    obs_mode=resolved_obs_mode,
-                )
-
-            if iteration == 1 or iteration % max(1, num_iterations // 20) == 0 or iteration == num_iterations:
-                best_label = (
-                    f"best_ret {best_metric:+7.1f}"
+            ran_eval = False
+            iter_eval_res: DeterministicEvalResult | None = None
+            if cfg.eval_interval > 0:
+                if iteration % cfg.eval_interval == 0 or iteration == num_iterations:
+                    assert eval_env is not None
+                    iter_eval_res = evaluate_policy_deterministic(
+                        agent,
+                        obs_rms,
+                        eval_env,
+                        num_seeds=cfg.eval_seeds,
+                        device=device,
+                    )
+                    last_eval_res = iter_eval_res
+                    ran_eval = True
+                    eval_metric = (
+                        iter_eval_res.mean_return
+                        if cfg.checkpoint_metric == "return"
+                        else iter_eval_res.mean_distance
+                    )
+                    if eval_metric > best_metric:
+                        best_metric = eval_metric
+                        save_checkpoint(
+                            best_path,
+                            agent,
+                            obs_rms,
+                            spec,
+                            cfg,
+                            global_step,
+                            iter_eval_res.mean_distance,
+                            iter_eval_res.mean_return,
+                            obs_mode=resolved_obs_mode,
+                            eval_deterministic=True,
+                        )
+            else:
+                current_metric = mean_ret if cfg.checkpoint_metric == "return" else mean_dist
+                has_metric = (
+                    bool(recent_returns)
                     if cfg.checkpoint_metric == "return"
-                    else f"best_dist {best_metric:+6.2f}m"
+                    else bool(recent_distances)
+                )
+                if has_metric and current_metric > best_metric:
+                    best_metric = current_metric
+                    save_checkpoint(
+                        best_path,
+                        agent,
+                        obs_rms,
+                        spec,
+                        cfg,
+                        global_step,
+                        mean_dist,
+                        mean_ret,
+                        obs_mode=resolved_obs_mode,
+                        eval_deterministic=False,
+                    )
+
+            if (
+                ran_eval
+                or iteration == 1
+                or iteration % max(1, num_iterations // 20) == 0
+                or iteration == num_iterations
+            ):
+                if np.isfinite(best_metric):
+                    best_label = (
+                        f"best_ret {best_metric:+7.1f}"
+                        if cfg.checkpoint_metric == "return"
+                        else f"best_dist {best_metric:+6.2f}m"
+                    )
+                else:
+                    best_label = (
+                        "best_ret     n/a"
+                        if cfg.checkpoint_metric == "return"
+                        else "best_dist     n/a"
+                    )
+                eval_segment = (
+                    f"eval_dist {iter_eval_res.mean_distance:+6.2f}m | "
+                    f"eval_ret {iter_eval_res.mean_return:+7.1f} | "
+                    if iter_eval_res is not None
+                    else ""
                 )
                 print(
                     f"  iter {iteration:4d}/{num_iterations} | "
                     f"step {global_step:7,d} | sps {sps:5d} | "
-                    f"dist {mean_dist:+6.2f}m | ret {mean_ret:+7.1f} | {best_label}"
+                    f"dist {mean_dist:+6.2f}m | ret {mean_ret:+7.1f} | "
+                    f"{eval_segment}{best_label}"
                 )
 
+        final_dist = last_eval_res.mean_distance if last_eval_res is not None else mean_dist
+        final_ret = last_eval_res.mean_return if last_eval_res is not None else mean_ret
+        final_eval_deterministic = last_eval_res is not None
         save_checkpoint(
             latest_path,
             agent,
@@ -597,9 +795,10 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
             spec,
             cfg,
             global_step,
-            mean_dist,
-            mean_ret,
+            final_dist,
+            final_ret,
             obs_mode=resolved_obs_mode,
+            eval_deterministic=final_eval_deterministic,
         )
         if not best_path.is_file():
             save_checkpoint(
@@ -609,11 +808,14 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 spec,
                 cfg,
                 global_step,
-                mean_dist,
-                mean_ret,
+                final_dist,
+                final_ret,
                 obs_mode=resolved_obs_mode,
+                eval_deterministic=final_eval_deterministic,
             )
     finally:
+        if eval_env is not None:
+            eval_env.close()
         envs.close()
 
     best_summary = (

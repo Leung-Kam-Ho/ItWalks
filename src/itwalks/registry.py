@@ -55,6 +55,8 @@ class ObjectSpec:
     joint_armature: float | None = None
     self_collision: bool = False
     default_steps: int = 250_000
+    default_envs: int | None = None
+    default_hidden_dim: int | None = None
     frame_skip: int = 5
     episode_steps: int = 500
     obs_mode: ObsMode = "imu"
@@ -82,6 +84,18 @@ def get_objects_dir() -> Path:
         return repo_objects
 
     return cwd_objects
+
+
+def _parse_optional_positive_int(data: dict, key: str, cfg_path: Path) -> int | None:
+    raw = data.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise TypeError(f"{key} must be a positive integer, got {raw!r} in {cfg_path}")
+    val = int(raw)
+    if val < 1:
+        raise ValueError(f"{key} must be >= 1, got {val} in {cfg_path}")
+    return val
 
 
 def _parse_actuator(raw: dict) -> ActuatorConfig:
@@ -161,6 +175,8 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         ),
         self_collision=bool(data.get("self_collision", False)),
         default_steps=int(data.get("default_steps", 250_000)),
+        default_envs=_parse_optional_positive_int(data, "default_envs", cfg_path),
+        default_hidden_dim=_parse_optional_positive_int(data, "default_hidden_dim", cfg_path),
         frame_skip=int(data.get("frame_skip", 5)),
         episode_steps=int(data.get("episode_steps", 500)),
         obs_mode=obs_mode,
