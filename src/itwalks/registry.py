@@ -58,6 +58,7 @@ class ObjectSpec:
     frame_skip: int = 5
     episode_steps: int = 500
     obs_mode: ObsMode = "imu"
+    imu_body: str | None = None
     ctrl_cost_weight: float = 0.001
     lateral_cost_weight: float = 0.05
     camera_distance: float = 2.6
@@ -136,6 +137,8 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
 
     actuators = [_parse_actuator(a) for a in data.get("actuators", [])]
     obs_mode = validate_obs_mode(str(data.get("obs_mode", "imu")))
+    imu_body_raw = data.get("imu_body")
+    imu_body = str(imu_body_raw).strip() or None if imu_body_raw is not None else None
 
     return ObjectSpec(
         name=name,
@@ -159,6 +162,7 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         frame_skip=int(data.get("frame_skip", 5)),
         episode_steps=int(data.get("episode_steps", 500)),
         obs_mode=obs_mode,
+        imu_body=imu_body,
         ctrl_cost_weight=float(data.get("ctrl_cost_weight", 0.001)),
         lateral_cost_weight=float(data.get("lateral_cost_weight", 0.05)),
         camera_distance=float(data.get("camera_distance", 2.6)),

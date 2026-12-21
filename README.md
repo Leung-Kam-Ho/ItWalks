@@ -230,6 +230,9 @@ Export a trained `.pt` checkpoint into a standalone, zero-dependency deployment 
 - `servo_only`: `[joint_pos, joint_vel, prev_action, phase_clock(4)]` — IMU-free for simple 1–3 hinge robots
 - `full`: `[z, gravity_local(3), lin_vel_local(3), ang_vel_local(3), joint_pos, joint_vel, prev_action, phase_clock(4)]` — sim-only privileged state
 
+**Virtual IMU placement (`imu_body`, optional in `object.yaml`):**
+By default, `gravity_local` and `ang_vel_local` are computed in the object's root body frame. When a URDF's kinematic root link is not where the physical 6-axis IMU is mounted, set `imu_body` in `object.yaml` to the target link name (e.g. `imu_body: chest_1` or `imu_body: pelvis_1`). The configured link is saved in checkpoints and exported to `policy.json`, `policy.h` (`ITWALKS_IMU_BODY`), and the export `README.md`.
+
 **Example C99 / MCU loop (`imu`):**
 ```c
 #include "policy.h"
@@ -268,7 +271,7 @@ uv run itwalks import-urdf ./path/to/toaster.urdf --name toaster
 uv run itwalks train toaster
 ```
 
-`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
+`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: chest_1` or `pelvis_1`) if the physical 6-axis IMU is mounted on a non-root link, per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
 
 ---
 

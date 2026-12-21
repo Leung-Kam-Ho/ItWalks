@@ -26,5 +26,5 @@ exports/
 .vscode/
 .idea/
 
-# objects/
+objects/
 MUJOCO_LOG.TXT
