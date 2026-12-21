@@ -1,0 +1,571 @@
+"""ItWalksEnv physics, reset settling, observation modes, and IMU invariance tests."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import pytest
+import yaml
+
+from itwalks.env import ItWalksEnv
+from itwalks.ppo import PPOConfig
+from itwalks.registry import ActuatorConfig, ObjectSpec, get_object_spec
+from itwalks.rewards import RewardContext
+from itwalks.scene_builder import (
+    build_race_model,
+    build_single_object_model,
+    compute_object_observation,
+    describe_observation_layout,
+)
+from itwalks.urdf_loader import scaffold_urdf_object
+
+ALL_OBJECT_NAMES = [
+    "3d_printer",
+    "desk_lamp",
+    "filing_cabinet",
+    "laptop",
+    "office_chair",
+    "poppy",
+    "stapler",
+    "random_blob_4",
+]
+
+
+@pytest.mark.parametrize("object_name", ALL_OBJECT_NAMES)
+def test_object_env_steps_without_nans(object_name: str) -> None:
+    env = ItWalksEnv(object_name)
+    try:
+        obs, info = env.reset(seed=0)
+        assert obs.shape == env.observation_space.shape
+        assert np.all(np.isfinite(obs))
+        assert env.act_dim >= 1
+        assert len(env.obj_slice.joint_qpos_adrs) >= 1
+        assert len(env.obj_slice.joint_qvel_adrs) == len(env.obj_slice.joint_qpos_adrs)
+
+        for step in range(40):
+            action = np.sin(np.full(env.act_dim, step * 0.25, dtype=np.float32))
+            obs, reward, terminated, truncated, info = env.step(action)
+            assert np.all(np.isfinite(obs))
+            assert np.isfinite(reward)
+            assert not info.get("unstable", False)
+            if terminated or truncated:
+                break
+    finally:
+        env.close()
+
+
+def test_reset_clamps_joint_limits_perturbs_yaw_and_holds_asymmetric_ctrl() -> None:
+    """reset() clamps perturbed joints to limits, perturbs root yaw, and holds asymmetric ctrl."""
+    # Asymmetric joint whose neutral qpos0=1.0 sits inside [0.8, 1.2], far from 0.0,
+    # plus a boundary-limited joint starting right at its lower limit 0.0.
+    mjcf = """<mujoco model="asym_arm">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.1">
+      <geom type="box" size="0.2 0.2 0.1" mass="5.0"/>
+      <body name="arm" pos="0 0 0.12">
+        <joint name="shoulder" type="hinge" axis="0 1 0" limited="true" range="0.8 1.2" ref="1.0"/>
+        <geom type="box" pos="0.15 0 0" size="0.15 0.02 0.02" mass="0.2"/>
+        <body name="tip" pos="0.30 0 0">
+          <joint name="wrist" type="hinge" axis="0 1 0" limited="true" range="0.0 0.5" ref="0.0"/>
+          <geom type="box" pos="0.05 0 0" size="0.05 0.015 0.015" mass="0.05"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>"""
+    spec = ObjectSpec(
+        name="asym_arm",
+        display_name="Asym Arm",
+        caption="test",
+        format="mjcf",
+        model_xml=mjcf,
+        spawn_z=0.11,
+        actuators=[
+            ActuatorConfig(
+                joint="shoulder",
+                type="position",
+                kp=80.0,
+                kv=4.0,
+                forcerange=(-40.0, 40.0),
+                ctrlrange=(0.8, 1.2),
+            ),
+            ActuatorConfig(
+                joint="wrist",
+                type="position",
+                kp=40.0,
+                kv=2.0,
+                forcerange=(-20.0, 20.0),
+                ctrlrange=(0.0, 0.5),
+            ),
+        ],
+    )
+    env = ItWalksEnv(spec)
+    try:
+        yaws: list[float] = []
+        for seed in range(12):
+            env.reset(seed=seed)
+            q_shoulder = float(env.data.qpos[env.obj_slice.joint_qpos_adrs[0]])
+            q_wrist = float(env.data.qpos[env.obj_slice.joint_qpos_adrs[1]])
+            # Clamped inside limits and held near 1.0 (not pulled toward 0.0 during settling).
+            assert 0.8 <= q_shoulder <= 1.2
+            assert 0.9 <= q_shoulder <= 1.1
+            assert 0.8 <= float(env.data.ctrl[env.obj_slice.actuator_ids[0]]) <= 1.2
+            # Boundary joint starting at 0.0 must not have a negative settling target.
+            assert 0.0 <= float(env.data.ctrl[env.obj_slice.actuator_ids[1]]) <= 0.5
+            assert q_wrist >= -1e-2
+
+            quat = env.data.qpos[env.obj_slice.root_qpos_adr + 3 : env.obj_slice.root_qpos_adr + 7]
+            yaw = float(2.0 * np.arctan2(quat[3], quat[0]))
+            yaws.append(yaw)
+            assert abs(yaw) <= 0.08
+        # Different seeds should produce distinct root yaw perturbations.
+        assert max(yaws) - min(yaws) > 1e-3
+    finally:
+        env.close()
+
+
+def test_observation_is_yaw_and_lateral_position_invariant() -> None:
+    """Rotating root pose & velocities around world Z and shifting XY leaves obs unchanged."""
+    env = ItWalksEnv("laptop")
+    try:
+        env.reset(seed=0)
+        qpos_adr = env.obj_slice.root_qpos_adr
+        qvel_adr = env.obj_slice.root_qvel_adr
+
+        # Give non-zero linear & angular velocity and an arbitrary action.
+        env.data.qvel[qvel_adr : qvel_adr + 6] = [0.6, -0.2, 0.1, 0.05, -0.1, 0.3]
+        mujoco.mj_forward(env.model, env.data)
+        prev_action = np.array([0.25], dtype=np.float32)
+        obs_base = compute_object_observation(env.model, env.data, env.obj_slice, prev_action)
+
+        # Rotate root quaternion and world velocities by +73 deg around world Z, and shift X/Y.
+        yaw = np.deg2rad(73.0)
+        c, s = np.cos(yaw), np.sin(yaw)
+        rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        yaw_quat = np.array([np.cos(0.5 * yaw), 0.0, 0.0, np.sin(0.5 * yaw)], dtype=np.float64)
+
+        env.data.qpos[qpos_adr] += 3.5
+        env.data.qpos[qpos_adr + 1] -= 2.2
+        rotated_quat = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mulQuat(rotated_quat, yaw_quat, env.data.qpos[qpos_adr + 3 : qpos_adr + 7])
+        env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = rotated_quat
+        # MuJoCo freejoint qvel[0:3] is world-frame linear velocity, while qvel[3:6]
+        # is already in the root body's local frame (unchanged by a rigid world-Z yaw).
+        env.data.qvel[qvel_adr : qvel_adr + 3] = rz @ env.data.qvel[qvel_adr : qvel_adr + 3]
+        mujoco.mj_forward(env.model, env.data)
+
+        obs_rotated = compute_object_observation(env.model, env.data, env.obj_slice, prev_action)
+        assert np.allclose(obs_base, obs_rotated, atol=1e-5)
+    finally:
+        env.close()
+
+
+def test_obs_modes_dimensions_and_sensor_invariance(tmp_path: Path) -> None:
+    """full, imu, and servo_only expose only the sensors available in each mode."""
+    # Hardware-ready defaults out of the box.
+    default_cfg = PPOConfig()
+    assert default_cfg.hidden_dim == 64
+    assert default_cfg.num_steps == 128
+    assert default_cfg.ent_coef == 0.0
+    assert get_object_spec("laptop").obs_mode == "imu"
+
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="imu_laptop", objects_dir=tmp_path)
+    cfg = yaml.safe_load((dest / "object.yaml").read_text(encoding="utf-8"))
+    assert cfg["obs_mode"] == "imu"
+    cfg["obs_mode"] = "servo_only"
+    (dest / "object.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    spec_yaml = get_object_spec("imu_laptop", objects_dir=tmp_path)
+    assert spec_yaml.obs_mode == "servo_only"
+
+    cfg["obs_mode"] = "invalid_mode"
+    (dest / "object.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported obs_mode"):
+        get_object_spec("imu_laptop", objects_dir=tmp_path)
+
+    env = ItWalksEnv("laptop")
+    try:
+        env.reset(seed=0)
+        qpos_adr = env.obj_slice.root_qpos_adr
+        qvel_adr = env.obj_slice.root_qvel_adr
+        n_j = len(env.obj_slice.joint_qpos_adrs)
+        n_a = len(env.obj_slice.actuator_ids)
+        prev = np.array([0.3], dtype=np.float32)
+
+        obs_full_0 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "full")
+        obs_imu_0 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "imu")
+        obs_srv_0 = compute_object_observation(
+            env.model, env.data, env.obj_slice, prev, "servo_only"
+        )
+        assert obs_full_0.shape == (describe_observation_layout("full", n_j, n_a)[-1]["end"],)
+        assert obs_imu_0.shape == (describe_observation_layout("imu", n_j, n_a)[-1]["end"],)
+        assert obs_srv_0.shape == (describe_observation_layout("servo_only", n_j, n_a)[-1]["end"],)
+        assert obs_full_0.shape[0] - obs_imu_0.shape[0] == 4  # z(1) + lin_vel(3)
+        assert obs_imu_0.shape[0] - obs_srv_0.shape[0] == 6  # gravity(3) + ang_vel(3)
+
+        # Changing z and linear velocity affects only `full`, not `imu` or `servo_only`.
+        env.data.qpos[qpos_adr + 2] += 0.5
+        env.data.qvel[qvel_adr : qvel_adr + 3] = [1.2, -0.4, 0.8]
+        mujoco.mj_forward(env.model, env.data)
+        obs_full_1 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "full")
+        obs_imu_1 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "imu")
+        obs_srv_1 = compute_object_observation(
+            env.model, env.data, env.obj_slice, prev, "servo_only"
+        )
+        assert not np.allclose(obs_full_0, obs_full_1)
+        assert np.allclose(obs_imu_0, obs_imu_1)
+        assert np.allclose(obs_srv_0, obs_srv_1)
+
+        # Pitching the base and adding angular velocity affects `imu`, not `servo_only`.
+        pitch = 0.4
+        env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = [np.cos(0.5 * pitch), 0.0, np.sin(0.5 * pitch), 0.0]
+        env.data.qvel[qvel_adr + 3 : qvel_adr + 6] = [0.2, -0.7, 0.5]
+        mujoco.mj_forward(env.model, env.data)
+        obs_imu_2 = compute_object_observation(env.model, env.data, env.obj_slice, prev, "imu")
+        obs_srv_2 = compute_object_observation(
+            env.model, env.data, env.obj_slice, prev, "servo_only"
+        )
+        assert not np.allclose(obs_imu_1, obs_imu_2)
+        assert np.allclose(obs_srv_1, obs_srv_2)
+    finally:
+        env.close()
+
+
+def test_imu_body_yaml_parsing_and_validation(tmp_path: Path) -> None:
+    """object.yaml parses optional imu_body (default None) and rejects unknown body names."""
+    assert get_object_spec("laptop").imu_body is None
+    assert get_object_spec("poppy").imu_body is None
+
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="imu_cfg_laptop", objects_dir=tmp_path)
+    cfg_path = dest / "object.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+
+    # Missing or whitespace-only imu_body normalizes to None.
+    assert get_object_spec("imu_cfg_laptop", objects_dir=tmp_path).imu_body is None
+    cfg["imu_body"] = "   "
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    assert get_object_spec("imu_cfg_laptop", objects_dir=tmp_path).imu_body is None
+
+    # Valid link name resolves to the prefixed MuJoCo body ID.
+    cfg["imu_body"] = "screen_link"
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    spec_valid = get_object_spec("imu_cfg_laptop", objects_dir=tmp_path)
+    assert spec_valid.imu_body == "screen_link"
+    model, obj_slice = build_single_object_model(spec_valid)
+    expected_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{obj_slice.prefix}screen_link")
+    assert expected_bid >= 0
+    assert obj_slice.imu_body_id == expected_bid
+    assert obj_slice.imu_body_id != obj_slice.root_body_id
+
+    # Unknown imu_body raises a clear ValueError when compiling the model or creating the env.
+    cfg["imu_body"] = "nonexistent_imu_link"
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    spec_bad = get_object_spec("imu_cfg_laptop", objects_dir=tmp_path)
+    assert spec_bad.imu_body == "nonexistent_imu_link"
+    with pytest.raises(ValueError, match="nonexistent_imu_link"):
+        build_single_object_model(spec_bad)
+    with pytest.raises(ValueError, match="nonexistent_imu_link"):
+        ItWalksEnv(spec_bad)
+
+
+def test_imu_body_observation_tracks_mounted_link_frame() -> None:
+    """gravity_local and ang_vel_local reflect imu_body's xmat frame and match root_body parity."""
+    spec_default = get_object_spec("laptop")
+    spec_screen = replace(spec_default, imu_body="screen_link")
+    spec_base = replace(spec_default, imu_body="base_link")
+
+    model_def, slice_def = build_single_object_model(spec_default)
+    model_scr, slice_scr = build_single_object_model(spec_screen)
+    model_base, slice_base = build_single_object_model(spec_base)
+
+    data_def = mujoco.MjData(model_def)
+    data_scr = mujoco.MjData(model_scr)
+    data_base = mujoco.MjData(model_base)
+    for m, d in ((model_def, data_def), (model_scr, data_scr), (model_base, data_base)):
+        mujoco.mj_resetData(m, d)
+
+    # 1. Stationary base_link (identity quat, zero root vel), rotated + moving lid_hinge.
+    lid_angle = 1.2
+    lid_omega = 2.5
+    prev_action = np.array([0.15], dtype=np.float32)
+    for m, d, sl in (
+        (model_def, data_def, slice_def),
+        (model_scr, data_scr, slice_scr),
+    ):
+        d.qpos[sl.root_qpos_adr + 3 : sl.root_qpos_adr + 7] = [1.0, 0.0, 0.0, 0.0]
+        d.qvel[sl.root_qvel_adr : sl.root_qvel_adr + 6] = 0.0
+        d.qpos[sl.joint_qpos_adrs[0]] = lid_angle
+        d.qvel[sl.joint_qvel_adrs[0]] = lid_omega
+        mujoco.mj_forward(m, d)
+
+    obs_def_imu = compute_object_observation(model_def, data_def, slice_def, prev_action, "imu")
+    obs_scr_imu = compute_object_observation(model_scr, data_scr, slice_scr, prev_action, "imu")
+
+    # Default root_body sees stationary upright gravity and zero angular velocity.
+    assert np.allclose(obs_def_imu[0:3], [0.0, 0.0, -1.0], atol=1e-5)
+    assert np.allclose(obs_def_imu[3:6], [0.0, 0.0, 0.0], atol=1e-5)
+
+    # screen_link rotates around lid_hinge axis [0, -1, 0]: check against both xmat/mj_objectVelocity
+    # and the closed-form analytical rotation.
+    screen_bid = slice_scr.imu_body_id
+    rot_screen = data_scr.xmat[screen_bid].reshape(3, 3)
+    vel6_world = np.zeros(6, dtype=np.float64)
+    mujoco.mj_objectVelocity(model_scr, data_scr, mujoco.mjtObj.mjOBJ_BODY, screen_bid, vel6_world, 0)
+    expected_grav = rot_screen.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    expected_ang = rot_screen.T @ vel6_world[:3]
+    analytical_grav = np.array([-np.sin(lid_angle), 0.0, -np.cos(lid_angle)], dtype=np.float64)
+    analytical_ang = np.array([0.0, -lid_omega, 0.0], dtype=np.float64)
+
+    assert not np.allclose(obs_scr_imu[0:3], obs_def_imu[0:3], atol=1e-3)
+    assert not np.allclose(obs_scr_imu[3:6], obs_def_imu[3:6], atol=1e-3)
+    assert np.allclose(obs_scr_imu[0:3], expected_grav, atol=1e-5)
+    assert np.allclose(obs_scr_imu[3:6], expected_ang, atol=1e-5)
+    assert np.allclose(obs_scr_imu[0:3], analytical_grav, atol=1e-5)
+    assert np.allclose(obs_scr_imu[3:6], analytical_ang, atol=1e-5)
+
+    # In "full" obs_mode, z and lin_vel_local stay on root_body while gravity/ang_vel use imu_body.
+    data_def.qvel[slice_def.root_qvel_adr : slice_def.root_qvel_adr + 3] = [0.4, -0.2, 0.1]
+    data_scr.qvel[slice_scr.root_qvel_adr : slice_scr.root_qvel_adr + 3] = [0.4, -0.2, 0.1]
+    mujoco.mj_forward(model_def, data_def)
+    mujoco.mj_forward(model_scr, data_scr)
+    obs_def_full = compute_object_observation(model_def, data_def, slice_def, prev_action, "full")
+    obs_scr_full = compute_object_observation(model_scr, data_scr, slice_scr, prev_action, "full")
+    assert obs_scr_full[0] == pytest.approx(float(obs_def_full[0]), abs=1e-5)  # z
+    assert np.allclose(obs_scr_full[4:7], obs_def_full[4:7], atol=1e-5)  # lin_vel_local
+    assert np.allclose(obs_scr_full[1:4], expected_grav, atol=1e-5)
+    assert np.allclose(obs_scr_full[7:10], expected_ang, atol=1e-5)
+
+    # 2. Setting imu_body to the root link ("base_link") matches imu_body=None even with
+    # non-identity root orientation and non-zero linear + angular velocities.
+    root_quat = np.array([0.7, 0.3, -0.4, 0.5], dtype=np.float64)
+    root_quat /= np.linalg.norm(root_quat)
+    root_vel = np.array([0.6, -0.3, 0.2, 0.35, -0.55, 0.75], dtype=np.float64)
+    for m, d, sl in (
+        (model_def, data_def, slice_def),
+        (model_base, data_base, slice_base),
+    ):
+        d.qpos[sl.root_qpos_adr + 3 : sl.root_qpos_adr + 7] = root_quat
+        d.qvel[sl.root_qvel_adr : sl.root_qvel_adr + 6] = root_vel
+        d.qpos[sl.joint_qpos_adrs[0]] = lid_angle
+        d.qvel[sl.joint_qvel_adrs[0]] = lid_omega
+        mujoco.mj_forward(m, d)
+
+    for mode in ("imu", "full"):
+        o_def = compute_object_observation(model_def, data_def, slice_def, prev_action, mode)  # type: ignore[arg-type]
+        o_base = compute_object_observation(model_base, data_base, slice_base, prev_action, mode)  # type: ignore[arg-type]
+        assert np.allclose(o_base, o_def, atol=1e-5)
+
+    # 3. Live ItWalksEnv.step() parity without manual mj_forward (catches post-mj_step staleness).
+    env_def = ItWalksEnv(spec_default)
+    env_base = ItWalksEnv(spec_base)
+    try:
+        obs_def_0, _ = env_def.reset(seed=42)
+        obs_base_0, _ = env_base.reset(seed=42)
+        assert np.allclose(obs_base_0, obs_def_0, atol=1e-5)
+        for step_idx in range(15):
+            act = np.array([np.sin(0.6 * (step_idx + 1))], dtype=np.float32)
+            obs_def_step, _, term_def, trunc_def, _ = env_def.step(act)
+            obs_base_step, _, term_base, trunc_base, _ = env_base.step(act)
+            assert np.allclose(obs_base_step, obs_def_step, atol=1e-5)
+            assert term_def == term_base and trunc_def == trunc_base
+    finally:
+        env_def.close()
+        env_base.close()
+
+    # 4. Race arena resolves per-racer prefixed imu_body_id cleanly.
+    race_model, race_slices = build_race_model([spec_default, spec_screen], lane_spacing=1.8)
+    assert race_slices[0].imu_body_id == race_slices[0].root_body_id
+    racer1_screen_bid = mujoco.mj_name2id(
+        race_model, mujoco.mjtObj.mjOBJ_BODY, f"{race_slices[1].prefix}screen_link"
+    )
+    assert race_slices[1].imu_body_id == racer1_screen_bid
+
+
+@pytest.mark.parametrize("imu_body", ["chest_1", "pelvis_1"])
+def test_imu_body_poppy_chest_and_pelvis_yaw_and_xy_invariance(imu_body: str) -> None:
+    """Poppy with imu_body on chest_1 or pelvis_1 is exact and yaw-/XY-invariant."""
+    spec = replace(get_object_spec("poppy"), imu_body=imu_body)
+    env = ItWalksEnv(spec)
+    try:
+        env.reset(seed=0)
+        expected_bid = mujoco.mj_name2id(
+            env.model, mujoco.mjtObj.mjOBJ_BODY, f"{env.obj_slice.prefix}{imu_body}"
+        )
+        assert expected_bid >= 0
+        assert env.obj_slice.imu_body_id == expected_bid
+        assert env.obj_slice.imu_body_id != env.obj_slice.root_body_id
+
+        qpos_adr = env.obj_slice.root_qpos_adr
+        qvel_adr = env.obj_slice.root_qvel_adr
+        q0 = np.array([0.85, 0.2, -0.3, 0.35], dtype=np.float64)
+        q0 /= np.linalg.norm(q0)
+        env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = q0
+        env.data.qvel[qvel_adr : qvel_adr + 6] = [0.6, -0.2, 0.1, 0.3, -0.5, 0.7]
+        env.data.qpos[env.obj_slice.joint_qpos_adrs[:5]] = [0.1, -0.15, 0.2, -0.1, 0.12]
+        env.data.qvel[env.obj_slice.joint_qvel_adrs[:5]] = [0.4, -0.6, 0.8, -0.3, 0.5]
+        mujoco.mj_forward(env.model, env.data)
+
+        prev_action = np.zeros(env.act_dim, dtype=np.float32)
+        obs_imu_base = compute_object_observation(env.model, env.data, env.obj_slice, prev_action, "imu")
+        obs_full_base = compute_object_observation(env.model, env.data, env.obj_slice, prev_action, "full")
+
+        # Verify against analytical xmat / mj_objectVelocity on the chosen IMU link.
+        rot_imu = env.data.xmat[expected_bid].reshape(3, 3)
+        vel6_world = np.zeros(6, dtype=np.float64)
+        mujoco.mj_objectVelocity(
+            env.model, env.data, mujoco.mjtObj.mjOBJ_BODY, expected_bid, vel6_world, 0
+        )
+        assert np.allclose(obs_imu_base[0:3], rot_imu.T @ np.array([0.0, 0.0, -1.0]), atol=1e-5)
+        assert np.allclose(obs_imu_base[3:6], rot_imu.T @ vel6_world[:3], atol=1e-5)
+
+        # Rotate the whole robot by +73 deg around world Z and shift XY.
+        yaw = np.deg2rad(73.0)
+        c, s = np.cos(yaw), np.sin(yaw)
+        rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        yaw_quat = np.array([np.cos(0.5 * yaw), 0.0, 0.0, np.sin(0.5 * yaw)], dtype=np.float64)
+
+        env.data.qpos[qpos_adr] += 3.5
+        env.data.qpos[qpos_adr + 1] -= 2.2
+        rotated_quat = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mulQuat(rotated_quat, yaw_quat, q0)
+        env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = rotated_quat
+        env.data.qvel[qvel_adr : qvel_adr + 3] = rz @ env.data.qvel[qvel_adr : qvel_adr + 3]
+        mujoco.mj_forward(env.model, env.data)
+
+        obs_imu_rot = compute_object_observation(env.model, env.data, env.obj_slice, prev_action, "imu")
+        obs_full_rot = compute_object_observation(env.model, env.data, env.obj_slice, prev_action, "full")
+        assert np.allclose(obs_imu_base, obs_imu_rot, atol=1e-5)
+        assert np.allclose(obs_full_base, obs_full_rot, atol=1e-5)
+    finally:
+        env.close()
+
+
+def test_reset_settles_10mm_spawn_to_floor_and_zeros_clock(tmp_path: Path) -> None:
+    """reset() settles objects spawned 10 mm above the floor, resets time=0.0, and refreshes data."""
+    urdf_path = tmp_path / "drop_bot.urdf"
+    urdf_path.write_text(
+        """<?xml version="1.0"?>
+<robot name="drop_bot">
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.20 0.20 0.10"/></geometry></collision>
+  </link>
+  <link name="arm">
+    <inertial><mass value="0.2"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.10 0.04 0.04"/></geometry></collision>
+  </link>
+  <joint name="hinge" type="revolute">
+    <parent link="base"/><child link="arm"/>
+    <origin xyz="0.10 0 0.02"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="5.0" velocity="5.0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+    scaffold_urdf_object(urdf_path, name="drop_bot", objects_dir=tmp_path)
+    spec = get_object_spec("drop_bot", objects_dir=tmp_path)
+    # Importer spawns 10 mm above floor (half-height 0.05 + 0.01 = 0.06).
+    assert spec.spawn_z == pytest.approx(0.06, abs=1e-4)
+
+    for obj in (spec, "desk_lamp", "laptop"):
+        env = ItWalksEnv(obj)
+        try:
+            obs, _ = env.reset(seed=0)
+            assert env.data.time == 0.0
+            assert env.data.ncon > 0
+            # Phase clock at t=0.0 is [sin(0), cos(0), sin(0), cos(0)] = [0, 1, 0, 1].
+            assert np.allclose(obs[-4:], [0.0, 1.0, 0.0, 1.0], atol=1e-6)
+
+            # Derived kinematics/contacts match a clean mj_forward at the returned state.
+            ref = mujoco.MjData(env.model)
+            ref.qpos[:] = env.data.qpos
+            ref.qvel[:] = env.data.qvel
+            ref.ctrl[:] = env.data.ctrl
+            ref.time = env.data.time
+            mujoco.mj_forward(env.model, ref)
+            assert np.allclose(env.data.xpos, ref.xpos, atol=1e-9)
+            assert np.allclose(env.data.xmat, ref.xmat, atol=1e-9)
+            assert np.allclose(env.data.subtree_com, ref.subtree_com, atol=1e-9)
+            assert env.data.ncon == ref.ncon
+
+            # First step advances time by exactly env.dt and phase_clock tracks t = env.dt.
+            obs1, _, _, _, _ = env.step(np.zeros(env.act_dim, dtype=np.float32))
+            assert env.data.time == pytest.approx(env.dt, abs=1e-9)
+            expected_clock_1 = np.array(
+                [
+                    np.sin(2.0 * np.pi * 1.0 * env.dt),
+                    np.cos(2.0 * np.pi * 1.0 * env.dt),
+                    np.sin(2.0 * np.pi * 2.5 * env.dt),
+                    np.cos(2.0 * np.pi * 2.5 * env.dt),
+                ],
+                dtype=np.float32,
+            )
+            assert np.allclose(obs1[-4:], expected_clock_1, atol=1e-6)
+        finally:
+            env.close()
+
+
+@pytest.mark.parametrize("obs_mode", ["servo_only", "imu", "full"])
+def test_step_refreshes_kinematics_contacts_and_preserves_actuator_force(
+    obs_mode: str,
+) -> None:
+    """step() refreshes xpos/xmat/subtree_com/contacts to post-mj_step qpos while keeping actuator_force valid."""
+    env = ItWalksEnv("desk_lamp", obs_mode=obs_mode)  # type: ignore[arg-type]
+    checked_steps = 0
+
+    def inspecting_reward(ctx: RewardContext) -> tuple[float, bool]:
+        nonlocal checked_steps
+        ref = mujoco.MjData(ctx.model)
+        ref.qpos[:] = ctx.data.qpos
+        ref.qvel[:] = ctx.data.qvel
+        ref.ctrl[:] = ctx.data.ctrl
+        ref.time = ctx.data.time
+        mujoco.mj_forward(ctx.model, ref)
+
+        assert np.allclose(ctx.data.xpos, ref.xpos, atol=1e-9)
+        assert np.allclose(ctx.data.xmat, ref.xmat, atol=1e-9)
+        assert np.allclose(ctx.data.subtree_com, ref.subtree_com, atol=1e-9)
+        assert np.allclose(ctx.pos, ref.subtree_com[ctx.obj_slice.root_body_id], atol=1e-9)
+        assert ctx.data.ncon == ref.ncon
+
+        forces = ctx.data.actuator_force[ctx.obj_slice.actuator_ids]
+        assert np.all(np.isfinite(forces))
+        assert np.any(np.abs(forces) > 1e-2)
+        checked_steps += 1
+        return 0.0, False
+
+    env._reward_fn = inspecting_reward
+    try:
+        env.reset(seed=0)
+        actions = [
+            np.array([0.8, -0.7, 0.6], dtype=np.float32),
+            np.array([-0.8, 0.7, -0.6], dtype=np.float32),
+            np.array([0.5, 0.8, -0.4], dtype=np.float32),
+        ]
+        for idx, action in enumerate(actions, start=1):
+            obs, _, terminated, truncated, _ = env.step(action)
+            assert not terminated and not truncated
+            assert env.data.time == pytest.approx(idx * env.dt, abs=1e-9)
+
+            # Returned observation must match a freshly forwarded copy of the post-step state.
+            ref = mujoco.MjData(env.model)
+            ref.qpos[:] = env.data.qpos
+            ref.qvel[:] = env.data.qvel
+            ref.ctrl[:] = env.data.ctrl
+            ref.time = env.data.time
+            mujoco.mj_forward(env.model, ref)
+            expected_obs = compute_object_observation(
+                env.model, ref, env.obj_slice, action, obs_mode=obs_mode  # type: ignore[arg-type]
+            )
+            assert np.allclose(obs, expected_obs, atol=1e-6)
+        assert checked_steps == len(actions)
+    finally:
+        env.close()
