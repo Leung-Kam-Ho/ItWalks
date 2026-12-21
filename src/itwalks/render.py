@@ -182,6 +182,7 @@ def render_object_video(
         agent, obs_rms, _ = load_policy(ckpt_path, device="cpu")
 
     env = ItWalksEnv(spec, render_mode="rgb_array", render_width=width, render_height=height)
+    env.max_steps = max(env.max_steps, steps)
     obs, info = env.reset(seed=seed)
 
     frames_written = 0
