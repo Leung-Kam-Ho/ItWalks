@@ -273,6 +273,15 @@ uv run itwalks train toaster
 
 `import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: chest_1` or `pelvis_1`) if the physical 6-axis IMU is mounted on a non-root link, per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
 
+### URDF Design Tips (for 3D-Printed Hardware & Sim-to-Real)
+
+- **Align axes & neutral pose (`q = 0`):** Point forward along **`+X`**, left along **`+Y`**, and up along **`+Z`** (or set `spawn_yaw` in `object.yaml`). Bake resting limb angles into `<joint><origin rpy="..."/>` so `q = 0` is a clean ready/arch pose with symmetric limits (e.g. `[-0.9, 0.9]` rad), matching servo zeroing at power-on.
+- **Use real masses, inertias, and servo effort:** Include the weight of servos, battery, MCU, and 3D-printed parts (e.g. Feetech ST3215 ≈ `55 g`, `effort="2.0"` N·m at `7.4 V`), and never leave links massless or with zero inertia.
+- **Simple `<collision>` primitives & rounded feet:** Use primitive boxes/cylinders/capsules for `<collision>` even if `<visual>` uses detailed STL meshes, and put small rounded cylinder/capsule tips where feet or paddles contact the floor.
+- **Mount & declare your IMU link (`imu_body`):** In default `obs_mode: imu`, the virtual 6-axis IMU sits on the URDF root link (or any rigid link set via `imu_body: <link_name>` in `object.yaml`). Mount your physical IMU rigidly on that same link with matching `+X / +Y / +Z` axes (not on a moving leg).
+- **Prevent `QACC` instability on light 3D-printed links:** Geared bus servos have reflected rotor inertia (`joint_armature: 0.001–0.005`) and gearbox damping (`joint_damping: 0.03–0.10`, integrated implicitly by MuJoCo). Keep explicit actuator `kv` small so `kv * 0.004 / (I_link + joint_armature) < 0.25`, and keep `self_collision: false` unless internal contacts are needed.
+- **Tune gait smoothness for real servos:** Default `action_rate_cost_weight: 0.08` suppresses 50 Hz bang-bang vibration; raise it to `0.15–0.25` in `object.yaml` for slower, gentler sweeps.
+
 ---
 
 ## Project Structure
@@ -316,16 +325,18 @@ The default reward lives in [`src/itwalks/rewards.py`](src/itwalks/rewards.py) (
 
 ```python
 ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
+action_rate_cost = ctx.spec.action_rate_cost_weight * float(np.mean(np.square(ctx.action - ctx.prev_action)))
 lateral_cost = ctx.spec.lateral_cost_weight * abs(float(ctx.pos[1]))
-reward = float(ctx.forward_vel - ctrl_cost - lateral_cost)
+reward = float(ctx.forward_vel - ctrl_cost - action_rate_cost - lateral_cost)
 ```
 
 - **`forward_vel`**: Center-of-mass speed moving forward along `+X` (m/s).
 - **`ctrl_cost`**: Tiny squared-action penalty (default `ctrl_cost_weight: 0.001`).
+- **`action_rate_cost`**: Smoothness penalty on `(action - prev_action)²` (default `action_rate_cost_weight: 0.08`) that suppresses 50 Hz bang-bang vibration so learned gaits transfer cleanly to physical servos.
 - **`lateral_cost`**: Mild lane-keeping penalty on `|y|` (default `lateral_cost_weight: 0.05`).
 - **No uprightness termination by default**: Objects are only terminated (`-5.0`) if physics becomes unstable—tipping, rolling, and flipping over are encouraged.
 
-Global defaults live in [`src/itwalks/registry.py`](src/itwalks/registry.py), and any object can override `ctrl_cost_weight` or `lateral_cost_weight` in its `object.yaml` (e.g. `objects/3d_printer/object.yaml`). CleanRL's running return-std reward scaling happens in [`src/itwalks/ppo.py`](src/itwalks/ppo.py) during rollouts.
+Global defaults live in [`src/itwalks/registry.py`](src/itwalks/registry.py), and any object can override `ctrl_cost_weight`, `action_rate_cost_weight`, or `lateral_cost_weight` in its `object.yaml` (e.g. `objects/3d_printer/object.yaml`). CleanRL's running return-std reward scaling happens in [`src/itwalks/ppo.py`](src/itwalks/ppo.py) during rollouts.
 
 #### Custom Per-Object Rewards (`reward.py`)
 

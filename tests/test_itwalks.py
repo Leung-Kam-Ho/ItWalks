@@ -24,6 +24,7 @@ from itwalks.ppo import PPOConfig, _compute_gae, load_policy, select_policy_acti
 from itwalks.race import run_race
 from itwalks.registry import ActuatorConfig, ObjectSpec, get_object_spec, list_objects
 from itwalks.render import draw_video_overlay
+from itwalks.rewards import RewardContext, default_reward
 from itwalks.scene_builder import (
     build_race_model,
     build_single_object_model,
@@ -1464,3 +1465,57 @@ int main(void) {
         assert compile_res.returncode == 0, f"C99 compile failed:\n{compile_res.stderr}"
         run_res = subprocess.run([str(c_bin)], capture_output=True, text=True, check=True)
         assert run_res.stdout.startswith("screen_link ")
+
+
+def test_default_reward_penalizes_action_rate_jitter(tmp_path: Path) -> None:
+    """default_reward penalizes bang-bang action deltas via configurable action_rate_cost_weight."""
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="smooth_laptop", objects_dir=tmp_path)
+    cfg = yaml.safe_load((dest / "object.yaml").read_text(encoding="utf-8"))
+    cfg["action_rate_cost_weight"] = 0.1
+    (dest / "object.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    spec = get_object_spec("smooth_laptop", objects_dir=tmp_path)
+    assert spec.action_rate_cost_weight == pytest.approx(0.1)
+    assert get_object_spec("laptop").action_rate_cost_weight == pytest.approx(0.08)
+
+    env = ItWalksEnv(spec)
+    try:
+        env.reset(seed=0)
+        base_kwargs = {
+            "model": env.model,
+            "data": env.data,
+            "obj_slice": env.obj_slice,
+            "spec": spec,
+            "pos": np.array([0.0, 0.0, 0.05], dtype=np.float64),
+            "prev_pos": np.array([0.0, 0.0, 0.05], dtype=np.float64),
+            "start_x": 0.0,
+            "dt": env.dt,
+            "step_count": 1,
+            "forward_vel": 0.5,
+            "lateral_vel": 0.0,
+            "root_rot": np.eye(3, dtype=np.float64),
+            "upright": 1.0,
+            "heading_cos": 1.0,
+            "joint_pos": np.zeros(1, dtype=np.float64),
+            "joint_vel": np.zeros(1, dtype=np.float64),
+        }
+        rew_smooth, term_s = default_reward(
+            RewardContext(
+                action=np.array([0.5], dtype=np.float32),
+                prev_action=np.array([0.5], dtype=np.float32),
+                **base_kwargs,
+            )
+        )
+        rew_jitter, term_j = default_reward(
+            RewardContext(
+                action=np.array([0.5], dtype=np.float32),
+                prev_action=np.array([-0.5], dtype=np.float32),
+                **base_kwargs,
+            )
+        )
+        assert not term_s and not term_j
+        # Same action magnitude & velocity, but |delta|=1.0 incurs action_rate_cost_weight * 1.0^2 = 0.1.
+        assert rew_smooth - rew_jitter == pytest.approx(0.1, abs=1e-6)
+    finally:
+        env.close()

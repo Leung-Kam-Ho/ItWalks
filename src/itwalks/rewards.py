@@ -52,10 +52,16 @@ RewardFn = Callable[[RewardContext], RewardResult]
 
 
 def default_reward(ctx: RewardContext) -> tuple[float, bool]:
-    """Standard ItWalks reward: move forward along +X while minimizing control & lateral drift."""
+    """Standard ItWalks reward: move forward along +X with smooth, hardware-friendly control."""
     ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
+    action_rate_cost = (
+        ctx.spec.action_rate_cost_weight
+        * float(np.mean(np.square(ctx.action - ctx.prev_action)))
+        if ctx.action.size > 0
+        else 0.0
+    )
     lateral_cost = ctx.spec.lateral_cost_weight * abs(float(ctx.pos[1]))
-    reward = float(ctx.forward_vel - ctrl_cost - lateral_cost)
+    reward = float(ctx.forward_vel - ctrl_cost - action_rate_cost - lateral_cost)
     return reward, False
 
 
