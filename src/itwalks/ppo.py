@@ -189,6 +189,7 @@ def save_checkpoint(
         {
             "object_name": spec.name,
             "obs_mode": obs_mode,
+            "imu_body": spec.imu_body,
             "obs_dim": int(obs_rms.mean.shape[0]),
             "act_dim": int(agent.actor_logstd.shape[1]),
             "hidden_dim": config.hidden_dim,
@@ -321,6 +322,14 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 )
         else:
             resolved_obs_mode = ckpt_obs_mode
+        if "imu_body" in ckpt_meta:
+            ckpt_imu_body = ckpt_meta.get("imu_body")
+            if ckpt_imu_body != spec.imu_body:
+                raise ValueError(
+                    f"Cannot resume from {ckpt_path}: checkpoint imu_body={ckpt_imu_body!r} "
+                    f"does not match object spec imu_body={spec.imu_body!r}. "
+                    "Run without --resume to train fresh."
+                )
         cfg.hidden_dim = int(ckpt_meta.get("hidden_dim", cfg.hidden_dim))
         metric_key = "mean_return" if cfg.checkpoint_metric == "return" else "mean_distance"
         best_metric = float(ckpt_meta.get(metric_key, -float("inf")))

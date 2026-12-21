@@ -57,6 +57,7 @@ class ObjectSlice:
     prefix: str
     lane_y: float
     root_body_id: int
+    imu_body_id: int
     root_qpos_adr: int
     root_qvel_adr: int
     joint_qpos_adrs: np.ndarray
@@ -150,6 +151,26 @@ def _extract_object_slice(
     if root_body_id < 0 or root_jnt_id < 0:
         raise RuntimeError(f"Failed to locate root body/joint for '{spec.name}' (prefix='{prefix}')")
 
+    if spec.imu_body is None:
+        imu_body_id = int(root_body_id)
+    else:
+        imu_body_id = int(
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{prefix}{spec.imu_body}")
+        )
+        if imu_body_id < 0:
+            available_bodies = [
+                bname.removeprefix(prefix)
+                for bid in range(model.nbody)
+                if (
+                    bname := mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
+                ).startswith(prefix)
+                and bname.removeprefix(prefix) not in ("root_body", "world")
+            ]
+            raise ValueError(
+                f"Unknown imu_body '{spec.imu_body}' for object '{spec.name}'. "
+                f"Available bodies: {', '.join(available_bodies)}"
+            )
+
     root_qpos_adr = int(model.jnt_qposadr[root_jnt_id])
     root_qvel_adr = int(model.jnt_dofadr[root_jnt_id])
 
@@ -191,6 +212,7 @@ def _extract_object_slice(
         prefix=prefix,
         lane_y=lane_y,
         root_body_id=root_body_id,
+        imu_body_id=imu_body_id,
         root_qpos_adr=root_qpos_adr,
         root_qvel_adr=root_qvel_adr,
         joint_qpos_adrs=np.asarray(joint_qpos_adrs, dtype=np.int32),
@@ -355,17 +377,51 @@ def compute_object_observation(
         qpos_root = data.qpos[obj_slice.root_qpos_adr : obj_slice.root_qpos_adr + 7]
         qvel_root = data.qvel[obj_slice.root_qvel_adr : obj_slice.root_qvel_adr + 6]
 
-        # Projected gravity vector in root frame (encodes roll/pitch without world yaw).
-        mat = np.zeros(9, dtype=np.float64)
-        mujoco.mju_quat2Mat(mat, qpos_root[3:7])
-        rot = mat.reshape(3, 3)
-        gravity_local = rot.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
-        ang_vel_local = rot.T @ qvel_root[3:6]
+        rot_root: np.ndarray | None = None
+        if mode == "full" or obj_slice.imu_body_id == obj_slice.root_body_id:
+            mat = np.zeros(9, dtype=np.float64)
+            mujoco.mju_quat2Mat(mat, qpos_root[3:7])
+            rot_root = mat.reshape(3, 3)
+
+        if obj_slice.imu_body_id == obj_slice.root_body_id:
+            assert rot_root is not None
+            if mode == "full":
+                # Keep subtree_com fresh in full mode so root z matches post-mj_step qpos
+                # and stays consistent with non-root imu_body kinematics refreshes.
+                mujoco.mj_kinematics(model, data)
+                mujoco.mj_comPos(model, data)
+            # Projected gravity vector in root frame (encodes roll/pitch without world yaw).
+            gravity_local = rot_root.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            # MuJoCo freejoint qvel[3:6] is already angular velocity in the root body (xmat) frame.
+            ang_vel_local = qvel_root[3:6].copy()
+        else:
+            # Refresh kinematics & spatial velocities so xmat and cvel reflect post-mj_step
+            # qpos/qvel (mj_step integrates state after its internal forward pass).
+            mujoco.mj_kinematics(model, data)
+            mujoco.mj_comPos(model, data)
+            mujoco.mj_comVel(model, data)
+            # Projected gravity and angular velocity in the configured imu_body's xmat frame.
+            rot_imu = data.xmat[obj_slice.imu_body_id].reshape(3, 3)
+            gravity_local = rot_imu.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            vel_world = np.zeros(6, dtype=np.float64)
+            # flg_local=0 returns [ang_vel_world(3), lin_vel_world(3)] in the world-aligned frame
+            # at the body origin; rotating by rot_imu.T transforms into the xmat body frame
+            # (whereas flg_local=1 uses the inertial ximat frame, which can differ from xmat).
+            mujoco.mj_objectVelocity(
+                model,
+                data,
+                mujoco.mjtObj.mjOBJ_BODY,
+                obj_slice.imu_body_id,
+                vel_world,
+                0,
+            )
+            ang_vel_local = rot_imu.T @ vel_world[:3]
 
         if mode == "full":
+            assert rot_root is not None
             com = data.subtree_com[obj_slice.root_body_id]
             z = float(com[2])
-            lin_vel_local = rot.T @ qvel_root[0:3]
+            lin_vel_local = rot_root.T @ qvel_root[0:3]
             parts.extend(
                 [
                     np.array([z], dtype=np.float64),

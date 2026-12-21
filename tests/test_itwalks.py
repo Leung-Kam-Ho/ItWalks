@@ -24,8 +24,10 @@ from itwalks.ppo import PPOConfig, _compute_gae, load_policy, select_policy_acti
 from itwalks.race import run_race
 from itwalks.registry import ActuatorConfig, ObjectSpec, get_object_spec, list_objects
 from itwalks.render import draw_video_overlay
+from itwalks.rewards import RewardContext, default_reward
 from itwalks.scene_builder import (
     build_race_model,
+    build_single_object_model,
     compute_object_observation,
     describe_observation_layout,
     map_normalized_action,
@@ -760,8 +762,9 @@ def test_observation_is_yaw_and_lateral_position_invariant() -> None:
         rotated_quat = np.zeros(4, dtype=np.float64)
         mujoco.mju_mulQuat(rotated_quat, yaw_quat, env.data.qpos[qpos_adr + 3 : qpos_adr + 7])
         env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = rotated_quat
+        # MuJoCo freejoint qvel[0:3] is world-frame linear velocity, while qvel[3:6]
+        # is already in the root body's local frame (unchanged by a rigid world-Z yaw).
         env.data.qvel[qvel_adr : qvel_adr + 3] = rz @ env.data.qvel[qvel_adr : qvel_adr + 3]
-        env.data.qvel[qvel_adr + 3 : qvel_adr + 6] = rz @ env.data.qvel[qvel_adr + 3 : qvel_adr + 6]
         mujoco.mj_forward(env.model, env.data)
 
         obs_rotated = compute_object_observation(env.model, env.data, env.obj_slice, prev_action)
@@ -980,9 +983,12 @@ def test_train_resume_and_export_parity_python_and_c99(tmp_path: Path, obs_mode:
 
     payload = json.loads((out_dir / "policy.json").read_text(encoding="utf-8"))
     assert payload["obs_mode"] == obs_mode
+    assert payload["imu_body"] is None
     assert payload["obs_dim"] == meta["obs_dim"]
     assert payload["act_dim"] == meta["act_dim"]
     assert payload["hidden_dim"] == 16
+    assert '#define ITWALKS_IMU_BODY "root_body"' in (out_dir / "policy.h").read_text(encoding="utf-8")
+    assert "root_body" in (out_dir / "README.md").read_text(encoding="utf-8")
 
     # Reload freshly exported checkpoint weights for exact parity comparison.
     agent, obs_rms, _ = load_policy(ckpt_path)
@@ -1097,3 +1103,419 @@ int main(void) {{
     direct_res = export_policy("laptop", output_dir=tmp_path / f"direct_{obs_mode}", checkpoint_path=ckpt_path)
     assert direct_res.obs_mode == obs_mode
     assert direct_res.fp32_bytes > 0
+
+
+def test_imu_body_yaml_parsing_and_validation(tmp_path: Path) -> None:
+    """object.yaml parses optional imu_body (default None) and rejects unknown body names."""
+    assert get_object_spec("laptop").imu_body is None
+    assert get_object_spec("poppy").imu_body is None
+
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="imu_cfg_laptop", objects_dir=tmp_path)
+    cfg_path = dest / "object.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+
+    # Missing or whitespace-only imu_body normalizes to None.
+    assert get_object_spec("imu_cfg_laptop", objects_dir=tmp_path).imu_body is None
+    cfg["imu_body"] = "   "
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    assert get_object_spec("imu_cfg_laptop", objects_dir=tmp_path).imu_body is None
+
+    # Valid link name resolves to the prefixed MuJoCo body ID.
+    cfg["imu_body"] = "screen_link"
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    spec_valid = get_object_spec("imu_cfg_laptop", objects_dir=tmp_path)
+    assert spec_valid.imu_body == "screen_link"
+    model, obj_slice = build_single_object_model(spec_valid)
+    expected_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{obj_slice.prefix}screen_link")
+    assert expected_bid >= 0
+    assert obj_slice.imu_body_id == expected_bid
+    assert obj_slice.imu_body_id != obj_slice.root_body_id
+
+    # Unknown imu_body raises a clear ValueError when compiling the model or creating the env.
+    cfg["imu_body"] = "nonexistent_imu_link"
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    spec_bad = get_object_spec("imu_cfg_laptop", objects_dir=tmp_path)
+    assert spec_bad.imu_body == "nonexistent_imu_link"
+    with pytest.raises(ValueError, match="nonexistent_imu_link"):
+        build_single_object_model(spec_bad)
+    with pytest.raises(ValueError, match="nonexistent_imu_link"):
+        ItWalksEnv(spec_bad)
+
+
+def test_imu_body_observation_tracks_mounted_link_frame() -> None:
+    """gravity_local and ang_vel_local reflect imu_body's xmat frame and match root_body parity."""
+    spec_default = get_object_spec("laptop")
+    spec_screen = replace(spec_default, imu_body="screen_link")
+    spec_base = replace(spec_default, imu_body="base_link")
+
+    model_def, slice_def = build_single_object_model(spec_default)
+    model_scr, slice_scr = build_single_object_model(spec_screen)
+    model_base, slice_base = build_single_object_model(spec_base)
+
+    data_def = mujoco.MjData(model_def)
+    data_scr = mujoco.MjData(model_scr)
+    data_base = mujoco.MjData(model_base)
+    for m, d in ((model_def, data_def), (model_scr, data_scr), (model_base, data_base)):
+        mujoco.mj_resetData(m, d)
+
+    # 1. Stationary base_link (identity quat, zero root vel), rotated + moving lid_hinge.
+    lid_angle = 1.2
+    lid_omega = 2.5
+    prev_action = np.array([0.15], dtype=np.float32)
+    for m, d, sl in (
+        (model_def, data_def, slice_def),
+        (model_scr, data_scr, slice_scr),
+    ):
+        d.qpos[sl.root_qpos_adr + 3 : sl.root_qpos_adr + 7] = [1.0, 0.0, 0.0, 0.0]
+        d.qvel[sl.root_qvel_adr : sl.root_qvel_adr + 6] = 0.0
+        d.qpos[sl.joint_qpos_adrs[0]] = lid_angle
+        d.qvel[sl.joint_qvel_adrs[0]] = lid_omega
+        mujoco.mj_forward(m, d)
+
+    obs_def_imu = compute_object_observation(model_def, data_def, slice_def, prev_action, "imu")
+    obs_scr_imu = compute_object_observation(model_scr, data_scr, slice_scr, prev_action, "imu")
+
+    # Default root_body sees stationary upright gravity and zero angular velocity.
+    assert np.allclose(obs_def_imu[0:3], [0.0, 0.0, -1.0], atol=1e-5)
+    assert np.allclose(obs_def_imu[3:6], [0.0, 0.0, 0.0], atol=1e-5)
+
+    # screen_link rotates around lid_hinge axis [0, -1, 0]: check against both xmat/mj_objectVelocity
+    # and the closed-form analytical rotation.
+    screen_bid = slice_scr.imu_body_id
+    rot_screen = data_scr.xmat[screen_bid].reshape(3, 3)
+    vel6_world = np.zeros(6, dtype=np.float64)
+    mujoco.mj_objectVelocity(model_scr, data_scr, mujoco.mjtObj.mjOBJ_BODY, screen_bid, vel6_world, 0)
+    expected_grav = rot_screen.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    expected_ang = rot_screen.T @ vel6_world[:3]
+    analytical_grav = np.array([-np.sin(lid_angle), 0.0, -np.cos(lid_angle)], dtype=np.float64)
+    analytical_ang = np.array([0.0, -lid_omega, 0.0], dtype=np.float64)
+
+    assert not np.allclose(obs_scr_imu[0:3], obs_def_imu[0:3], atol=1e-3)
+    assert not np.allclose(obs_scr_imu[3:6], obs_def_imu[3:6], atol=1e-3)
+    assert np.allclose(obs_scr_imu[0:3], expected_grav, atol=1e-5)
+    assert np.allclose(obs_scr_imu[3:6], expected_ang, atol=1e-5)
+    assert np.allclose(obs_scr_imu[0:3], analytical_grav, atol=1e-5)
+    assert np.allclose(obs_scr_imu[3:6], analytical_ang, atol=1e-5)
+
+    # In "full" obs_mode, z and lin_vel_local stay on root_body while gravity/ang_vel use imu_body.
+    data_def.qvel[slice_def.root_qvel_adr : slice_def.root_qvel_adr + 3] = [0.4, -0.2, 0.1]
+    data_scr.qvel[slice_scr.root_qvel_adr : slice_scr.root_qvel_adr + 3] = [0.4, -0.2, 0.1]
+    mujoco.mj_forward(model_def, data_def)
+    mujoco.mj_forward(model_scr, data_scr)
+    obs_def_full = compute_object_observation(model_def, data_def, slice_def, prev_action, "full")
+    obs_scr_full = compute_object_observation(model_scr, data_scr, slice_scr, prev_action, "full")
+    assert obs_scr_full[0] == pytest.approx(float(obs_def_full[0]), abs=1e-5)  # z
+    assert np.allclose(obs_scr_full[4:7], obs_def_full[4:7], atol=1e-5)  # lin_vel_local
+    assert np.allclose(obs_scr_full[1:4], expected_grav, atol=1e-5)
+    assert np.allclose(obs_scr_full[7:10], expected_ang, atol=1e-5)
+
+    # 2. Setting imu_body to the root link ("base_link") matches imu_body=None even with
+    # non-identity root orientation and non-zero linear + angular velocities.
+    root_quat = np.array([0.7, 0.3, -0.4, 0.5], dtype=np.float64)
+    root_quat /= np.linalg.norm(root_quat)
+    root_vel = np.array([0.6, -0.3, 0.2, 0.35, -0.55, 0.75], dtype=np.float64)
+    for m, d, sl in (
+        (model_def, data_def, slice_def),
+        (model_base, data_base, slice_base),
+    ):
+        d.qpos[sl.root_qpos_adr + 3 : sl.root_qpos_adr + 7] = root_quat
+        d.qvel[sl.root_qvel_adr : sl.root_qvel_adr + 6] = root_vel
+        d.qpos[sl.joint_qpos_adrs[0]] = lid_angle
+        d.qvel[sl.joint_qvel_adrs[0]] = lid_omega
+        mujoco.mj_forward(m, d)
+
+    for mode in ("imu", "full"):
+        o_def = compute_object_observation(model_def, data_def, slice_def, prev_action, mode)  # type: ignore[arg-type]
+        o_base = compute_object_observation(model_base, data_base, slice_base, prev_action, mode)  # type: ignore[arg-type]
+        assert np.allclose(o_base, o_def, atol=1e-5)
+
+    # 3. Live ItWalksEnv.step() parity without manual mj_forward (catches post-mj_step staleness).
+    env_def = ItWalksEnv(spec_default)
+    env_base = ItWalksEnv(spec_base)
+    try:
+        obs_def_0, _ = env_def.reset(seed=42)
+        obs_base_0, _ = env_base.reset(seed=42)
+        assert np.allclose(obs_base_0, obs_def_0, atol=1e-5)
+        for step_idx in range(15):
+            act = np.array([np.sin(0.6 * (step_idx + 1))], dtype=np.float32)
+            obs_def_step, _, term_def, trunc_def, _ = env_def.step(act)
+            obs_base_step, _, term_base, trunc_base, _ = env_base.step(act)
+            assert np.allclose(obs_base_step, obs_def_step, atol=1e-5)
+            assert term_def == term_base and trunc_def == trunc_base
+    finally:
+        env_def.close()
+        env_base.close()
+
+    # 4. Race arena resolves per-racer prefixed imu_body_id cleanly.
+    race_model, race_slices = build_race_model([spec_default, spec_screen], lane_spacing=1.8)
+    assert race_slices[0].imu_body_id == race_slices[0].root_body_id
+    racer1_screen_bid = mujoco.mj_name2id(
+        race_model, mujoco.mjtObj.mjOBJ_BODY, f"{race_slices[1].prefix}screen_link"
+    )
+    assert race_slices[1].imu_body_id == racer1_screen_bid
+
+
+@pytest.mark.parametrize("imu_body", ["chest_1", "pelvis_1"])
+def test_imu_body_poppy_chest_and_pelvis_yaw_and_xy_invariance(imu_body: str) -> None:
+    """Poppy with imu_body on chest_1 or pelvis_1 is exact and yaw-/XY-invariant."""
+    spec = replace(get_object_spec("poppy"), imu_body=imu_body)
+    env = ItWalksEnv(spec)
+    try:
+        env.reset(seed=0)
+        expected_bid = mujoco.mj_name2id(
+            env.model, mujoco.mjtObj.mjOBJ_BODY, f"{env.obj_slice.prefix}{imu_body}"
+        )
+        assert expected_bid >= 0
+        assert env.obj_slice.imu_body_id == expected_bid
+        assert env.obj_slice.imu_body_id != env.obj_slice.root_body_id
+
+        qpos_adr = env.obj_slice.root_qpos_adr
+        qvel_adr = env.obj_slice.root_qvel_adr
+        q0 = np.array([0.85, 0.2, -0.3, 0.35], dtype=np.float64)
+        q0 /= np.linalg.norm(q0)
+        env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = q0
+        env.data.qvel[qvel_adr : qvel_adr + 6] = [0.6, -0.2, 0.1, 0.3, -0.5, 0.7]
+        env.data.qpos[env.obj_slice.joint_qpos_adrs[:5]] = [0.1, -0.15, 0.2, -0.1, 0.12]
+        env.data.qvel[env.obj_slice.joint_qvel_adrs[:5]] = [0.4, -0.6, 0.8, -0.3, 0.5]
+        mujoco.mj_forward(env.model, env.data)
+
+        prev_action = np.zeros(env.act_dim, dtype=np.float32)
+        obs_imu_base = compute_object_observation(env.model, env.data, env.obj_slice, prev_action, "imu")
+        obs_full_base = compute_object_observation(env.model, env.data, env.obj_slice, prev_action, "full")
+
+        # Verify against analytical xmat / mj_objectVelocity on the chosen IMU link.
+        rot_imu = env.data.xmat[expected_bid].reshape(3, 3)
+        vel6_world = np.zeros(6, dtype=np.float64)
+        mujoco.mj_objectVelocity(
+            env.model, env.data, mujoco.mjtObj.mjOBJ_BODY, expected_bid, vel6_world, 0
+        )
+        assert np.allclose(obs_imu_base[0:3], rot_imu.T @ np.array([0.0, 0.0, -1.0]), atol=1e-5)
+        assert np.allclose(obs_imu_base[3:6], rot_imu.T @ vel6_world[:3], atol=1e-5)
+
+        # Rotate the whole robot by +73 deg around world Z and shift XY.
+        yaw = np.deg2rad(73.0)
+        c, s = np.cos(yaw), np.sin(yaw)
+        rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        yaw_quat = np.array([np.cos(0.5 * yaw), 0.0, 0.0, np.sin(0.5 * yaw)], dtype=np.float64)
+
+        env.data.qpos[qpos_adr] += 3.5
+        env.data.qpos[qpos_adr + 1] -= 2.2
+        rotated_quat = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mulQuat(rotated_quat, yaw_quat, q0)
+        env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = rotated_quat
+        env.data.qvel[qvel_adr : qvel_adr + 3] = rz @ env.data.qvel[qvel_adr : qvel_adr + 3]
+        mujoco.mj_forward(env.model, env.data)
+
+        obs_imu_rot = compute_object_observation(env.model, env.data, env.obj_slice, prev_action, "imu")
+        obs_full_rot = compute_object_observation(env.model, env.data, env.obj_slice, prev_action, "full")
+        assert np.allclose(obs_imu_base, obs_imu_rot, atol=1e-5)
+        assert np.allclose(obs_full_base, obs_full_rot, atol=1e-5)
+    finally:
+        env.close()
+
+
+def test_imu_body_checkpoint_resume_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoints persist imu_body, --resume rejects mismatches, and export emits IMU metadata."""
+    objects_dir = tmp_path / "objects"
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="screen_imu_laptop", objects_dir=objects_dir)
+    cfg_path = dest / "object.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["imu_body"] = "screen_link"
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+    monkeypatch.setenv("ITWALKS_OBJECTS_DIR", str(objects_dir))
+
+    ckpt_dir = tmp_path / "ckpts"
+    train_cfg = PPOConfig(
+        total_timesteps=128,
+        num_envs=1,
+        num_steps=64,
+        num_minibatches=2,
+        update_epochs=1,
+        hidden_dim=16,
+        seed=9,
+        checkpoint_dir=str(ckpt_dir),
+    )
+    ckpt_path = train_ppo("screen_imu_laptop", config=train_cfg)
+    _, _, meta = load_policy(ckpt_path)
+    assert meta["imu_body"] == "screen_link"
+
+    # Resuming with matching imu_body succeeds.
+    train_ppo(
+        "screen_imu_laptop",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=64,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=10,
+            checkpoint_dir=str(ckpt_dir),
+            resume=True,
+        ),
+    )
+
+    # Resuming with a different imu_body (another link or None) raises ValueError.
+    for mismatched in ("base_link", None):
+        bad_cfg = dict(raw_cfg)
+        if mismatched is None:
+            bad_cfg.pop("imu_body", None)
+        else:
+            bad_cfg["imu_body"] = mismatched
+        cfg_path.write_text(yaml.safe_dump(bad_cfg, sort_keys=False), encoding="utf-8")
+        with pytest.raises(ValueError, match="imu_body"):
+            train_ppo(
+                "screen_imu_laptop",
+                config=PPOConfig(
+                    total_timesteps=64,
+                    num_envs=1,
+                    num_steps=64,
+                    num_minibatches=2,
+                    update_epochs=1,
+                    hidden_dim=16,
+                    seed=11,
+                    checkpoint_dir=str(ckpt_dir),
+                    resume=True,
+                ),
+            )
+
+    # Restore matching imu_body and verify legacy checkpoints lacking "imu_body" still export & resume.
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    legacy_ckpt_dir = tmp_path / "legacy_ckpts"
+    legacy_ckpt_path = legacy_ckpt_dir / "screen_imu_laptop" / "best.pt"
+    legacy_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    legacy_state.pop("imu_body", None)
+    torch.save(legacy_state, legacy_ckpt_path)
+
+    legacy_export_dir = tmp_path / "export_legacy"
+    export_policy("screen_imu_laptop", output_dir=legacy_export_dir, checkpoint_path=legacy_ckpt_path)
+    legacy_payload = json.loads((legacy_export_dir / "policy.json").read_text(encoding="utf-8"))
+    assert legacy_payload["imu_body"] == "screen_link"
+
+    train_ppo(
+        "screen_imu_laptop",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=64,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=12,
+            checkpoint_dir=str(legacy_ckpt_dir),
+            resume=True,
+        ),
+    )
+
+    # Verify exported policy.json, policy.h, and README.md from the current checkpoint.
+    out_dir = tmp_path / "export_screen_imu"
+    export_res = export_policy("screen_imu_laptop", output_dir=out_dir, checkpoint_path=ckpt_path)
+    assert export_res.object_name == "screen_imu_laptop"
+
+    payload = json.loads((out_dir / "policy.json").read_text(encoding="utf-8"))
+    assert payload["imu_body"] == "screen_link"
+
+    header_text = (out_dir / "policy.h").read_text(encoding="utf-8")
+    assert '#define ITWALKS_IMU_BODY "screen_link"' in header_text
+    assert "IMU body: screen_link" in header_text
+
+    readme_text = (out_dir / "README.md").read_text(encoding="utf-8")
+    assert "screen_link" in readme_text
+
+    # Verify generated C99 header compiles cleanly with -Wall -Wextra -Werror.
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if cc is not None:
+        c_src = tmp_path / "test_imu_body.c"
+        c_bin = tmp_path / "test_imu_body"
+        c_src.write_text(
+            """#include <stdio.h>
+#include <string.h>
+#include "policy.h"
+
+int main(void) {
+    if (strcmp(ITWALKS_IMU_BODY, "screen_link") != 0) {
+        return 1;
+    }
+    itwalks_policy_state_t st;
+    itwalks_policy_reset(&st);
+    const float grav[3] = {0.0f, 0.0f, -1.0f};
+    const float avel[3] = {0.0f, 0.0f, 0.0f};
+    const float jpos[1] = {0.8f};
+    const float jvel[1] = {0.0f};
+    float ctrl[ITWALKS_ACT_DIM];
+    itwalks_policy_step(&st, grav, avel, jpos, jvel, ITWALKS_CONTROL_DT, ctrl);
+    printf("%s %.4f\\n", ITWALKS_IMU_BODY, ctrl[0]);
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        compile_res = subprocess.run(
+            [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{out_dir}", str(c_src), "-lm", "-o", str(c_bin)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert compile_res.returncode == 0, f"C99 compile failed:\n{compile_res.stderr}"
+        run_res = subprocess.run([str(c_bin)], capture_output=True, text=True, check=True)
+        assert run_res.stdout.startswith("screen_link ")
+
+
+def test_default_reward_penalizes_action_rate_jitter(tmp_path: Path) -> None:
+    """default_reward penalizes bang-bang action deltas via configurable action_rate_cost_weight."""
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="smooth_laptop", objects_dir=tmp_path)
+    cfg = yaml.safe_load((dest / "object.yaml").read_text(encoding="utf-8"))
+    cfg["action_rate_cost_weight"] = 0.1
+    (dest / "object.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    spec = get_object_spec("smooth_laptop", objects_dir=tmp_path)
+    assert spec.action_rate_cost_weight == pytest.approx(0.1)
+    assert get_object_spec("laptop").action_rate_cost_weight == pytest.approx(0.08)
+
+    env = ItWalksEnv(spec)
+    try:
+        env.reset(seed=0)
+        base_kwargs = {
+            "model": env.model,
+            "data": env.data,
+            "obj_slice": env.obj_slice,
+            "spec": spec,
+            "pos": np.array([0.0, 0.0, 0.05], dtype=np.float64),
+            "prev_pos": np.array([0.0, 0.0, 0.05], dtype=np.float64),
+            "start_x": 0.0,
+            "dt": env.dt,
+            "step_count": 1,
+            "forward_vel": 0.5,
+            "lateral_vel": 0.0,
+            "root_rot": np.eye(3, dtype=np.float64),
+            "upright": 1.0,
+            "heading_cos": 1.0,
+            "joint_pos": np.zeros(1, dtype=np.float64),
+            "joint_vel": np.zeros(1, dtype=np.float64),
+        }
+        rew_smooth, term_s = default_reward(
+            RewardContext(
+                action=np.array([0.5], dtype=np.float32),
+                prev_action=np.array([0.5], dtype=np.float32),
+                **base_kwargs,
+            )
+        )
+        rew_jitter, term_j = default_reward(
+            RewardContext(
+                action=np.array([0.5], dtype=np.float32),
+                prev_action=np.array([-0.5], dtype=np.float32),
+                **base_kwargs,
+            )
+        )
+        assert not term_s and not term_j
+        # Same action magnitude & velocity, but |delta|=1.0 incurs action_rate_cost_weight * 1.0^2 = 0.1.
+        assert rew_smooth - rew_jitter == pytest.approx(0.1, abs=1e-6)
+    finally:
+        env.close()
