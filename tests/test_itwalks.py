@@ -2224,3 +2224,49 @@ def test_step_refreshes_kinematics_contacts_and_preserves_actuator_force(
         assert checked_steps == len(actions)
     finally:
         env.close()
+
+
+def test_gitignore_allows_objects_and_readme_documents_checkpoint_metric() -> None:
+    """Built-in/new object files under objects/ are not git-ignored, while caches stay ignored, and README matches default best.pt selection."""
+    repo_root = Path(__file__).resolve().parents[1]
+
+    gitignore_lines = [
+        line.strip()
+        for line in (repo_root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert "objects/" not in gitignore_lines
+    assert "/objects/" not in gitignore_lines
+
+    if shutil.which("git") and (repo_root / ".git").exists():
+        for tracked_or_new in (
+            "objects/desk_lamp/reward.py",
+            "objects/new_object/object.yaml",
+        ):
+            res = subprocess.run(
+                ["git", "check-ignore", tracked_or_new],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 1, f"{tracked_or_new} should not be git-ignored"
+
+        for generated_clutter in (
+            "objects/desk_lamp/__pycache__/",
+            "objects/desk_lamp/__pycache__/reward.cpython-311.pyc",
+            "objects/.DS_Store",
+        ):
+            res = subprocess.run(
+                ["git", "check-ignore", generated_clutter],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"{generated_clutter} should remain git-ignored"
+
+    readme = (repo_root / "README.md").read_text(encoding="utf-8")
+    assert "whenever mean distance improves" not in readme
+    assert "--checkpoint-metric" in readme
+    assert "`return` by default, or `distance` with `--checkpoint-metric distance`" in readme
