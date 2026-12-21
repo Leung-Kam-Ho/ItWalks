@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import torch
 import typer
@@ -58,6 +59,11 @@ def train_cmd(
     seed: int = typer.Option(42, help="Random seed."),
     device: str = typer.Option("cpu", help="PyTorch device ('cpu', 'mps', or 'cuda')."),
     checkpoint_dir: str = typer.Option("checkpoints", help="Where to save .pt checkpoints."),
+    checkpoint_metric: Literal["return", "distance"] = typer.Option(
+        "return",
+        "--checkpoint-metric",
+        help="Metric used to select best.pt ('return' or 'distance').",
+    ),
     resume: bool = typer.Option(
         False, "--resume", help="Continue fine-tuning from existing best.pt/latest.pt checkpoint."
     ),
@@ -77,6 +83,7 @@ def train_cmd(
         seed=seed,
         device=device,
         checkpoint_dir=checkpoint_dir,
+        checkpoint_metric=checkpoint_metric,
         resume=resume,
     )
     train_ppo(object_name, config=cfg)
