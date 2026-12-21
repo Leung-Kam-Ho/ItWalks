@@ -15,6 +15,7 @@ from itwalks.ppo import (
     RunningMeanStd,
     default_checkpoint_path,
     load_policy,
+    resolve_checkpoint_phase_clock_hz,
     select_policy_action,
 )
 from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
@@ -56,9 +57,10 @@ def run_race(
     model, slices = build_race_model(specs, lane_spacing=lane_spacing, chaotic=chaotic)
     data = mujoco.MjData(model)
 
-    # Load each racer's CleanRL PPO policy (and its trained obs_mode).
+    # Load each racer's CleanRL PPO policy (and its trained obs_mode & phase_clock_hz).
     policies: list[tuple[ActorCritic | None, RunningMeanStd | None]] = []
     policy_obs_modes: list[ObsMode] = []
+    policy_phase_clocks: list[tuple[float, float]] = []
     for spec in specs:
         ckpt = default_checkpoint_path(spec.name, checkpoint_dir)
         if ckpt.is_file():
@@ -67,9 +69,11 @@ def run_race(
             policy_obs_modes.append(
                 validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
             )
+            policy_phase_clocks.append(resolve_checkpoint_phase_clock_hz(ckpt_meta))
         elif allow_untrained:
             policies.append((None, None))
             policy_obs_modes.append(spec.obs_mode)
+            policy_phase_clocks.append(spec.phase_clock_hz)
         else:
             raise FileNotFoundError(
                 f"No trained checkpoint found for '{spec.name}' at {ckpt}. "
@@ -125,6 +129,7 @@ def run_race(
                         obj_slice,
                         prev_actions[idx],
                         obs_mode=policy_obs_modes[idx],
+                        phase_clock_hz=policy_phase_clocks[idx],
                     )
                     if agent is not None and rms is not None:
                         action = select_policy_action(agent, rms, obs, stochastic=stochastic)

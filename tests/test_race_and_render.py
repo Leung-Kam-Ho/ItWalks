@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import sys
+import types
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
 import mujoco
 import numpy as np
 import pytest
+import torch
+import yaml
 
+from itwalks.bench import benchmark_object
 from itwalks.env import ItWalksEnv
+from itwalks.ppo import PPOConfig, train_ppo
 from itwalks.race import run_race
 from itwalks.registry import get_object_spec
-from itwalks.render import draw_video_overlay
+from itwalks.render import draw_video_overlay, evaluate_interactive, render_object_video
 from itwalks.scene_builder import build_race_model, compute_object_observation
+from itwalks.urdf_loader import scaffold_urdf_object
 
 
 def test_race_model_matches_solo_observation_dimensions() -> None:
@@ -86,3 +94,168 @@ def test_race_respects_per_object_frame_skip(monkeypatch: pytest.MonkeyPatch) ->
     )
     assert len(results) == 2
     assert call_counts == [10, 4]
+
+
+def test_eval_render_race_and_bench_honor_checkpoint_phase_clock_hz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """eval, render, race, and bench load phase_clock_hz from checkpoints (defaulting legacy to (1.0, 2.5))."""
+    import itwalks.bench as bench_mod
+    import itwalks.race as race_mod
+    import itwalks.render as render_mod
+
+    objects_dir = tmp_path / "objects"
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="clock_laptop", objects_dir=objects_dir)
+    cfg_path = dest / "object.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["phase_clock_hz"] = [1.0, 2.0]
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+    monkeypatch.setenv("ITWALKS_OBJECTS_DIR", str(objects_dir))
+
+    # Train a checkpoint with custom phase_clock_hz = (1.0, 2.0), and make a legacy copy without the key.
+    ckpt_dir = tmp_path / "ckpts"
+    custom_ckpt = train_ppo(
+        "clock_laptop",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=21,
+            checkpoint_dir=str(ckpt_dir),
+        ),
+    )
+    legacy_ckpt = tmp_path / "legacy_best.pt"
+    legacy_state = torch.load(custom_ckpt, map_location="cpu", weights_only=False)
+    legacy_state.pop("phase_clock_hz", None)
+    torch.save(legacy_state, legacy_ckpt)
+
+    # Change object.yaml to [0.5, 3.0] so any code reading object.yaml instead of checkpoint fails loudly.
+    raw_cfg["phase_clock_hz"] = [0.5, 3.0]
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+    # 1. render_object_video uses checkpoint's phase_clock_hz (and (1.0, 2.5) for legacy).
+    render_clocks: list[tuple[float, float]] = []
+    real_env_cls = ItWalksEnv
+
+    def tracking_render_env(*args, **kwargs):
+        env = real_env_cls(*args, **kwargs)
+        render_clocks.append(env.phase_clock_hz)
+        return env
+
+    monkeypatch.setattr(render_mod, "ItWalksEnv", tracking_render_env)
+
+    class _DummyWriter:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def append_data(self, _frame):
+            pass
+
+    monkeypatch.setattr(render_mod.imageio, "get_writer", lambda *_a, **_kw: _DummyWriter())
+    render_object_video(
+        "clock_laptop",
+        output_path=tmp_path / "custom.mp4",
+        checkpoint_path=custom_ckpt,
+        steps=2,
+        width=64,
+        height=64,
+        show_overlay=False,
+    )
+    render_object_video(
+        "clock_laptop",
+        output_path=tmp_path / "legacy.mp4",
+        checkpoint_path=legacy_ckpt,
+        steps=2,
+        width=64,
+        height=64,
+        show_overlay=False,
+    )
+    assert render_clocks == [(1.0, 2.0), (1.0, 2.5)]
+
+    # 2. evaluate_interactive (eval) uses checkpoint's phase_clock_hz (and (1.0, 2.5) for legacy).
+    eval_clocks: list[tuple[float, float]] = []
+
+    def tracking_eval_env(*args, **kwargs):
+        env = real_env_cls(*args, **kwargs)
+        eval_clocks.append(env.phase_clock_hz)
+        return env
+
+    monkeypatch.setattr(render_mod, "ItWalksEnv", tracking_eval_env)
+    monkeypatch.setattr(render_mod, "_ensure_mjpython_on_macos", lambda: None)
+
+    class _DummyViewer:
+        def __init__(self) -> None:
+            self.cam = types.SimpleNamespace(distance=0.0, azimuth=0.0, elevation=0.0, lookat=np.zeros(3))
+
+        def is_running(self) -> bool:
+            return False
+
+        def sync(self) -> None:
+            pass
+
+    dummy_viewer_mod = types.ModuleType("mujoco.viewer")
+    dummy_viewer_mod.launch_passive = lambda *_a, **_kw: nullcontext(_DummyViewer())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mujoco.viewer", dummy_viewer_mod)
+    monkeypatch.setattr(mujoco, "viewer", dummy_viewer_mod, raising=False)
+
+    evaluate_interactive("clock_laptop", checkpoint_path=custom_ckpt, steps=2)
+    evaluate_interactive("clock_laptop", checkpoint_path=legacy_ckpt, steps=2)
+    assert eval_clocks == [(1.0, 2.0), (1.0, 2.5)]
+
+    # 3. benchmark_object (bench) uses checkpoint's phase_clock_hz (and (1.0, 2.5) for legacy).
+    bench_clocks: list[tuple[float, float]] = []
+
+    def tracking_bench_env(*args, **kwargs):
+        env = real_env_cls(*args, **kwargs)
+        bench_clocks.append(env.phase_clock_hz)
+        return env
+
+    monkeypatch.setattr(bench_mod, "ItWalksEnv", tracking_bench_env)
+    benchmark_object("clock_laptop", seeds=1, steps=2, checkpoint_path=custom_ckpt)
+    benchmark_object("clock_laptop", seeds=1, steps=2, checkpoint_path=legacy_ckpt)
+    assert bench_clocks == [(1.0, 2.0), (1.0, 2.5)]
+
+    # 4. run_race passes per-racer checkpoint phase_clock_hz (custom and legacy side-by-side).
+    legacy_obj_dest = scaffold_urdf_object(laptop_urdf, name="legacy_laptop", objects_dir=objects_dir)
+    legacy_obj_cfg = yaml.safe_load((legacy_obj_dest / "object.yaml").read_text(encoding="utf-8"))
+    legacy_obj_cfg["phase_clock_hz"] = [0.5, 3.0]
+    (legacy_obj_dest / "object.yaml").write_text(
+        yaml.safe_dump(legacy_obj_cfg, sort_keys=False), encoding="utf-8"
+    )
+    legacy_racer_ckpt = ckpt_dir / "legacy_laptop" / "best.pt"
+    legacy_racer_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(legacy_state, legacy_racer_ckpt)
+
+    seen_race_clocks: dict[str, set[tuple[float, float]]] = {"clock_laptop": set(), "legacy_laptop": set()}
+    real_compute_obs = race_mod.compute_object_observation
+
+    def spy_compute_obs(model, data, obj_slice, prev_action, obs_mode="imu", phase_clock_hz=None):
+        assert phase_clock_hz is not None
+        seen_race_clocks[obj_slice.spec.name].add(phase_clock_hz)
+        return real_compute_obs(
+            model,
+            data,
+            obj_slice,
+            prev_action,
+            obs_mode=obs_mode,
+            phase_clock_hz=phase_clock_hz,
+        )
+
+    monkeypatch.setattr(race_mod, "compute_object_observation", spy_compute_obs)
+    race_res = run_race(
+        ["clock_laptop", "legacy_laptop"],
+        output_path=None,
+        checkpoint_dir=ckpt_dir,
+        steps=3,
+    )
+    assert len(race_res) == 2 and all(r.trained for r in race_res)
+    assert seen_race_clocks["clock_laptop"] == {(1.0, 2.0)}
+    assert seen_race_clocks["legacy_laptop"] == {(1.0, 2.5)}

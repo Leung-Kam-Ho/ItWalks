@@ -6,6 +6,7 @@ transparent, self-contained, beginner-friendly, and free of external tracking AP
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,7 +19,14 @@ from torch import nn
 from torch.distributions.normal import Normal
 
 from itwalks.env import ItWalksEnv
-from itwalks.registry import ObjectSpec, ObsMode, get_object_spec, validate_obs_mode
+from itwalks.registry import (
+    DEFAULT_PHASE_CLOCK_HZ,
+    ObjectSpec,
+    ObsMode,
+    get_object_spec,
+    validate_obs_mode,
+    validate_phase_clock_hz,
+)
 
 # ---------------------------------------------------------------------------
 # Online Observation & Reward Normalization (stored cleanly in checkpoints)
@@ -259,13 +267,26 @@ def evaluate_policy_deterministic(
     )
 
 
-def _make_env_fn(object_name: str, seed: int, obs_mode: ObsMode | None = None):
+def _make_env_fn(
+    object_name: str,
+    seed: int,
+    obs_mode: ObsMode | None = None,
+    phase_clock_hz: tuple[float, float] | None = None,
+):
     def _thunk() -> ItWalksEnv:
-        env = ItWalksEnv(object_name, obs_mode=obs_mode)
+        env = ItWalksEnv(object_name, obs_mode=obs_mode, phase_clock_hz=phase_clock_hz)
         env.action_space.seed(seed)
         return env
 
     return _thunk
+
+
+def resolve_checkpoint_phase_clock_hz(ckpt_meta: dict[str, Any]) -> tuple[float, float]:
+    """Return a checkpoint's ``phase_clock_hz``, defaulting to ``(1.0, 2.5)`` for legacy checkpoints."""
+    raw = ckpt_meta.get("phase_clock_hz")
+    if raw is None:
+        return DEFAULT_PHASE_CLOCK_HZ
+    return validate_phase_clock_hz(raw)
 
 
 def save_checkpoint(
@@ -279,13 +300,18 @@ def save_checkpoint(
     mean_return: float,
     obs_mode: ObsMode = "imu",
     eval_deterministic: bool = False,
+    phase_clock_hz: tuple[float, float] | None = None,
 ) -> None:
+    resolved_phase_clock_hz = validate_phase_clock_hz(
+        spec.phase_clock_hz if phase_clock_hz is None else phase_clock_hz
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "object_name": spec.name,
             "obs_mode": obs_mode,
             "imu_body": spec.imu_body,
+            "phase_clock_hz": resolved_phase_clock_hz,
             "obs_dim": int(obs_rms.mean.shape[0]),
             "act_dim": int(agent.actor_logstd.shape[1]),
             "hidden_dim": config.hidden_dim,
@@ -440,6 +466,16 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                     f"does not match object spec imu_body={spec.imu_body!r}. "
                     "Run without --resume to train fresh."
                 )
+        ckpt_phase_clock_hz = resolve_checkpoint_phase_clock_hz(ckpt_meta)
+        if not all(
+            math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+            for a, b in zip(ckpt_phase_clock_hz, spec.phase_clock_hz, strict=True)
+        ):
+            raise ValueError(
+                f"Cannot resume from {ckpt_path}: checkpoint phase_clock_hz={ckpt_phase_clock_hz!r} "
+                f"does not match object spec phase_clock_hz={spec.phase_clock_hz!r}. "
+                "Run without --resume to train fresh."
+            )
         cfg.hidden_dim = int(ckpt_meta.get("hidden_dim", cfg.hidden_dim))
         metric_key = "mean_return" if cfg.checkpoint_metric == "return" else "mean_distance"
         ckpt_eval_seeds = ckpt_meta.get("config", {}).get("eval_seeds")
@@ -456,11 +492,17 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
             cfg.obs_mode if cfg.obs_mode is not None else spec.obs_mode
         )
     cfg.obs_mode = resolved_obs_mode
+    resolved_phase_clock_hz = validate_phase_clock_hz(spec.phase_clock_hz)
 
     # Parallel vectorized environments (Sync for 1 env, Async multiprocessing for >=2 envs).
     # Use SAME_STEP autoreset so done steps expose final_obs/final_info without dummy transitions.
     env_fns = [
-        _make_env_fn(spec.name, cfg.seed + i, obs_mode=resolved_obs_mode)
+        _make_env_fn(
+            spec.name,
+            cfg.seed + i,
+            obs_mode=resolved_obs_mode,
+            phase_clock_hz=resolved_phase_clock_hz,
+        )
         for i in range(cfg.num_envs)
     ]
     if cfg.num_envs == 1:
@@ -537,7 +579,11 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
 
     try:
         if cfg.eval_interval > 0:
-            eval_env = ItWalksEnv(spec, obs_mode=resolved_obs_mode)
+            eval_env = ItWalksEnv(
+                spec,
+                obs_mode=resolved_obs_mode,
+                phase_clock_hz=resolved_phase_clock_hz,
+            )
             if needs_resume_baseline_eval:
                 baseline_eval = evaluate_policy_deterministic(
                     agent,
@@ -731,6 +777,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                             iter_eval_res.mean_return,
                             obs_mode=resolved_obs_mode,
                             eval_deterministic=True,
+                            phase_clock_hz=resolved_phase_clock_hz,
                         )
             else:
                 current_metric = mean_ret if cfg.checkpoint_metric == "return" else mean_dist
@@ -752,6 +799,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                         mean_ret,
                         obs_mode=resolved_obs_mode,
                         eval_deterministic=False,
+                        phase_clock_hz=resolved_phase_clock_hz,
                     )
 
             if (
@@ -799,6 +847,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
             final_ret,
             obs_mode=resolved_obs_mode,
             eval_deterministic=final_eval_deterministic,
+            phase_clock_hz=resolved_phase_clock_hz,
         )
         if not best_path.is_file():
             save_checkpoint(
@@ -812,6 +861,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 final_ret,
                 obs_mode=resolved_obs_mode,
                 eval_deterministic=final_eval_deterministic,
+                phase_clock_hz=resolved_phase_clock_hz,
             )
     finally:
         if eval_env is not None:

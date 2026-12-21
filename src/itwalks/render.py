@@ -14,7 +14,12 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from itwalks.env import ItWalksEnv
-from itwalks.ppo import default_checkpoint_path, load_policy, select_policy_action
+from itwalks.ppo import (
+    default_checkpoint_path,
+    load_policy,
+    resolve_checkpoint_phase_clock_hz,
+    select_policy_action,
+)
 from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
 
 
@@ -169,6 +174,7 @@ def render_object_video(
     agent = None
     obs_rms = None
     obs_mode: ObsMode = spec.obs_mode
+    phase_clock_hz = spec.phase_clock_hz
     if not random_policy:
         ckpt_path = (
             Path(checkpoint_path)
@@ -182,6 +188,7 @@ def render_object_video(
             )
         agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
         obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
+        phase_clock_hz = resolve_checkpoint_phase_clock_hz(ckpt_meta)
 
     env = ItWalksEnv(
         spec,
@@ -189,6 +196,7 @@ def render_object_video(
         render_width=width,
         render_height=height,
         obs_mode=obs_mode,
+        phase_clock_hz=phase_clock_hz,
     )
     env.max_steps = max(env.max_steps, steps)
     obs, info = env.reset(seed=seed)
@@ -279,6 +287,7 @@ def evaluate_interactive(
     agent = None
     obs_rms = None
     obs_mode: ObsMode = spec.obs_mode
+    phase_clock_hz = spec.phase_clock_hz
     if not random_policy:
         ckpt_path = (
             Path(checkpoint_path)
@@ -292,8 +301,9 @@ def evaluate_interactive(
             )
         agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
         obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
+        phase_clock_hz = resolve_checkpoint_phase_clock_hz(ckpt_meta)
 
-    env = ItWalksEnv(spec, obs_mode=obs_mode)
+    env = ItWalksEnv(spec, obs_mode=obs_mode, phase_clock_hz=phase_clock_hz)
     obs, _ = env.reset(seed=seed)
 
     try:

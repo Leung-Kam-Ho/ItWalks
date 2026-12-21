@@ -8,7 +8,13 @@ import gymnasium as gym
 import mujoco
 import numpy as np
 
-from itwalks.registry import ObjectSpec, ObsMode, get_object_spec, validate_obs_mode
+from itwalks.registry import (
+    ObjectSpec,
+    ObsMode,
+    get_object_spec,
+    validate_obs_mode,
+    validate_phase_clock_hz,
+)
 from itwalks.rewards import RewardContext, evaluate_reward, load_reward_fn
 from itwalks.scene_builder import (
     build_single_object_model,
@@ -37,6 +43,7 @@ class ItWalksEnv(gym.Env):
         render_width: int = 1280,
         render_height: int = 720,
         obs_mode: ObsMode | None = None,
+        phase_clock_hz: tuple[float, float] | None = None,
     ) -> None:
         super().__init__()
         self.spec_obj: ObjectSpec = (
@@ -44,6 +51,9 @@ class ItWalksEnv(gym.Env):
         )
         self.obs_mode: ObsMode = validate_obs_mode(
             obs_mode if obs_mode is not None else self.spec_obj.obs_mode
+        )
+        self.phase_clock_hz: tuple[float, float] = validate_phase_clock_hz(
+            phase_clock_hz if phase_clock_hz is not None else self.spec_obj.phase_clock_hz
         )
         self.render_mode = render_mode
         self.render_width = render_width
@@ -118,6 +128,7 @@ class ItWalksEnv(gym.Env):
             self.obj_slice,
             self.prev_action,
             obs_mode=self.obs_mode,
+            phase_clock_hz=self.phase_clock_hz,
         )
 
     def _root_pos(self) -> np.ndarray:

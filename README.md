@@ -249,6 +249,9 @@ Export a trained `.pt` checkpoint into a standalone deployment directory (`polic
 **Virtual IMU placement (`imu_body`, optional in `object.yaml`):**
 By default, `gravity_local` and `ang_vel_local` are computed in the object's root body frame. When a URDF's kinematic root link is not where the physical 6-axis IMU is mounted, set `imu_body` in `object.yaml` to the target link name (e.g. `imu_body: chest_1` or `imu_body: pelvis_1`). The configured link is saved in checkpoints and exported to `policy.json`, `policy.h` (`ITWALKS_IMU_BODY`), and the export `README.md`.
 
+**Phase clock frequencies (`phase_clock_hz`, optional in `object.yaml`):**
+By default, the 4-dim `phase_clock` uses `[1.0, 2.5]` Hz (`sin`/`cos` of each frequency). Set `phase_clock_hz: [1.0, 2.0]` (or any 2 positive frequencies in Hz) in `object.yaml` for clean integer harmonics on periodic gaits. The configured frequencies are persisted in `.pt` checkpoints, validated on `--resume`, loaded automatically in `eval`/`render`/`race`/`bench`/`export`, and emitted to `policy.json`, `policy.h` (`ITWALKS_PHASE_CLOCK_HZ_0`/`1`), `policy.py`, `policy_torch.py`, and `policy.pt`.
+
 **Example C99 / MCU loop (`imu`):**
 ```c
 #include "policy.h"
