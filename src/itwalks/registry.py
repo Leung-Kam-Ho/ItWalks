@@ -62,6 +62,7 @@ class ObjectSpec:
     ctrl_cost_weight: float = 0.001
     action_rate_cost_weight: float = 0.08
     lateral_cost_weight: float = 0.05
+    upright_reward_weight: float = 0.25
     camera_distance: float = 2.6
     camera_elevation: float = -22.0
 
@@ -167,6 +168,7 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         ctrl_cost_weight=float(data.get("ctrl_cost_weight", 0.001)),
         action_rate_cost_weight=float(data.get("action_rate_cost_weight", 0.08)),
         lateral_cost_weight=float(data.get("lateral_cost_weight", 0.05)),
+        upright_reward_weight=float(data.get("upright_reward_weight", 0.25)),
         camera_distance=float(data.get("camera_distance", 2.6)),
         camera_elevation=float(data.get("camera_elevation", -22.0)),
     )

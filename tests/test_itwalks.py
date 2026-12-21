@@ -1603,6 +1603,37 @@ def test_default_reward_penalizes_action_rate_jitter(tmp_path: Path) -> None:
         assert not term_s and not term_j
         # Same action magnitude & velocity, but |delta|=1.0 incurs action_rate_cost_weight * 1.0^2 = 0.1.
         assert rew_smooth - rew_jitter == pytest.approx(0.1, abs=1e-6)
+
+        # Default upright_reward_weight rewards staying upright (+1) over sideways (0) or inverted (-1).
+        assert get_object_spec("laptop").upright_reward_weight == pytest.approx(0.25)
+        rew_upright, _ = default_reward(
+            RewardContext(
+                action=np.array([0.0], dtype=np.float32),
+                prev_action=np.array([0.0], dtype=np.float32),
+                **{**base_kwargs, "upright": 1.0},
+            )
+        )
+        rew_sideways, _ = default_reward(
+            RewardContext(
+                action=np.array([0.0], dtype=np.float32),
+                prev_action=np.array([0.0], dtype=np.float32),
+                **{**base_kwargs, "upright": 0.0},
+            )
+        )
+        rew_inverted, _ = default_reward(
+            RewardContext(
+                action=np.array([0.0], dtype=np.float32),
+                prev_action=np.array([0.0], dtype=np.float32),
+                **{**base_kwargs, "upright": -1.0},
+            )
+        )
+        assert rew_upright - rew_sideways == pytest.approx(spec.upright_reward_weight, abs=1e-6)
+        assert rew_sideways - rew_inverted == pytest.approx(spec.upright_reward_weight, abs=1e-6)
+
+        # Custom upright_reward_weight in object.yaml overrides the default (including 0.0 to disable).
+        cfg["upright_reward_weight"] = 0.4
+        (dest / "object.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+        assert get_object_spec("smooth_laptop", objects_dir=tmp_path).upright_reward_weight == pytest.approx(0.4)
     finally:
         env.close()
 
