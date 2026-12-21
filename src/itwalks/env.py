@@ -14,6 +14,7 @@ from itwalks.scene_builder import (
     build_single_object_model,
     compute_object_observation,
     map_normalized_action,
+    set_neutral_actuator_ctrl,
 )
 
 
@@ -62,6 +63,25 @@ class ItWalksEnv(gym.Env):
             [np.cos(yaw_rad), -np.sin(yaw_rad), 0.0], dtype=np.float64
         )
 
+        # Precompute internal joint limits aligned with obj_slice.joint_qpos_adrs for reset clamping.
+        qpos_adr_to_jid = {
+            int(self.model.jnt_qposadr[jid]): jid
+            for jid in range(self.model.njnt)
+            if int(self.model.jnt_type[jid])
+            in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
+        }
+        self._joint_limited = np.zeros(len(self.obj_slice.joint_qpos_adrs), dtype=bool)
+        self._joint_low = np.full(len(self.obj_slice.joint_qpos_adrs), -np.inf, dtype=np.float64)
+        self._joint_high = np.full(len(self.obj_slice.joint_qpos_adrs), np.inf, dtype=np.float64)
+        for idx, qadr in enumerate(self.obj_slice.joint_qpos_adrs):
+            jid = qpos_adr_to_jid.get(int(qadr))
+            if jid is not None and bool(self.model.jnt_limited[jid]):
+                lo, hi = float(self.model.jnt_range[jid, 0]), float(self.model.jnt_range[jid, 1])
+                if lo <= hi:
+                    self._joint_limited[idx] = True
+                    self._joint_low[idx] = lo
+                    self._joint_high[idx] = hi
+
         # Compute exact observation dimension via a dummy forward pass.
         mujoco.mj_resetData(self.model, self.data)
         mujoco.mj_forward(self.model, self.data)
@@ -100,12 +120,29 @@ class ItWalksEnv(gym.Env):
         super().reset(seed=seed)
         mujoco.mj_resetData(self.model, self.data)
 
-        # Small random perturbation to internal joints & root yaw for generalization.
+        # Small random perturbation to internal joints (clamped to limits) & root yaw.
         if len(self.obj_slice.joint_qpos_adrs) > 0:
             noise = self.np_random.uniform(-0.02, 0.02, size=len(self.obj_slice.joint_qpos_adrs))
-            self.data.qpos[self.obj_slice.joint_qpos_adrs] += noise
+            q = self.data.qpos[self.obj_slice.joint_qpos_adrs] + noise
+            if np.any(self._joint_limited):
+                q = np.where(
+                    self._joint_limited,
+                    np.clip(q, self._joint_low, self._joint_high),
+                    q,
+                )
+            self.data.qpos[self.obj_slice.joint_qpos_adrs] = q
 
-        # Settle briefly on the floor before starting episode tracking.
+        yaw_noise = float(self.np_random.uniform(-0.05, 0.05))
+        half_yaw = 0.5 * yaw_noise
+        yaw_quat = np.array([np.cos(half_yaw), 0.0, 0.0, np.sin(half_yaw)], dtype=np.float64)
+        root_quat_slice = slice(self.obj_slice.root_qpos_adr + 3, self.obj_slice.root_qpos_adr + 7)
+        base_quat = self.data.qpos[root_quat_slice].copy()
+        perturbed_quat = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mulQuat(perturbed_quat, yaw_quat, base_quat)
+        self.data.qpos[root_quat_slice] = perturbed_quat
+
+        # Hold neutral/initial poses on position actuators while settling briefly on the floor.
+        set_neutral_actuator_ctrl(self.model, self.data, self.obj_slice)
         mujoco.mj_forward(self.model, self.data)
         for _ in range(10):
             mujoco.mj_step(self.model, self.data)

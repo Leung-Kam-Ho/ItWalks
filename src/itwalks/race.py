@@ -22,6 +22,7 @@ from itwalks.scene_builder import (
     build_race_model,
     compute_object_observation,
     map_normalized_action,
+    set_neutral_actuator_ctrl,
 )
 
 
@@ -69,8 +70,10 @@ def run_race(
                 f"Run `itwalks train {spec.name}` first, or pass `--allow-untrained` for a physics preview."
             )
 
-    # Reset and let objects settle briefly on the starting line.
+    # Reset and let objects settle briefly on the starting line with neutral position targets.
     mujoco.mj_resetData(model, data)
+    for obj_slice in slices:
+        set_neutral_actuator_ctrl(model, data, obj_slice)
     mujoco.mj_forward(model, data)
     for _ in range(10):
         mujoco.mj_step(model, data)
@@ -78,9 +81,13 @@ def run_race(
     start_xs = [float(data.subtree_com[s.root_body_id][0]) for s in slices]
     prev_actions = [np.zeros(len(s.actuator_ids), dtype=np.float32) for s in slices]
 
-    # Use consistent control step across racers (5 substeps = 50 Hz at dt=0.004).
-    frame_skip = 5
-    dt_ctrl = float(model.opt.timestep) * frame_skip
+    # Honor each object's configured spec.frame_skip while stepping the shared physics arena.
+    racer_frame_skips = [max(1, int(s.spec.frame_skip)) for s in slices]
+    unique_skips = set(racer_frame_skips)
+    if len(unique_skips) == 1:
+        tick_substeps = next(iter(unique_skips))
+    else:
+        tick_substeps = max(1, round(1.0 / (fps * float(model.opt.timestep))))
 
     renderer: mujoco.Renderer | None = None
     writer = None
@@ -98,21 +105,25 @@ def run_race(
         writer = imageio.get_writer(out, fps=fps, codec="libx264", quality=8)
 
     try:
-        for step in range(steps):
-            for idx, (obj_slice, (agent, rms)) in enumerate(zip(slices, policies)):
-                obs = compute_object_observation(model, data, obj_slice, prev_actions[idx])
-                if agent is not None and rms is not None:
-                    action = select_policy_action(agent, rms, obs, stochastic=stochastic)
-                else:
-                    t = step * dt_ctrl
-                    phases = np.arange(len(obj_slice.actuator_ids), dtype=np.float32) * 1.2 + idx
-                    action = np.sin(4.2 * t + phases).astype(np.float32)
+        substep_idx = 0
+        for _step in range(steps):
+            for _ in range(tick_substeps):
+                for idx, (obj_slice, (agent, rms)) in enumerate(zip(slices, policies)):
+                    if substep_idx % racer_frame_skips[idx] != 0:
+                        continue
+                    obs = compute_object_observation(model, data, obj_slice, prev_actions[idx])
+                    if agent is not None and rms is not None:
+                        action = select_policy_action(agent, rms, obs, stochastic=stochastic)
+                    else:
+                        t = float(data.time)
+                        phases = np.arange(len(obj_slice.actuator_ids), dtype=np.float32) * 1.2 + idx
+                        action = np.sin(4.2 * t + phases).astype(np.float32)
 
-                prev_actions[idx] = action.astype(np.float32)
-                data.ctrl[obj_slice.actuator_ids] = map_normalized_action(obj_slice, action)
+                    prev_actions[idx] = action.astype(np.float32)
+                    data.ctrl[obj_slice.actuator_ids] = map_normalized_action(obj_slice, action)
 
-            for _ in range(frame_skip):
                 mujoco.mj_step(model, data)
+                substep_idx += 1
 
             if renderer is not None and writer is not None:
                 xs = np.array(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import replace
 from pathlib import Path
 
 import mujoco
@@ -12,8 +13,9 @@ import torch
 import yaml
 
 from itwalks.env import ItWalksEnv
-from itwalks.ppo import PPOConfig, load_policy, train_ppo
-from itwalks.registry import get_object_spec, list_objects
+from itwalks.ppo import PPOConfig, _compute_gae, load_policy, train_ppo
+from itwalks.race import run_race
+from itwalks.registry import ActuatorConfig, ObjectSpec, get_object_spec, list_objects
 from itwalks.render import draw_video_overlay
 from itwalks.scene_builder import build_race_model, compute_object_observation
 from itwalks.urdf_loader import load_object_mjspec, scaffold_urdf_object
@@ -24,6 +26,7 @@ ALL_OBJECT_NAMES = [
     "filing_cabinet",
     "laptop",
     "office_chair",
+    "poppy",
     "stapler",
     "random_blob_4",
 ]
@@ -31,7 +34,15 @@ ALL_OBJECT_NAMES = [
 
 def test_registry_discovers_builtin_objects() -> None:
     names = {spec.name for spec in list_objects()}
-    expected = {"3d_printer", "desk_lamp", "filing_cabinet", "laptop", "office_chair", "stapler"}
+    expected = {
+        "3d_printer",
+        "desk_lamp",
+        "filing_cabinet",
+        "laptop",
+        "office_chair",
+        "poppy",
+        "stapler",
+    }
     assert expected.issubset(names)
 
 
@@ -565,3 +576,252 @@ def test_video_overlay_preserves_shape() -> None:
     )
     assert out.shape == frame.shape
     assert out.dtype == np.uint8
+
+
+def test_gae_bootstraps_timeout_truncation_without_leaking_across_episodes() -> None:
+    """Timeout truncations bootstrap V(final_obs) while still resetting GAE recursion."""
+    gamma = 0.99
+    gae_lambda = 0.95
+    # 3 steps, 2 envs:
+    # - env 0: truncated at step 1 (done at step 2 = 1.0) with final_obs value = 10.0
+    # - env 1: truly terminated at step 1 (done at step 2 = 1.0) with bootstrap = 0.0
+    rewards = torch.tensor([[1.0, 1.0], [1.0, 1.0], [5.0, 5.0]], dtype=torch.float32)
+    values = torch.tensor([[2.0, 2.0], [3.0, 3.0], [4.0, 4.0]], dtype=torch.float32)
+    dones = torch.tensor([[0.0, 0.0], [0.0, 0.0], [1.0, 1.0]], dtype=torch.float32)
+    bootstraps = torch.tensor([[0.0, 0.0], [10.0, 0.0], [0.0, 0.0]], dtype=torch.float32)
+    next_value = torch.tensor([6.0, 6.0], dtype=torch.float32)
+    next_done = torch.tensor([0.0, 0.0], dtype=torch.float32)
+
+    advantages, returns = _compute_gae(
+        rewards=rewards,
+        values=values,
+        dones=dones,
+        bootstraps=bootstraps,
+        next_value=next_value,
+        next_done=next_done,
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+    )
+
+    # Step 1 (episode boundary): env 0 bootstraps gamma * 10.0; env 1 gets 0 bootstrap.
+    # Neither env leaks step 2's advantage backward across the episode boundary.
+    expected_adv1_trunc = 1.0 + gamma * 10.0 - 3.0
+    expected_adv1_term = 1.0 - 3.0
+    assert float(advantages[1, 0]) == pytest.approx(expected_adv1_trunc, rel=1e-5)
+    assert float(advantages[1, 1]) == pytest.approx(expected_adv1_term, rel=1e-5)
+    assert float(returns[1, 0]) == pytest.approx(1.0 + gamma * 10.0, rel=1e-5)
+    assert float(returns[1, 1]) == pytest.approx(1.0, rel=1e-5)
+
+    # Step 0 propagates step 1's advantage with gamma * gae_lambda.
+    expected_adv0_trunc = (1.0 + gamma * 3.0 - 2.0) + gamma * gae_lambda * expected_adv1_trunc
+    expected_adv0_term = (1.0 + gamma * 3.0 - 2.0) + gamma * gae_lambda * expected_adv1_term
+    assert float(advantages[0, 0]) == pytest.approx(expected_adv0_trunc, rel=1e-5)
+    assert float(advantages[0, 1]) == pytest.approx(expected_adv0_term, rel=1e-5)
+
+
+def test_ppo_checkpoint_metric_and_async_same_step_autoreset(tmp_path: Path) -> None:
+    """PPO supports configurable checkpoint_metric and AsyncVectorEnv SAME_STEP autoreset."""
+    for metric in ("return", "distance"):
+        ckpt_dir = tmp_path / metric
+        cfg = PPOConfig(
+            total_timesteps=256,
+            num_envs=2,
+            num_steps=64,
+            num_minibatches=4,
+            update_epochs=1,
+            hidden_dim=32,
+            seed=11,
+            checkpoint_dir=str(ckpt_dir),
+            checkpoint_metric=metric,  # type: ignore[arg-type]
+        )
+        best_path = train_ppo("laptop", config=cfg)
+        assert best_path.is_file()
+        _, _, meta = load_policy(best_path)
+        assert meta["config"]["checkpoint_metric"] == metric
+
+    with pytest.raises(ValueError, match="Unsupported checkpoint_metric"):
+        train_ppo(
+            "laptop",
+            config=PPOConfig(
+                total_timesteps=16,
+                num_envs=1,
+                num_steps=16,
+                checkpoint_dir=str(tmp_path / "bad"),
+                checkpoint_metric="bogus",  # type: ignore[arg-type]
+            ),
+        )
+
+
+def test_reset_clamps_joint_limits_perturbs_yaw_and_holds_asymmetric_ctrl() -> None:
+    """reset() clamps perturbed joints to limits, perturbs root yaw, and holds asymmetric ctrl."""
+    # Asymmetric joint whose neutral qpos0=1.0 sits inside [0.8, 1.2], far from 0.0,
+    # plus a boundary-limited joint starting right at its lower limit 0.0.
+    mjcf = """<mujoco model="asym_arm">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.1">
+      <geom type="box" size="0.2 0.2 0.1" mass="5.0"/>
+      <body name="arm" pos="0 0 0.12">
+        <joint name="shoulder" type="hinge" axis="0 1 0" limited="true" range="0.8 1.2" ref="1.0"/>
+        <geom type="box" pos="0.15 0 0" size="0.15 0.02 0.02" mass="0.2"/>
+        <body name="tip" pos="0.30 0 0">
+          <joint name="wrist" type="hinge" axis="0 1 0" limited="true" range="0.0 0.5" ref="0.0"/>
+          <geom type="box" pos="0.05 0 0" size="0.05 0.015 0.015" mass="0.05"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>"""
+    spec = ObjectSpec(
+        name="asym_arm",
+        display_name="Asym Arm",
+        caption="test",
+        format="mjcf",
+        model_xml=mjcf,
+        spawn_z=0.11,
+        actuators=[
+            ActuatorConfig(
+                joint="shoulder",
+                type="position",
+                kp=80.0,
+                kv=4.0,
+                forcerange=(-40.0, 40.0),
+                ctrlrange=(0.8, 1.2),
+            ),
+            ActuatorConfig(
+                joint="wrist",
+                type="position",
+                kp=40.0,
+                kv=2.0,
+                forcerange=(-20.0, 20.0),
+                ctrlrange=(0.0, 0.5),
+            ),
+        ],
+    )
+    env = ItWalksEnv(spec)
+    try:
+        yaws: list[float] = []
+        for seed in range(12):
+            env.reset(seed=seed)
+            q_shoulder = float(env.data.qpos[env.obj_slice.joint_qpos_adrs[0]])
+            q_wrist = float(env.data.qpos[env.obj_slice.joint_qpos_adrs[1]])
+            # Clamped inside limits and held near 1.0 (not pulled toward 0.0 during settling).
+            assert 0.8 <= q_shoulder <= 1.2
+            assert 0.9 <= q_shoulder <= 1.1
+            assert 0.8 <= float(env.data.ctrl[env.obj_slice.actuator_ids[0]]) <= 1.2
+            # Boundary joint starting at 0.0 must not have a negative settling target.
+            assert 0.0 <= float(env.data.ctrl[env.obj_slice.actuator_ids[1]]) <= 0.5
+            assert q_wrist >= -1e-2
+
+            quat = env.data.qpos[env.obj_slice.root_qpos_adr + 3 : env.obj_slice.root_qpos_adr + 7]
+            yaw = float(2.0 * np.arctan2(quat[3], quat[0]))
+            yaws.append(yaw)
+            assert abs(yaw) <= 0.08
+        # Different seeds should produce distinct root yaw perturbations.
+        assert max(yaws) - min(yaws) > 1e-3
+    finally:
+        env.close()
+
+
+def test_observation_is_yaw_and_lateral_position_invariant() -> None:
+    """Rotating root pose & velocities around world Z and shifting XY leaves obs unchanged."""
+    env = ItWalksEnv("laptop")
+    try:
+        env.reset(seed=0)
+        qpos_adr = env.obj_slice.root_qpos_adr
+        qvel_adr = env.obj_slice.root_qvel_adr
+
+        # Give non-zero linear & angular velocity and an arbitrary action.
+        env.data.qvel[qvel_adr : qvel_adr + 6] = [0.6, -0.2, 0.1, 0.05, -0.1, 0.3]
+        mujoco.mj_forward(env.model, env.data)
+        prev_action = np.array([0.25], dtype=np.float32)
+        obs_base = compute_object_observation(env.model, env.data, env.obj_slice, prev_action)
+
+        # Rotate root quaternion and world velocities by +73 deg around world Z, and shift X/Y.
+        yaw = np.deg2rad(73.0)
+        c, s = np.cos(yaw), np.sin(yaw)
+        rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        yaw_quat = np.array([np.cos(0.5 * yaw), 0.0, 0.0, np.sin(0.5 * yaw)], dtype=np.float64)
+
+        env.data.qpos[qpos_adr] += 3.5
+        env.data.qpos[qpos_adr + 1] -= 2.2
+        rotated_quat = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mulQuat(rotated_quat, yaw_quat, env.data.qpos[qpos_adr + 3 : qpos_adr + 7])
+        env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = rotated_quat
+        env.data.qvel[qvel_adr : qvel_adr + 3] = rz @ env.data.qvel[qvel_adr : qvel_adr + 3]
+        env.data.qvel[qvel_adr + 3 : qvel_adr + 6] = rz @ env.data.qvel[qvel_adr + 3 : qvel_adr + 6]
+        mujoco.mj_forward(env.model, env.data)
+
+        obs_rotated = compute_object_observation(env.model, env.data, env.obj_slice, prev_action)
+        assert np.allclose(obs_base, obs_rotated, atol=1e-5)
+    finally:
+        env.close()
+
+
+def test_race_respects_per_object_frame_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_race queries each racer's policy at its own spec.frame_skip cadence."""
+    base_laptop = get_object_spec("laptop")
+    fast_spec = replace(base_laptop, name="fast_laptop", frame_skip=2)
+    slow_spec = replace(base_laptop, name="slow_laptop", frame_skip=5)
+    spec_map = {"fast_laptop": fast_spec, "slow_laptop": slow_spec}
+
+    monkeypatch.setattr("itwalks.race.get_object_spec", lambda name: spec_map[name])
+
+    call_counts = [0, 0]
+    sentinel_agents = [object(), object()]
+
+    def fake_load_policy(ckpt_path: Path, device: str = "cpu"):
+        idx = 0 if "fast_laptop" in str(ckpt_path) else 1
+        return sentinel_agents[idx], object(), {}
+
+    def fake_select_action(agent, rms, obs, stochastic: bool = False):
+        idx = 0 if agent is sentinel_agents[0] else 1
+        call_counts[idx] += 1
+        return np.zeros(1, dtype=np.float32)
+
+    monkeypatch.setattr("itwalks.race.load_policy", fake_load_policy)
+    monkeypatch.setattr("itwalks.race.select_policy_action", fake_select_action)
+    monkeypatch.setattr(Path, "is_file", lambda self: True)
+
+    # 4 steps * tick_substeps(=5 at 50 fps, dt=0.004) = 20 total substeps (0..19):
+    # - fast_laptop (frame_skip=2) acts on 0,2,4,...,18 -> 10 calls
+    # - slow_laptop (frame_skip=5) acts on 0,5,10,15 -> 4 calls
+    results = run_race(
+        ["fast_laptop", "slow_laptop"],
+        output_path=None,
+        steps=4,
+        fps=50,
+    )
+    assert len(results) == 2
+    assert call_counts == [10, 4]
+
+
+def test_poppy_reward_upper_body_cost_independent_of_actuator_order() -> None:
+    """Poppy's upper-body action penalty resolves joints by name rather than action[:15]."""
+    spec_normal = get_object_spec("poppy")
+    spec_reversed = replace(spec_normal, actuators=list(reversed(spec_normal.actuators)))
+
+    env_normal = ItWalksEnv(spec_normal)
+    env_reversed = ItWalksEnv(spec_reversed)
+    try:
+        env_normal.reset(seed=0)
+        env_reversed.reset(seed=0)
+        # Synchronize exact MuJoCo state between both envs.
+        env_reversed.data.qpos[:] = env_normal.data.qpos
+        env_reversed.data.qvel[:] = env_normal.data.qvel
+        mujoco.mj_forward(env_reversed.model, env_reversed.data)
+        env_reversed.prev_pos = env_normal.prev_pos.copy()
+        env_reversed.start_x = env_normal.start_x
+
+        # Non-zero action only on leg joints (Revolute_16..25) vs upper body (Revolute_1..15).
+        rng = np.random.default_rng(123)
+        action_normal = rng.uniform(-0.5, 0.5, size=env_normal.act_dim).astype(np.float32)
+        action_reversed = action_normal[::-1].copy()
+
+        _, rew_normal, term_normal, _, _ = env_normal.step(action_normal)
+        _, rew_reversed, term_reversed, _, _ = env_reversed.step(action_reversed)
+        assert term_normal == term_reversed
+        assert rew_normal == pytest.approx(rew_reversed, rel=1e-5, abs=1e-5)
+    finally:
+        env_normal.close()
+        env_reversed.close()

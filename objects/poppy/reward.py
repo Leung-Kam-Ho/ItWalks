@@ -19,27 +19,52 @@ MIN_HEADING = 0.50         # cos(60 deg) max yaw deviation from +X
 FOOT_CONTACT_Z = 0.045     # foot geom center z when planted (~0.025 m at rest)
 MAX_FOOT_LIFT_Z = 0.14     # discourage extreme karate-kick foot height
 
-# Per-model cached MuJoCo IDs (keyed by id(model), safe across AsyncVectorEnv workers).
-_ID_CACHE: dict[int, tuple[int, int, int, int]] = {}
+# Head, chest roll, arms, and spine/abdomen joints (legs are Revolute_16..25).
+UPPER_BODY_JOINTS = frozenset(f"Revolute_{i}" for i in range(1, 16))
+
+# Per-model cached MuJoCo IDs & upper-body actuator indices (safe across AsyncVectorEnv workers).
+_ID_CACHE: dict[
+    tuple[int, str, tuple[int, ...]], tuple[int, int, int, int, np.ndarray]
+] = {}
 
 
-def _get_ids(model: mujoco.MjModel) -> tuple[int, int, int, int]:
-    key = id(model)
+def _get_ids(
+    model: mujoco.MjModel, prefix: str, actuator_ids: np.ndarray
+) -> tuple[int, int, int, int, np.ndarray]:
+    act_jids = tuple(int(model.actuator_trnid[int(aid), 0]) for aid in actuator_ids)
+    key = (id(model), prefix, act_jids)
     cached = _ID_CACHE.get(key)
     if cached is not None:
         return cached
-    pelvis_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "obj_pelvis_1")
-    chest_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "obj_chest_1")
-    rf_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "obj_simple_foot_right_1_collision")
-    lf_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "obj_simple_foot_left_1_collision")
-    ids = (pelvis_bid, chest_bid, rf_gid, lf_gid)
+    pelvis_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{prefix}pelvis_1")
+    chest_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{prefix}chest_1")
+    rf_gid = mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, f"{prefix}simple_foot_right_1_collision"
+    )
+    lf_gid = mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, f"{prefix}simple_foot_left_1_collision"
+    )
+    upper_body_indices = []
+    for action_idx, jid in enumerate(act_jids):
+        jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid) or ""
+        if jname.removeprefix(prefix) in UPPER_BODY_JOINTS:
+            upper_body_indices.append(action_idx)
+    ids = (
+        pelvis_bid,
+        chest_bid,
+        rf_gid,
+        lf_gid,
+        np.asarray(upper_body_indices, dtype=np.int32),
+    )
     _ID_CACHE[key] = ids
     return ids
 
 
 def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     """Compute smooth, upright bipedal walking reward and fall termination for Poppy."""
-    pelvis_bid, chest_bid, rf_gid, lf_gid = _get_ids(ctx.model)
+    pelvis_bid, chest_bid, rf_gid, lf_gid, upper_body_indices = _get_ids(
+        ctx.model, ctx.obj_slice.prefix, ctx.obj_slice.actuator_ids
+    )
 
     # Measure true torso/pelvis uprightness & heading (+X) rather than head_1.
     # At spawn_yaw=90 deg: pelvis local +X is world +Z, local +Y is world +X;
@@ -94,8 +119,8 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     action_rate_cost = 0.08 * float(np.sum(np.square(action_delta)))
     ctrl_cost = 0.015 * float(np.sum(np.square(ctx.action)))
     joint_vel_cost = 0.002 * float(np.sum(np.square(ctx.joint_vel)))
-    # Actuators 0..14 are head, arms, and spine; 15..24 are the two legs.
-    upper_body_cost = 0.025 * float(np.sum(np.square(ctx.action[:15])))
+    # Penalize upper-body actuators resolved by joint name (independent of YAML ordering).
+    upper_body_cost = 0.025 * float(np.sum(np.square(ctx.action[upper_body_indices])))
     lateral_cost = 0.25 * abs(float(ctx.pos[1]))
 
     reward = float(

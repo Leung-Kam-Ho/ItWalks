@@ -253,23 +253,46 @@ def build_race_model(
     return model, slices
 
 
+def set_neutral_actuator_ctrl(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    obj_slice: ObjectSlice,
+) -> None:
+    """Set actuator controls to hold current joint poses for position actuators (0 otherwise)."""
+    for aid in obj_slice.actuator_ids:
+        is_joint_position = (
+            int(model.actuator_trntype[aid]) == int(mujoco.mjtTrn.mjTRN_JOINT)
+            and int(model.actuator_biastype[aid]) == int(mujoco.mjtBias.mjBIAS_AFFINE)
+            and float(model.actuator_biasprm[aid, 1]) != 0.0
+        )
+        if is_joint_position:
+            jid = int(model.actuator_trnid[aid, 0])
+            target = float(data.qpos[int(model.jnt_qposadr[jid])])
+            if model.actuator_ctrllimited[aid]:
+                lo = float(model.actuator_ctrlrange[aid, 0])
+                hi = float(model.actuator_ctrlrange[aid, 1])
+                target = float(np.clip(target, lo, hi))
+            data.ctrl[aid] = target
+        else:
+            data.ctrl[aid] = 0.0
+
+
 def compute_object_observation(
     model: mujoco.MjModel,
     data: mujoco.MjData,
     obj_slice: ObjectSlice,
     prev_action: np.ndarray,
 ) -> np.ndarray:
-    """Compute the standardized RL observation vector for an object (solo or in a race)."""
+    """Compute the standardized yaw-invariant RL observation vector for an object."""
     qpos_root = data.qpos[obj_slice.root_qpos_adr : obj_slice.root_qpos_adr + 7]
     qvel_root = data.qvel[obj_slice.root_qvel_adr : obj_slice.root_qvel_adr + 6]
 
-    # Root CoM height (z) + local lateral offset (y - lane_y), orientation quaternion, root velocities.
+    # Root CoM height (z) and body-frame orientation/velocity cues (yaw-invariant).
     com = data.subtree_com[obj_slice.root_body_id]
-    local_y = float(com[1]) - obj_slice.lane_y
     z = float(com[2])
     quat = qpos_root[3:7]
 
-    # Projected gravity vector in root frame (helps policy know which way is up/down when flipped).
+    # Projected gravity vector in root frame (encodes roll/pitch without world yaw).
     mat = np.zeros(9, dtype=np.float64)
     mujoco.mju_quat2Mat(mat, quat)
     rot = mat.reshape(3, 3)
@@ -298,8 +321,7 @@ def compute_object_observation(
 
     obs = np.concatenate(
         [
-            np.array([z, local_y], dtype=np.float64),
-            quat,
+            np.array([z], dtype=np.float64),
             gravity_local,
             lin_vel_local,
             ang_vel_local,

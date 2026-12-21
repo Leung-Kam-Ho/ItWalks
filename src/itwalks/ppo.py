@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import gymnasium as gym
 import numpy as np
@@ -159,6 +159,7 @@ class PPOConfig:
     seed: int = 42
     device: str = "cpu"
     checkpoint_dir: str = "checkpoints"
+    checkpoint_metric: Literal["return", "distance"] = "return"
     resume: bool = False
 
 
@@ -215,6 +216,33 @@ def load_policy(
     return agent, obs_rms, ckpt
 
 
+def _compute_gae(
+    rewards: torch.Tensor,
+    values: torch.Tensor,
+    dones: torch.Tensor,
+    bootstraps: torch.Tensor,
+    next_value: torch.Tensor,
+    next_done: torch.Tensor,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute GAE advantages and returns with timeout truncation value bootstrapping."""
+    num_steps = rewards.shape[0]
+    advantages = torch.zeros_like(rewards)
+    lastgaelam = torch.zeros_like(next_value)
+    for t in reversed(range(num_steps)):
+        if t == num_steps - 1:
+            nextnonterminal = 1.0 - next_done
+            nextvalues = next_value
+        else:
+            nextnonterminal = 1.0 - dones[t + 1]
+            nextvalues = values[t + 1]
+        delta = rewards[t] + gamma * (nextvalues * nextnonterminal + bootstraps[t]) - values[t]
+        advantages[t] = lastgaelam = delta + gamma * gae_lambda * nextnonterminal * lastgaelam
+    returns = advantages + values
+    return advantages, returns
+
+
 def select_policy_action(
     agent: ActorCritic,
     obs_rms: RunningMeanStd,
@@ -226,6 +254,11 @@ def select_policy_action(
     if obs.shape[-1] == expected_dim + 4:
         # Backward compatibility for checkpoints trained before the 4-dim phase clock.
         obs = obs[:-4]
+    elif obs.shape[-1] != expected_dim:
+        raise ValueError(
+            f"Checkpoint observation dimension ({expected_dim}) does not match environment "
+            f"observation dimension ({obs.shape[-1]}). Please retrain the checkpoint."
+        )
     norm_obs = torch.tensor(obs_rms.normalize(obs), dtype=torch.float32).unsqueeze(0)
     with torch.no_grad():
         if stochastic:
@@ -247,6 +280,11 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     """Train a CleanRL-style PPO policy for any registered ItWalks object."""
     spec = get_object_spec(object_name)
     cfg = config or PPOConfig(total_timesteps=spec.default_steps)
+    if cfg.checkpoint_metric not in ("return", "distance"):
+        raise ValueError(
+            f"Unsupported checkpoint_metric '{cfg.checkpoint_metric}'. "
+            "Expected 'return' or 'distance'."
+        )
 
     # Seed everything for reproducibility.
     np.random.seed(cfg.seed)
@@ -254,11 +292,16 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     device = torch.device(cfg.device)
 
     # Parallel vectorized environments (Sync for 1 env, Async multiprocessing for >=2 envs).
+    # Use SAME_STEP autoreset so done steps expose final_obs/final_info without dummy transitions.
     env_fns = [_make_env_fn(spec.name, cfg.seed + i) for i in range(cfg.num_envs)]
     if cfg.num_envs == 1:
-        envs: gym.vector.VectorEnv = gym.vector.SyncVectorEnv(env_fns)
+        envs: gym.vector.VectorEnv = gym.vector.SyncVectorEnv(
+            env_fns, autoreset_mode=gym.vector.AutoresetMode.SAME_STEP
+        )
     else:
-        envs = gym.vector.AsyncVectorEnv(env_fns)
+        envs = gym.vector.AsyncVectorEnv(
+            env_fns, autoreset_mode=gym.vector.AutoresetMode.SAME_STEP
+        )
 
     obs_dim = int(envs.single_observation_space.shape[0])
     act_dim = int(envs.single_action_space.shape[0])
@@ -272,7 +315,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     latest_path = save_dir / "latest.pt"
 
     resumed_from: Path | None = None
-    best_mean_distance = -float("inf")
+    best_metric = -float("inf")
     if cfg.resume:
         ckpt_path = default_checkpoint_path(spec.name, cfg.checkpoint_dir)
         if not ckpt_path.is_file():
@@ -282,9 +325,16 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 f"Run without --resume first."
             )
         agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device=str(device))
+        if int(obs_rms.mean.shape[0]) != obs_dim:
+            envs.close()
+            raise ValueError(
+                f"Cannot resume from {ckpt_path}: checkpoint obs_dim={int(obs_rms.mean.shape[0])} "
+                f"does not match environment obs_dim={obs_dim}. Run without --resume to train fresh."
+            )
         agent.train()
         cfg.hidden_dim = int(ckpt_meta.get("hidden_dim", cfg.hidden_dim))
-        best_mean_distance = float(ckpt_meta.get("mean_distance", -float("inf")))
+        metric_key = "mean_return" if cfg.checkpoint_metric == "return" else "mean_distance"
+        best_metric = float(ckpt_meta.get(metric_key, -float("inf")))
         resumed_from = ckpt_path
     else:
         agent = ActorCritic(obs_dim, act_dim, hidden_dim=cfg.hidden_dim).to(device)
@@ -301,6 +351,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     rewards_buf = torch.zeros((cfg.num_steps, cfg.num_envs), device=device)
     dones_buf = torch.zeros((cfg.num_steps, cfg.num_envs), device=device)
     values_buf = torch.zeros((cfg.num_steps, cfg.num_envs), device=device)
+    bootstrap_buf = torch.zeros((cfg.num_steps, cfg.num_envs), device=device)
 
     # Episode tracking
     ep_returns = np.zeros(cfg.num_envs, dtype=np.float64)
@@ -347,7 +398,12 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 # Track raw episodic return & distance for logging.
                 ep_returns += raw_reward
                 if np.any(done_np):
-                    distances = infos.get("distance_x")
+                    final_info = infos.get("final_info")
+                    distances = (
+                        final_info.get("distance_x")
+                        if isinstance(final_info, dict)
+                        else infos.get("distance_x")
+                    )
                     for env_i in np.where(done_np)[0]:
                         recent_returns.append(float(ep_returns[env_i]))
                         ep_returns[env_i] = 0.0
@@ -363,6 +419,30 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 )
                 discounted_returns[done_np] = 0.0
 
+                # Bootstrap final-observation value on timeout truncations (not true terminals).
+                bootstrap_buf[step] = 0.0
+                truncated_only = np.logical_and(truncations, np.logical_not(terminations))
+                if np.any(truncated_only):
+                    final_obs_arr = infos.get("final_obs")
+                    if final_obs_arr is not None:
+                        trunc_indices = [
+                            int(env_i)
+                            for env_i in np.where(truncated_only)[0]
+                            if final_obs_arr[env_i] is not None
+                        ]
+                        if trunc_indices:
+                            final_obs_batch = np.stack(
+                                [final_obs_arr[i] for i in trunc_indices], axis=0
+                            )
+                            final_obs_tensor = torch.tensor(
+                                obs_rms.normalize(final_obs_batch),
+                                dtype=torch.float32,
+                                device=device,
+                            )
+                            with torch.no_grad():
+                                final_vals = agent.get_value(final_obs_tensor).flatten()
+                            bootstrap_buf[step, trunc_indices] = final_vals
+
                 rewards_buf[step] = torch.tensor(norm_reward, dtype=torch.float32, device=device)
                 next_obs = torch.tensor(
                     obs_rms.normalize(raw_next_obs), dtype=torch.float32, device=device
@@ -371,23 +451,17 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
 
             # ---- 2. Compute GAE advantages ----
             with torch.no_grad():
-                next_value = agent.get_value(next_obs).reshape(1, -1)
-                advantages = torch.zeros_like(rewards_buf, device=device)
-                lastgaelam = 0.0
-                for t in reversed(range(cfg.num_steps)):
-                    if t == cfg.num_steps - 1:
-                        nextnonterminal = 1.0 - next_done
-                        nextvalues = next_value
-                    else:
-                        nextnonterminal = 1.0 - dones_buf[t + 1]
-                        nextvalues = values_buf[t + 1]
-                    delta = (
-                        rewards_buf[t] + cfg.gamma * nextvalues * nextnonterminal - values_buf[t]
-                    )
-                    advantages[t] = lastgaelam = (
-                        delta + cfg.gamma * cfg.gae_lambda * nextnonterminal * lastgaelam
-                    )
-                returns = advantages + values_buf
+                next_value = agent.get_value(next_obs).reshape(-1)
+                advantages, returns = _compute_gae(
+                    rewards=rewards_buf,
+                    values=values_buf,
+                    dones=dones_buf,
+                    bootstraps=bootstrap_buf,
+                    next_value=next_value,
+                    next_done=next_done,
+                    gamma=cfg.gamma,
+                    gae_lambda=cfg.gae_lambda,
+                )
 
             # ---- 3. Flatten rollout batch & run PPO epochs ----
             b_obs = obs_buf.reshape((-1, obs_dim))
@@ -448,18 +522,28 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
             mean_ret = float(np.mean(recent_returns[-20:])) if recent_returns else 0.0
             mean_dist = float(np.mean(recent_distances[-20:])) if recent_distances else 0.0
 
-            if recent_distances and mean_dist > best_mean_distance:
-                best_mean_distance = mean_dist
+            current_metric = mean_ret if cfg.checkpoint_metric == "return" else mean_dist
+            has_metric = (
+                bool(recent_returns)
+                if cfg.checkpoint_metric == "return"
+                else bool(recent_distances)
+            )
+            if has_metric and current_metric > best_metric:
+                best_metric = current_metric
                 save_checkpoint(
                     best_path, agent, obs_rms, spec, cfg, global_step, mean_dist, mean_ret
                 )
 
             if iteration == 1 or iteration % max(1, num_iterations // 20) == 0 or iteration == num_iterations:
+                best_label = (
+                    f"best_ret {best_metric:+7.1f}"
+                    if cfg.checkpoint_metric == "return"
+                    else f"best_dist {best_metric:+6.2f}m"
+                )
                 print(
                     f"  iter {iteration:4d}/{num_iterations} | "
                     f"step {global_step:7,d} | sps {sps:5d} | "
-                    f"dist {mean_dist:+6.2f}m | best {best_mean_distance:+6.2f}m | "
-                    f"ret {mean_ret:+7.1f}"
+                    f"dist {mean_dist:+6.2f}m | ret {mean_ret:+7.1f} | {best_label}"
                 )
 
         save_checkpoint(
@@ -472,5 +556,10 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     finally:
         envs.close()
 
-    print(f"[ItWalks] Saved checkpoints to {save_dir}/ (best: {best_mean_distance:+.2f}m)")
+    best_summary = (
+        f"best ret: {best_metric:+.1f}"
+        if cfg.checkpoint_metric == "return"
+        else f"best dist: {best_metric:+.2f}m"
+    )
+    print(f"[ItWalks] Saved checkpoints to {save_dir}/ ({best_summary})")
     return best_path
