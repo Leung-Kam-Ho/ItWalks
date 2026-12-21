@@ -443,3 +443,154 @@ def test_deterministic_eval_selects_best_pt_and_supports_disable(
         train_ppo("laptop", config=PPOConfig(total_timesteps=32, num_envs=1, num_steps=32, eval_interval=-1))
     with pytest.raises(ValueError, match="eval_seeds"):
         train_ppo("laptop", config=PPOConfig(total_timesteps=32, num_envs=1, num_steps=32, eval_seeds=0))
+
+
+def test_domain_randomization_enabled_in_train_but_disabled_in_eval_render_bench(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DR runs during PPO training when configured, but defaults to off in deterministic eval/render/bench."""
+    from itwalks.bench import benchmark_object
+    from itwalks.render import render_object_video
+
+    objects_dir = tmp_path / "objects"
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="dr_bot", objects_dir=objects_dir)
+    cfg_path = dest / "object.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["domain_randomization"] = {
+        "friction_scale": [0.6, 1.4],
+        "mass_scale": [0.85, 1.15],
+        "action_delay_steps": 2,
+        "imu_noise_std": 0.02,
+        "push_interval_steps": 10,
+        "push_vel_std": 0.15,
+    }
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    monkeypatch.setenv("ITWALKS_OBJECTS_DIR", str(objects_dir))
+
+    # 1. PPO training with DR configured runs cleanly (both Sync and eval_env nominal).
+    ckpt_dir = tmp_path / "ckpts"
+    best_path = train_ppo(
+        "dr_bot",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=12,
+            checkpoint_dir=str(ckpt_dir),
+            eval_interval=1,
+            eval_seeds=2,
+        ),
+    )
+    assert best_path.is_file()
+    agent, obs_rms, meta = load_policy(best_path)
+    assert meta["eval_deterministic"] is True
+    assert meta["config"]["domain_randomization"] is True
+
+    # Periodic eval in train_ppo must have used nominal physics (DR disabled).
+    nom_env = ItWalksEnv("dr_bot", obs_mode=meta["obs_mode"], domain_randomization=False)
+    try:
+        nom_eval = evaluate_policy_deterministic(agent, obs_rms, nom_env, num_seeds=2)
+        assert nom_eval.mean_return == pytest.approx(meta["mean_return"], rel=1e-5, abs=1e-5)
+        assert nom_eval.mean_distance == pytest.approx(meta["mean_distance"], rel=1e-5, abs=1e-5)
+    finally:
+        nom_env.close()
+
+    # 2. benchmark_object disables DR by default and enables it when explicitly requested.
+    bench_default = benchmark_object(
+        "dr_bot", seeds=2, steps=20, checkpoint_path=best_path
+    )
+    bench_nominal_explicit = benchmark_object(
+        "dr_bot", seeds=2, steps=20, checkpoint_path=best_path, domain_randomization=False
+    )
+    bench_with_dr = benchmark_object(
+        "dr_bot", seeds=2, steps=20, checkpoint_path=best_path, domain_randomization=True
+    )
+    assert bench_default.episodes == bench_nominal_explicit.episodes
+    assert bench_default.episode_return.mean != pytest.approx(bench_with_dr.episode_return.mean)
+
+    # 3. render_object_video passes domain_randomization=False by default and honors opt-in True.
+    import itwalks.render as render_mod
+
+    seen_dr_flags: list[object] = []
+    real_env_cls = render_mod.ItWalksEnv
+
+    def tracking_env(*args, **kwargs):
+        seen_dr_flags.append(kwargs.get("domain_randomization"))
+        return real_env_cls(*args, **kwargs)
+
+    monkeypatch.setattr(render_mod, "ItWalksEnv", tracking_env)
+    render_object_video(
+        "dr_bot",
+        output_path=tmp_path / "nom.mp4",
+        checkpoint_path=best_path,
+        steps=4,
+        width=160,
+        height=120,
+        show_overlay=False,
+    )
+    render_object_video(
+        "dr_bot",
+        output_path=tmp_path / "dr.mp4",
+        checkpoint_path=best_path,
+        steps=4,
+        width=160,
+        height=120,
+        show_overlay=False,
+        domain_randomization=True,
+    )
+    assert seen_dr_flags == [False, True]
+
+    # 4. CLI flags: train defaults to True and supports --no-domain-randomization;
+    #    eval/bench/render default to False and support --domain-randomization.
+    import itwalks.cli as cli_mod
+
+    captured_train: list[PPOConfig] = []
+    captured_eval: list[bool] = []
+    captured_bench: list[bool] = []
+    captured_render: list[bool] = []
+
+    monkeypatch.setattr(
+        cli_mod, "train_ppo", lambda _name, config=None: (captured_train.append(config), tmp_path / "b.pt")[1]
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "evaluate_interactive",
+        lambda **kwargs: captured_eval.append(bool(kwargs["domain_randomization"])),
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "benchmark_object",
+        lambda **kwargs: (
+            captured_bench.append(bool(kwargs["domain_randomization"])),
+            bench_default,
+        )[1],
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "render_object_video",
+        lambda **kwargs: (
+            captured_render.append(bool(kwargs["domain_randomization"])),
+            tmp_path / "out.mp4",
+        )[1],
+    )
+
+    runner = CliRunner()
+    assert runner.invoke(cli_app, ["train", "dr_bot"]).exit_code == 0
+    assert runner.invoke(cli_app, ["train", "dr_bot", "--no-domain-randomization"]).exit_code == 0
+    assert [c.domain_randomization for c in captured_train] == [True, False]
+
+    assert runner.invoke(cli_app, ["eval", "dr_bot"]).exit_code == 0
+    assert runner.invoke(cli_app, ["eval", "dr_bot", "--domain-randomization"]).exit_code == 0
+    assert captured_eval == [False, True]
+
+    assert runner.invoke(cli_app, ["bench", "dr_bot", "--random"]).exit_code == 0
+    assert runner.invoke(cli_app, ["bench", "dr_bot", "--random", "--domain-randomization"]).exit_code == 0
+    assert captured_bench == [False, True]
+
+    assert runner.invoke(cli_app, ["render", "dr_bot", "--random"]).exit_code == 0
+    assert runner.invoke(cli_app, ["render", "dr_bot", "--random", "--domain-randomization"]).exit_code == 0
+    assert captured_render == [False, True]

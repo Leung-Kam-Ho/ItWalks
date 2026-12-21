@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 
@@ -34,6 +36,133 @@ class ActuatorConfig:
     forcerange: tuple[float, float] = (-25.0, 25.0)
     ctrlrange: tuple[float, float] | None = None
     joint_range: tuple[float, float] | None = None
+
+
+@dataclass
+class DomainRandomizationConfig:
+    """Optional opt-in sim-to-real domain randomization settings for training."""
+
+    enabled: bool = True
+    friction_scale: tuple[float, float] | None = None
+    mass_scale: tuple[float, float] | None = None
+    action_delay_steps: int = 0
+    imu_noise_std: float = 0.0
+    push_interval_steps: int = 0
+    push_vel_std: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise TypeError(
+                f"domain_randomization.enabled must be a bool, got {self.enabled!r}"
+            )
+        if self.friction_scale is not None:
+            self.friction_scale = _validate_positive_scale_range(
+                self.friction_scale, "domain_randomization.friction_scale"
+            )
+        if self.mass_scale is not None:
+            self.mass_scale = _validate_positive_scale_range(
+                self.mass_scale, "domain_randomization.mass_scale"
+            )
+        self.action_delay_steps = _validate_non_negative_int(
+            self.action_delay_steps, "domain_randomization.action_delay_steps"
+        )
+        self.imu_noise_std = _validate_non_negative_float(
+            self.imu_noise_std, "domain_randomization.imu_noise_std"
+        )
+        self.push_interval_steps = _validate_non_negative_int(
+            self.push_interval_steps, "domain_randomization.push_interval_steps"
+        )
+        self.push_vel_std = _validate_non_negative_float(
+            self.push_vel_std, "domain_randomization.push_vel_std"
+        )
+
+    @property
+    def is_active(self) -> bool:
+        """Return True if enabled and at least one randomization term is configured."""
+        return bool(
+            self.enabled
+            and (
+                self.friction_scale is not None
+                or self.mass_scale is not None
+                or self.action_delay_steps > 0
+                or self.imu_noise_std > 0.0
+                or (self.push_interval_steps > 0 and self.push_vel_std > 0.0)
+            )
+        )
+
+
+_DOMAIN_RANDOMIZATION_KEYS = frozenset(
+    {
+        "enabled",
+        "friction_scale",
+        "mass_scale",
+        "action_delay_steps",
+        "imu_noise_std",
+        "push_interval_steps",
+        "push_vel_std",
+    }
+)
+
+
+def _validate_positive_scale_range(raw: Any, field_name: str) -> tuple[float, float]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence) or len(raw) != 2:
+        raise ValueError(f"{field_name} must be a 2-element [min, max] sequence, got {raw!r}")
+    lo_raw, hi_raw = raw[0], raw[1]
+    if isinstance(lo_raw, bool) or isinstance(hi_raw, bool):
+        raise TypeError(f"{field_name} bounds must be numbers, got {raw!r}")
+    if not isinstance(lo_raw, (int, float)) or not isinstance(hi_raw, (int, float)):
+        raise TypeError(f"{field_name} bounds must be numbers, got {raw!r}")
+    lo, hi = float(lo_raw), float(hi_raw)
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise ValueError(f"{field_name} bounds must be finite, got {raw!r}")
+    if lo <= 0.0 or hi <= 0.0:
+        raise ValueError(f"{field_name} bounds must be > 0, got {raw!r}")
+    if lo > hi:
+        raise ValueError(f"{field_name} requires min <= max, got {raw!r}")
+    return (lo, hi)
+
+
+def _validate_non_negative_int(raw: Any, field_name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise TypeError(f"{field_name} must be a non-negative integer, got {raw!r}")
+    if raw < 0:
+        raise ValueError(f"{field_name} must be >= 0, got {raw!r}")
+    return int(raw)
+
+
+def _validate_non_negative_float(raw: Any, field_name: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise TypeError(f"{field_name} must be a non-negative number, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{field_name} must be finite and >= 0, got {raw!r}")
+    return val
+
+
+def _parse_domain_randomization(
+    raw: Any, cfg_path: Path
+) -> DomainRandomizationConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise TypeError(
+            f"domain_randomization must be a mapping in {cfg_path}, got {type(raw).__name__}"
+        )
+    unknown = sorted(set(raw.keys()) - _DOMAIN_RANDOMIZATION_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown domain_randomization key(s) {', '.join(unknown)} in {cfg_path}. "
+            f"Allowed keys: {', '.join(sorted(_DOMAIN_RANDOMIZATION_KEYS))}."
+        )
+    return DomainRandomizationConfig(
+        enabled=raw.get("enabled", True),
+        friction_scale=raw.get("friction_scale"),
+        mass_scale=raw.get("mass_scale"),
+        action_delay_steps=raw.get("action_delay_steps", 0),
+        imu_noise_std=raw.get("imu_noise_std", 0.0),
+        push_interval_steps=raw.get("push_interval_steps", 0),
+        push_vel_std=raw.get("push_vel_std", 0.0),
+    )
 
 
 @dataclass
@@ -67,6 +196,7 @@ class ObjectSpec:
     upright_reward_weight: float = 0.10
     camera_distance: float = 2.6
     camera_elevation: float = -22.0
+    domain_randomization: DomainRandomizationConfig | None = None
 
 
 def get_objects_dir() -> Path:
@@ -155,6 +285,9 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
     obs_mode = validate_obs_mode(str(data.get("obs_mode", "imu")))
     imu_body_raw = data.get("imu_body")
     imu_body = str(imu_body_raw).strip() or None if imu_body_raw is not None else None
+    domain_randomization = _parse_domain_randomization(
+        data.get("domain_randomization"), cfg_path
+    )
 
     return ObjectSpec(
         name=name,
@@ -187,6 +320,7 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         upright_reward_weight=float(data.get("upright_reward_weight", 0.10)),
         camera_distance=float(data.get("camera_distance", 2.6)),
         camera_elevation=float(data.get("camera_elevation", -22.0)),
+        domain_randomization=domain_randomization,
     )
 
 

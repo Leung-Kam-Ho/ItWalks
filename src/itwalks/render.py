@@ -160,6 +160,7 @@ def render_object_video(
     random_policy: bool = False,
     stochastic: bool = False,
     seed: int = 0,
+    domain_randomization: bool = False,
 ) -> Path:
     """Roll out a single object and save an MP4 video with optional caption overlays."""
     spec = get_object_spec(object_name)
@@ -189,6 +190,7 @@ def render_object_video(
         render_width=width,
         render_height=height,
         obs_mode=obs_mode,
+        domain_randomization=domain_randomization,
     )
     env.max_steps = max(env.max_steps, steps)
     obs, info = env.reset(seed=seed)
@@ -270,6 +272,7 @@ def evaluate_interactive(
     random_policy: bool = False,
     stochastic: bool = False,
     seed: int = 0,
+    domain_randomization: bool = False,
 ) -> None:
     """Open the live interactive MuJoCo 3D viewer to watch a policy in real time."""
     _ensure_mjpython_on_macos()
@@ -293,7 +296,7 @@ def evaluate_interactive(
         agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
         obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
 
-    env = ItWalksEnv(spec, obs_mode=obs_mode)
+    env = ItWalksEnv(spec, obs_mode=obs_mode, domain_randomization=domain_randomization)
     obs, _ = env.reset(seed=seed)
 
     try:

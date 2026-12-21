@@ -163,6 +163,7 @@ class PPOConfig:
     obs_mode: ObsMode | None = None
     eval_interval: int = 25
     eval_seeds: int = 3
+    domain_randomization: bool = True
     resume: bool = False
 
 
@@ -259,9 +260,18 @@ def evaluate_policy_deterministic(
     )
 
 
-def _make_env_fn(object_name: str, seed: int, obs_mode: ObsMode | None = None):
+def _make_env_fn(
+    object_name: str,
+    seed: int,
+    obs_mode: ObsMode | None = None,
+    domain_randomization: bool = True,
+):
     def _thunk() -> ItWalksEnv:
-        env = ItWalksEnv(object_name, obs_mode=obs_mode)
+        env = ItWalksEnv(
+            object_name,
+            obs_mode=obs_mode,
+            domain_randomization=None if domain_randomization else False,
+        )
         env.action_space.seed(seed)
         return env
 
@@ -460,7 +470,12 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     # Parallel vectorized environments (Sync for 1 env, Async multiprocessing for >=2 envs).
     # Use SAME_STEP autoreset so done steps expose final_obs/final_info without dummy transitions.
     env_fns = [
-        _make_env_fn(spec.name, cfg.seed + i, obs_mode=resolved_obs_mode)
+        _make_env_fn(
+            spec.name,
+            cfg.seed + i,
+            obs_mode=resolved_obs_mode,
+            domain_randomization=cfg.domain_randomization,
+        )
         for i in range(cfg.num_envs)
     ]
     if cfg.num_envs == 1:
@@ -512,6 +527,12 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     recent_distances: list[float] = []
 
     resume_note = f", resumed={resumed_from}" if resumed_from is not None else ""
+    dr_active = bool(
+        cfg.domain_randomization
+        and spec.domain_randomization is not None
+        and spec.domain_randomization.is_active
+    )
+    dr_note = ", dr=on" if dr_active else ""
     eval_note = (
         f", eval=every {cfg.eval_interval} iters ({cfg.eval_seeds} seeds)"
         if cfg.eval_interval > 0
@@ -521,7 +542,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
         f"[ItWalks CleanRL PPO] Training '{spec.display_name}' ({spec.name}) | "
         f"obs_mode={resolved_obs_mode}, obs_dim={obs_dim}, act_dim={act_dim}, "
         f"hidden_dim={cfg.hidden_dim}, envs={cfg.num_envs}, steps={cfg.total_timesteps:,}, "
-        f"iters={num_iterations}{eval_note}{resume_note}"
+        f"iters={num_iterations}{dr_note}{eval_note}{resume_note}"
     )
 
     global_step = 0
@@ -537,7 +558,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
 
     try:
         if cfg.eval_interval > 0:
-            eval_env = ItWalksEnv(spec, obs_mode=resolved_obs_mode)
+            eval_env = ItWalksEnv(spec, obs_mode=resolved_obs_mode, domain_randomization=False)
             if needs_resume_baseline_eval:
                 baseline_eval = evaluate_policy_deterministic(
                     agent,
