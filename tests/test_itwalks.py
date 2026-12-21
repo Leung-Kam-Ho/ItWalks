@@ -9,6 +9,7 @@ import mujoco
 import numpy as np
 import pytest
 import torch
+import yaml
 
 from itwalks.env import ItWalksEnv
 from itwalks.ppo import PPOConfig, load_policy, train_ppo
@@ -117,10 +118,10 @@ def test_import_uses_urdf_effort_and_model_scale(tmp_path: Path, size: float, ef
     spec = get_object_spec("arm", objects_dir=tmp_path)
     actuator = spec.actuators[0]
     assert actuator.forcerange == pytest.approx((-effort, effort))
-    assert actuator.kp == pytest.approx(effort / 0.35)
-    assert actuator.kv == pytest.approx(0.05 * actuator.kp)
+    assert actuator.kp == pytest.approx(effort / 0.35, abs=1e-4)
+    assert actuator.kv == pytest.approx(0.05 * actuator.kp, abs=1e-4)
     # The rotated tip extends another half-width down. Ignore the lower visual.
-    assert spec.spawn_z == pytest.approx(2.5 * size + 0.01)
+    assert spec.spawn_z == pytest.approx(2.5 * size + 0.01, abs=1e-4)
     assert spec.joint_armature is not None and spec.joint_armature > 0
     env = ItWalksEnv(spec)
     try:
@@ -139,7 +140,7 @@ def test_import_uses_urdf_effort_and_model_scale(tmp_path: Path, size: float, ef
     model = load_object_mjspec(spec).compile()
     assert model.actuator_forcerange[0] == pytest.approx((-effort, effort))
     assert model.actuator_gainprm[0, 0] == pytest.approx(actuator.kp)
-    assert spec.camera_distance == pytest.approx(max(0.6, 3 * model.stat.extent))
+    assert spec.camera_distance == pytest.approx(max(0.6, 3 * model.stat.extent), abs=1e-4)
     assert armature < model.dof_M0[0]
 
 
@@ -164,7 +165,170 @@ def test_import_primitive_floor_clearance(
     )
     scaffold_urdf_object(source, "solid", tmp_path)
     spec = get_object_spec("solid", objects_dir=tmp_path)
-    assert spec.spawn_z == pytest.approx(depth + 0.01)
+    assert spec.spawn_z == pytest.approx(depth + 0.01, abs=1e-4)
+
+
+def test_import_floating_root_ignores_free_dofs_and_skips_floating_actuator(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "floater.urdf"
+    source.write_text(
+        """<?xml version="1.0"?>
+<robot name="floater">
+  <link name="world"/>
+  <link name="base">
+    <inertial><mass value="10.0"/><inertia ixx="1.0" iyy="1.0" izz="1.0" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.4 0.4 0.2"/></geometry></collision>
+  </link>
+  <link name="finger">
+    <inertial><mass value="0.01"/><inertia ixx="1e-5" iyy="1e-5" izz="1e-5" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.02 0.02 0.04"/></geometry></collision>
+  </link>
+  <joint name="root_free" type="floating">
+    <parent link="world"/>
+    <child link="base"/>
+  </joint>
+  <joint name="finger_joint" type="revolute">
+    <parent link="base"/>
+    <child link="finger"/>
+    <origin xyz="0 0 0.12"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="25.0" velocity="5.0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+    dest = scaffold_urdf_object(source, "floater", tmp_path)
+    raw_cfg = yaml.safe_load((dest / "object.yaml").read_text(encoding="utf-8"))
+    spec = get_object_spec("floater", objects_dir=tmp_path)
+
+    # Floating root joint must not receive an actuator in object.yaml or ObjectSpec.
+    assert [a["joint"] for a in raw_cfg["actuators"]] == ["finger_joint"]
+    assert [a.joint for a in spec.actuators] == ["finger_joint"]
+
+    armature = spec.joint_armature
+    damping = spec.joint_damping
+    assert armature is not None and armature > 0
+    assert damping is not None and damping > 0
+
+    # Verify auto-actuation fallback also skips floating joints and measure raw revolute inertia.
+    spec.actuators.clear()
+    spec.joint_armature = None
+    spec.joint_damping = None
+    model = load_object_mjspec(spec).compile()
+    assert model.nu == 1
+    act_jnt = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, model.actuator_trnid[0, 0])
+    assert act_jnt == "finger_joint"
+
+    finger_jnt_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint")
+    finger_inertia = float(model.dof_M0[model.jnt_dofadr[finger_jnt_id]])
+    assert finger_inertia == pytest.approx(1e-5)
+    # Armature/damping must reflect only the internal revolute DOF, not the 6 heavy floating DOFs.
+    assert armature == pytest.approx(0.1 * finger_inertia, rel=1e-3)
+    assert damping == pytest.approx(2.0 * finger_inertia, rel=1e-3)
+    assert armature < 1e-4
+    assert damping < 1e-3
+
+
+@pytest.mark.parametrize(
+    "name, urdf_xml",
+    [
+        (
+            "fixed_only",
+            """<robot name="fixed_only">
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision>
+  </link>
+  <link name="cap">
+    <inertial><mass value="0.5"/><inertia ixx="0.005" iyy="0.005" izz="0.005" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>
+  </link>
+  <joint name="weld" type="fixed"><parent link="base"/><child link="cap"/></joint>
+</robot>""",
+        ),
+        (
+            "floating_only",
+            """<robot name="floating_only">
+  <link name="world"/>
+  <link name="base">
+    <inertial><mass value="10.0"/><inertia ixx="1.0" iyy="1.0" izz="1.0" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.3 0.3 0.2"/></geometry></collision>
+  </link>
+  <joint name="root_free" type="floating"><parent link="world"/><child link="base"/></joint>
+</robot>""",
+        ),
+    ],
+)
+def test_import_without_internal_joints_zeroes_armature_and_damping(
+    tmp_path: Path, name: str, urdf_xml: str
+) -> None:
+    source = tmp_path / f"{name}.urdf"
+    source.write_text(urdf_xml, encoding="utf-8")
+    scaffold_urdf_object(source, name, tmp_path)
+    spec = get_object_spec(name, objects_dir=tmp_path)
+    assert spec.joint_armature == 0.0
+    assert spec.joint_damping == 0.0
+    assert spec.actuators == []
+    assert load_object_mjspec(spec).compile().nu == 0
+
+
+def test_import_yaml_float_rounding_and_tiny_inertia_precision(tmp_path: Path) -> None:
+    source = tmp_path / "tiny_clean.urdf"
+    source.write_text(
+        """<?xml version="1.0"?>
+<robot name="tiny_clean">
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.42 0.31 0.032"/></geometry></collision>
+  </link>
+  <link name="pin">
+    <inertial><mass value="0.001"/><inertia ixx="1.23456e-5" iyy="1.23456e-5" izz="1.23456e-5" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><sphere radius="0.005"/></geometry></collision>
+  </link>
+  <joint name="pin_hinge" type="revolute">
+    <parent link="base"/>
+    <child link="pin"/>
+    <origin xyz="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.0" upper="1.0" effort="25.0" velocity="5.0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+    dest = scaffold_urdf_object(source, "tiny_clean", tmp_path)
+    yaml_text = (dest / "object.yaml").read_text(encoding="utf-8")
+    raw_cfg = yaml.safe_load(yaml_text)
+
+    # No numpy tags, negative zero, or raw IEEE-754 noise in object.yaml.
+    assert "!!python" not in yaml_text
+    assert "numpy" not in yaml_text
+    assert "-0.0" not in yaml_text
+    assert "71.428571" not in yaml_text
+    assert "0.026000000" not in yaml_text
+
+    # 4-decimal rounding for spawn_z, camera_distance, kp, kv.
+    assert raw_cfg["spawn_z"] == 0.026
+    assert "spawn_z: 0.026\n" in yaml_text
+    assert raw_cfg["camera_distance"] == round(raw_cfg["camera_distance"], 4)
+    assert raw_cfg["camera_distance"] == pytest.approx(1.569, abs=1e-3)
+    act = raw_cfg["actuators"][0]
+    assert act["kp"] == 71.4286
+    assert act["kv"] == 3.5714
+    assert "kp: 71.4286\n" in yaml_text
+    assert "kv: 3.5714\n" in yaml_text
+
+    # 4-significant-digit rounding preserves tiny inertias instead of truncating to 0.0.
+    armature = raw_cfg["joint_armature"]
+    damping = raw_cfg["joint_damping"]
+    assert armature > 0
+    assert damping > 0
+    assert armature == float(f"{armature:.4g}")
+    assert damping == float(f"{damping:.4g}")
+    assert armature == pytest.approx(1.235e-6)
+    assert damping == pytest.approx(2.469e-5)
 
 
 @pytest.mark.parametrize("seed", [0, 7])
