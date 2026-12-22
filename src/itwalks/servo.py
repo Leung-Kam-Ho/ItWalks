@@ -543,7 +543,9 @@ def render_torque_envelope_plot(
         return out
 
     height = header_h + n_joints * row_h + max(0, n_joints - 1) * row_gap + footer_h
-    img = Image.new("RGBA", (width, height), bg_color)
+    # Draw onto an RGB canvas with mode="RGBA" so Pillow alpha-blends translucent fills
+    # (envelope polygons, thermal bands, status badges) instead of overwriting alpha pixels.
+    img = Image.new("RGB", (width, height), bg_color[:3])
     draw = ImageDraw.Draw(img, "RGBA")
 
     # Top banner
@@ -612,8 +614,8 @@ def render_torque_envelope_plot(
             draw.text((bx0 + 8, by0 + 4), badge_text, font=badge_font, fill=badge_col)
 
         # Plot area inside left card
-        px0, py0 = lx0 + 60, y_top + 40
-        px1, py1 = lx1 - 18, y_bot - 38
+        px0, py0 = lx0 + 60, y_top + 46
+        px1, py1 = lx1 - 18, y_bot - 36
         draw.rectangle([px0, py0, px1, py1], fill=plot_bg, outline=grid_color, width=1)
 
         speeds = np.abs(all_speeds.get(jt.joint, np.empty(0, dtype=np.float64)))
@@ -713,7 +715,7 @@ def render_torque_envelope_plot(
             font=label_font,
             fill=text_muted,
         )
-        draw.text((lx0 + 10, py0 - 15), f"|Tq| ({torque_unit})", font=label_font, fill=text_muted)
+        draw.text((lx0 + 10, py0 - 18), f"|Tq| ({torque_unit})", font=label_font, fill=text_muted)
         stat_str = f"Peak {jt.peak_torque:.2f} | RMS {jt.rms_torque:.2f} {torque_unit} | Sat {jt.saturation_pct:.1f}%"
         sb = draw.textbbox((0, 0), stat_str, font=label_font)
         draw.text((px1 - (sb[2] - sb[0]) - 6, py0 + 6), stat_str, font=label_font, fill=text_primary)
@@ -731,8 +733,8 @@ def render_torque_envelope_plot(
         pb = draw.textbbox((0, 0), pwr_str, font=label_font)
         draw.text((rx1 - (pb[2] - pb[0]) - 14, y_top + 13), pwr_str, font=label_font, fill=text_muted)
 
-        wx0, wy0 = rx0 + 60, y_top + 40
-        wx1, wy1 = rx1 - 18, y_bot - 38
+        wx0, wy0 = rx0 + 60, y_top + 46
+        wx1, wy1 = rx1 - 18, y_bot - 36
         draw.rectangle([wx0, wy0, wx1, wy1], fill=plot_bg, outline=grid_color, width=1)
 
         wf_t = waveform_times
@@ -808,7 +810,7 @@ def render_torque_envelope_plot(
             draw.ellipse([cx - 3.0, cy - 3.0, cx + 3.0, cy + 3.0], fill=blue_point)
 
         draw.text(((wx0 + wx1) // 2 - 28, y_bot - 18), "Time (s)", font=label_font, fill=text_muted)
-        draw.text((rx0 + 10, wy0 - 15), f"Tq ({torque_unit})", font=label_font, fill=text_muted)
+        draw.text((rx0 + 10, wy0 - 18), f"Tq ({torque_unit})", font=label_font, fill=text_muted)
 
-    img.convert("RGB").save(out, format="PNG")
+    img.save(out, format="PNG")
     return out
