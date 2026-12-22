@@ -153,6 +153,7 @@ Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-sty
 | `--obs-mode TEXT` | object's `obs_mode` (`imu`) | Observation mode: `imu` (default, 6-axis IMU + joints), `servo_only` (IMU-free), or `full` (sim-only privileged state) |
 | `--eval-interval INT` | `25` | Run periodic deterministic evaluation every `N` iterations (plus the final iteration) to select `best.pt` (`0` disables and uses noisy training rollouts) |
 | `--eval-seeds INT` | `3` | Number of fixed seeds averaged for each deterministic evaluation (`min=1`) |
+| `--domain-randomization / --no-domain-randomization` | `--domain-randomization` | Apply `object.yaml`'s optional `domain_randomization` block during training (no-op if omitted; periodic `eval` stays nominal) |
 | `--resume` | `False` | Continue fine-tuning from the existing `best.pt` / `latest.pt` checkpoint instead of starting fresh |
 
 **Training tips to push performance further:**
@@ -174,6 +175,7 @@ Watch an object live in the interactive 3D MuJoCo viewer (automatically uses `mj
 | `--random` | `False` | Preview physics using smooth sinusoidal test motions (no checkpoint required) |
 | `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
 | `--seed INT` | `0` | Environment reset seed |
+| `--domain-randomization` | `False` | Enable `object.yaml` `domain_randomization` during interactive evaluation (disabled by default) |
 
 ### `itwalks bench <object_name>`
 Run a headless multi-seed evaluation, hardware/servo telemetry summary, `implicitfast` joint stability audit, and custom `reward.py` `extra_info` breakdown.
@@ -187,6 +189,7 @@ Run a headless multi-seed evaluation, hardware/servo telemetry summary, `implici
 | `--random` | `False` | Run untrained physics & stability audit using smooth sinusoidal test motions |
 | `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
 | `--json` | `False` | Emit machine-readable JSON instead of the formatted summary table |
+| `--domain-randomization` | `False` | Enable `object.yaml` `domain_randomization` during benchmarking (disabled by default) |
 
 ### `itwalks render <object_name>`
 Render an offscreen MP4 video of a single object walking with optional caption overlays.
@@ -205,6 +208,7 @@ Render an offscreen MP4 video of a single object walking with optional caption o
 | `--random` | `False` | Render a physics preview with sinusoidal motions (no checkpoint required) |
 | `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
 | `--seed INT` | `0` | Environment reset seed |
+| `--domain-randomization` | `False` | Enable `object.yaml` `domain_randomization` during rendering (disabled by default) |
 
 ### `itwalks race <object_1> <object_2> [...]`
 Pit multiple objects side-by-side in one combined MuJoCo race arena, print final standings, and export an MP4.
@@ -300,6 +304,16 @@ uv run itwalks train toaster
 - **Mount & declare your IMU link (`imu_body`):** In default `obs_mode: imu`, the virtual 6-axis IMU sits on the URDF root link (or any rigid link set via `imu_body: <link_name>` in `object.yaml`). Mount your physical IMU rigidly on that same link with matching `+X / +Y / +Z` axes (not on a moving leg).
 - **Prevent `QACC` instability on light 3D-printed links:** Geared bus servos have reflected rotor inertia (`joint_armature: 0.001–0.005`) and gearbox damping (`joint_damping: 0.03–0.10`, integrated implicitly by MuJoCo). Keep explicit actuator `kv` small so `kv * 0.004 / (I_link + joint_armature) < 0.25`, and keep `self_collision: false` unless internal contacts are needed.
 - **Tune gait smoothness for real servos:** Default `action_rate_cost_weight: 0.08` suppresses 50 Hz bang-bang vibration; raise it to `0.15–0.25` in `object.yaml` for slower, gentler sweeps.
+- **Optional sim-to-real domain randomization (`domain_randomization`):** Add an opt-in `domain_randomization` block in `object.yaml` to randomize physics, servo latency, IMU readings, and balance pushes during training (disabled by default when omitted, and automatically disabled during deterministic `eval`, `render`, `bench`, and periodic PPO evaluation unless explicitly enabled with `--domain-randomization`):
+  ```yaml
+  domain_randomization:
+    friction_scale: [0.6, 1.4]   # per-episode floor & contact friction multiplier
+    mass_scale: [0.85, 1.15]     # per-episode per-link mass & inertia multiplier
+    action_delay_steps: 2        # 0..N control-step FIFO servo latency (20 ms/step at 50 Hz)
+    imu_noise_std: 0.02          # Gaussian noise on gravity_local and ang_vel_local
+    push_interval_steps: 100     # apply a random horizontal root velocity push every N steps
+    push_vel_std: 0.15           # std (m/s) of XY root velocity perturbations
+  ```
 
 ---
 

@@ -171,6 +171,7 @@ class PPOConfig:
     obs_mode: ObsMode | None = None
     eval_interval: int = 25
     eval_seeds: int = 3
+    domain_randomization: bool = True
     resume: bool = False
 
 
@@ -272,9 +273,15 @@ def _make_env_fn(
     seed: int,
     obs_mode: ObsMode | None = None,
     phase_clock_hz: tuple[float, float] | None = None,
+    domain_randomization: bool = True,
 ):
     def _thunk() -> ItWalksEnv:
-        env = ItWalksEnv(object_name, obs_mode=obs_mode, phase_clock_hz=phase_clock_hz)
+        env = ItWalksEnv(
+            object_name,
+            obs_mode=obs_mode,
+            phase_clock_hz=phase_clock_hz,
+            domain_randomization=None if domain_randomization else False,
+        )
         env.action_space.seed(seed)
         return env
 
@@ -502,6 +509,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
             cfg.seed + i,
             obs_mode=resolved_obs_mode,
             phase_clock_hz=resolved_phase_clock_hz,
+            domain_randomization=cfg.domain_randomization,
         )
         for i in range(cfg.num_envs)
     ]
@@ -554,6 +562,12 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     recent_distances: list[float] = []
 
     resume_note = f", resumed={resumed_from}" if resumed_from is not None else ""
+    dr_active = bool(
+        cfg.domain_randomization
+        and spec.domain_randomization is not None
+        and spec.domain_randomization.is_active
+    )
+    dr_note = ", dr=on" if dr_active else ""
     eval_note = (
         f", eval=every {cfg.eval_interval} iters ({cfg.eval_seeds} seeds)"
         if cfg.eval_interval > 0
@@ -563,7 +577,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
         f"[ItWalks CleanRL PPO] Training '{spec.display_name}' ({spec.name}) | "
         f"obs_mode={resolved_obs_mode}, obs_dim={obs_dim}, act_dim={act_dim}, "
         f"hidden_dim={cfg.hidden_dim}, envs={cfg.num_envs}, steps={cfg.total_timesteps:,}, "
-        f"iters={num_iterations}{eval_note}{resume_note}"
+        f"iters={num_iterations}{dr_note}{eval_note}{resume_note}"
     )
 
     global_step = 0
@@ -583,6 +597,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 spec,
                 obs_mode=resolved_obs_mode,
                 phase_clock_hz=resolved_phase_clock_hz,
+                domain_randomization=False,
             )
             if needs_resume_baseline_eval:
                 baseline_eval = evaluate_policy_deterministic(

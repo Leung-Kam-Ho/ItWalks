@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import gymnasium as gym
@@ -9,6 +11,7 @@ import mujoco
 import numpy as np
 
 from itwalks.registry import (
+    DomainRandomizationConfig,
     ObjectSpec,
     ObsMode,
     get_object_spec,
@@ -19,6 +22,7 @@ from itwalks.rewards import RewardContext, evaluate_reward, load_reward_fn
 from itwalks.scene_builder import (
     build_single_object_model,
     compute_object_observation,
+    describe_observation_layout,
     map_normalized_action,
     set_neutral_actuator_ctrl,
 )
@@ -44,6 +48,7 @@ class ItWalksEnv(gym.Env):
         render_height: int = 720,
         obs_mode: ObsMode | None = None,
         phase_clock_hz: tuple[float, float] | None = None,
+        domain_randomization: bool | DomainRandomizationConfig | None = None,
     ) -> None:
         super().__init__()
         self.spec_obj: ObjectSpec = (
@@ -62,6 +67,21 @@ class ItWalksEnv(gym.Env):
         self.model, self.obj_slice = build_single_object_model(self.spec_obj)
         self.data = mujoco.MjData(self.model)
 
+        # Snapshot nominal MuJoCo physics parameters so domain randomization can be
+        # sampled per episode and cleanly restored whenever disabled.
+        self._nominal_geom_friction = self.model.geom_friction.copy()
+        self._nominal_body_mass = self.model.body_mass.copy()
+        self._nominal_body_inertia = self.model.body_inertia.copy()
+        self._mass_body_ids = np.where(self._nominal_body_mass > 0.0)[0].astype(np.int32)
+        self._dr_dirty = False
+        self._dr_config: DomainRandomizationConfig | None = None
+        self._episode_dr_config: DomainRandomizationConfig | None = None
+        self._active_friction_scale: float = 1.0
+        self._active_mass_scales = np.ones(len(self._mass_body_ids), dtype=np.float64)
+        self._active_action_delay: int = 0
+        self._action_delay_queue: deque[np.ndarray] = deque()
+        self._push_count: int = 0
+
         self.frame_skip = self.spec_obj.frame_skip
         self.dt = float(self.model.opt.timestep) * self.frame_skip
         self.max_steps = self.spec_obj.episode_steps
@@ -72,6 +92,17 @@ class ItWalksEnv(gym.Env):
         self.prev_pos = np.zeros(3, dtype=np.float64)
         self.start_x = 0.0
         self._reward_fn = load_reward_fn(self.spec_obj)
+
+        # Precompute observation slice indices for IMU channels (projected gravity + gyro).
+        obs_layout = describe_observation_layout(
+            self.obs_mode, len(self.obj_slice.joint_qpos_adrs), self.act_dim
+        )
+        self._imu_obs_slices: tuple[tuple[int, int], ...] = tuple(
+            (int(entry["start"]), int(entry["end"]))
+            for entry in obs_layout
+            if entry["name"] in ("gravity_local", "ang_vel_local")
+        )
+        self.set_domain_randomization(domain_randomization)
 
         yaw_rad = np.deg2rad(self.spec_obj.spawn_yaw)
         # Body-local unit vector that points along world +X at spawn orientation.
@@ -101,7 +132,7 @@ class ItWalksEnv(gym.Env):
         # Compute exact observation dimension via a dummy forward pass.
         mujoco.mj_resetData(self.model, self.data)
         mujoco.mj_forward(self.model, self.data)
-        sample_obs = self._get_obs()
+        sample_obs = self._get_obs(apply_noise=False)
 
         self.action_space = gym.spaces.Box(
             low=-1.0, high=1.0, shape=(self.act_dim,), dtype=np.float32
@@ -114,6 +145,106 @@ class ItWalksEnv(gym.Env):
         self._camera = mujoco.MjvCamera()
         self._init_camera()
 
+    def _resolve_dr_config(
+        self, domain_randomization: bool | DomainRandomizationConfig | None
+    ) -> DomainRandomizationConfig | None:
+        if domain_randomization is False:
+            return None
+        if domain_randomization is None:
+            cfg = self.spec_obj.domain_randomization
+            return cfg if (cfg is not None and cfg.is_active) else None
+        if domain_randomization is True:
+            cfg = self.spec_obj.domain_randomization
+            if cfg is None:
+                return None
+            enabled_cfg = cfg if cfg.enabled else replace(cfg, enabled=True)
+            return enabled_cfg if enabled_cfg.is_active else None
+        if isinstance(domain_randomization, DomainRandomizationConfig):
+            return domain_randomization if domain_randomization.is_active else None
+        raise TypeError(
+            "domain_randomization must be bool, DomainRandomizationConfig, or None; "
+            f"got {type(domain_randomization).__name__}"
+        )
+
+    @property
+    def domain_randomization_enabled(self) -> bool:
+        """Whether domain randomization is configured and enabled on this environment."""
+        return self._dr_config is not None
+
+    @property
+    def domain_randomization_state(self) -> dict[str, Any]:
+        """Snapshot of the currently active episode's domain randomization parameters."""
+        return {
+            "active": self._episode_dr_config is not None,
+            "friction_scale": float(self._active_friction_scale),
+            "mass_scales": self._active_mass_scales.copy(),
+            "action_delay_steps": int(self._active_action_delay),
+            "push_count": int(self._push_count),
+        }
+
+    def _restore_nominal_physics(self) -> None:
+        """Restore MuJoCo friction, body masses, and inertias to exact nominal values."""
+        if self._dr_dirty:
+            self.model.geom_friction[:] = self._nominal_geom_friction
+            self.model.body_mass[:] = self._nominal_body_mass
+            self.model.body_inertia[:] = self._nominal_body_inertia
+            mujoco.mj_setConst(self.model, self.data)
+            self._dr_dirty = False
+        self._active_friction_scale = 1.0
+        self._active_mass_scales = np.ones(len(self._mass_body_ids), dtype=np.float64)
+        self._active_action_delay = 0
+        self._action_delay_queue.clear()
+        self._push_count = 0
+
+    def set_domain_randomization(
+        self, domain_randomization: bool | DomainRandomizationConfig | None
+    ) -> None:
+        """Enable, disable, or replace domain randomization on this environment."""
+        self._dr_config = self._resolve_dr_config(domain_randomization)
+        if self._dr_config is None:
+            self._episode_dr_config = None
+            self._restore_nominal_physics()
+
+    def _apply_episode_domain_randomization(
+        self, dr: DomainRandomizationConfig | None
+    ) -> None:
+        """Restore nominal physics and apply freshly sampled per-episode randomization."""
+        self._restore_nominal_physics()
+        self._episode_dr_config = dr
+        if dr is None:
+            return
+
+        mass_changed = False
+        if dr.friction_scale is not None:
+            lo, hi = dr.friction_scale
+            friction_scale = float(self.np_random.uniform(lo, hi))
+            self.model.geom_friction[:] = self._nominal_geom_friction * friction_scale
+            self._active_friction_scale = friction_scale
+            self._dr_dirty = True
+
+        if dr.mass_scale is not None and len(self._mass_body_ids) > 0:
+            lo, hi = dr.mass_scale
+            scales = self.np_random.uniform(lo, hi, size=len(self._mass_body_ids))
+            self.model.body_mass[self._mass_body_ids] = (
+                self._nominal_body_mass[self._mass_body_ids] * scales
+            )
+            self.model.body_inertia[self._mass_body_ids] = (
+                self._nominal_body_inertia[self._mass_body_ids] * scales[:, None]
+            )
+            self._active_mass_scales = scales.astype(np.float64)
+            self._dr_dirty = True
+            mass_changed = True
+
+        if mass_changed:
+            mujoco.mj_setConst(self.model, self.data)
+
+        if dr.action_delay_steps > 0:
+            delay = int(self.np_random.integers(0, dr.action_delay_steps + 1))
+            self._active_action_delay = delay
+            self._action_delay_queue = deque(
+                np.zeros(self.act_dim, dtype=np.float32) for _ in range(delay)
+            )
+
     def _init_camera(self) -> None:
         mujoco.mjv_defaultCamera(self._camera)
         self._camera.distance = self.spec_obj.camera_distance
@@ -121,8 +252,8 @@ class ItWalksEnv(gym.Env):
         self._camera.elevation = self.spec_obj.camera_elevation
         self._camera.lookat[:] = [0.0, 0.0, 0.25]
 
-    def _get_obs(self) -> np.ndarray:
-        return compute_object_observation(
+    def _get_obs(self, *, apply_noise: bool = True) -> np.ndarray:
+        obs = compute_object_observation(
             self.model,
             self.data,
             self.obj_slice,
@@ -130,6 +261,13 @@ class ItWalksEnv(gym.Env):
             obs_mode=self.obs_mode,
             phase_clock_hz=self.phase_clock_hz,
         )
+        dr = self._episode_dr_config
+        if apply_noise and dr is not None and dr.imu_noise_std > 0.0 and self._imu_obs_slices:
+            obs = obs.copy()
+            for start, end in self._imu_obs_slices:
+                noise = self.np_random.normal(0.0, dr.imu_noise_std, size=end - start)
+                obs[start:end] = (obs[start:end].astype(np.float64) + noise).astype(np.float32)
+        return obs
 
     def _root_pos(self) -> np.ndarray:
         return self.data.subtree_com[self.obj_slice.root_body_id].copy()
@@ -148,6 +286,13 @@ class ItWalksEnv(gym.Env):
         options: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         super().reset(seed=seed)
+
+        if options is not None and "domain_randomization" in options:
+            episode_dr = self._resolve_dr_config(options["domain_randomization"])
+        else:
+            episode_dr = self._dr_config
+        self._apply_episode_domain_randomization(episode_dr)
+
         mujoco.mj_resetData(self.model, self.data)
 
         # Small random perturbation to internal joints (clamped to limits) & root yaw.
@@ -196,8 +341,26 @@ class ItWalksEnv(gym.Env):
         action = np.asarray(action, dtype=np.float32)
         action = np.clip(action, -1.0, 1.0)
 
-        ctrl = map_normalized_action(self.obj_slice, action)
+        if self._active_action_delay > 0:
+            self._action_delay_queue.append(action.copy())
+            applied_action = self._action_delay_queue.popleft()
+        else:
+            applied_action = action
+
+        ctrl = map_normalized_action(self.obj_slice, applied_action)
         self.data.ctrl[self.obj_slice.actuator_ids] = ctrl
+
+        dr = self._episode_dr_config
+        if (
+            dr is not None
+            and dr.push_interval_steps > 0
+            and dr.push_vel_std > 0.0
+            and (self.step_count + 1) % dr.push_interval_steps == 0
+        ):
+            push_vel = self.np_random.normal(0.0, dr.push_vel_std, size=2)
+            qvel_adr = self.obj_slice.root_qvel_adr
+            self.data.qvel[qvel_adr : qvel_adr + 2] += push_vel
+            self._push_count += 1
 
         bad_warnings_before = self._bad_warning_count()
         unstable = False

@@ -15,7 +15,12 @@ import yaml
 
 from itwalks.env import ItWalksEnv
 from itwalks.ppo import resolve_object_ppo_defaults
-from itwalks.registry import ObjectSpec, get_object_spec, list_objects
+from itwalks.registry import (
+    DomainRandomizationConfig,
+    ObjectSpec,
+    get_object_spec,
+    list_objects,
+)
 from itwalks.urdf_loader import load_object_mjspec, scaffold_urdf_object
 
 
@@ -738,3 +743,90 @@ def test_gitignore_allows_objects_and_readme_documents_checkpoint_metric() -> No
     assert "whenever mean distance improves" not in readme
     assert "--checkpoint-metric" in readme
     assert "`return` by default, or `distance` with `--checkpoint-metric distance`" in readme
+
+
+def test_domain_randomization_yaml_parsing_and_validation(tmp_path: Path) -> None:
+    """object.yaml parses optional domain_randomization (default None) and rejects invalid configs."""
+    for builtin in ("laptop", "desk_lamp", "3d_printer", "poppy"):
+        assert get_object_spec(builtin).domain_randomization is None
+
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="dr_laptop", objects_dir=tmp_path)
+    cfg_path = dest / "object.yaml"
+    base_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+
+    # Omitted -> None.
+    assert get_object_spec("dr_laptop", objects_dir=tmp_path).domain_randomization is None
+
+    # Empty mapping -> inactive default config.
+    cfg = dict(base_cfg, domain_randomization={})
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    spec_empty = get_object_spec("dr_laptop", objects_dir=tmp_path)
+    assert spec_empty.domain_randomization == DomainRandomizationConfig()
+    assert spec_empty.domain_randomization is not None
+    assert spec_empty.domain_randomization.is_active is False
+
+    # Full valid config parses cleanly.
+    cfg = dict(
+        base_cfg,
+        domain_randomization={
+            "friction_scale": [0.6, 1.4],
+            "mass_scale": [0.85, 1.15],
+            "action_delay_steps": 2,
+            "imu_noise_std": 0.02,
+            "push_interval_steps": 100,
+            "push_vel_std": 0.15,
+        },
+    )
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    spec_full = get_object_spec("dr_laptop", objects_dir=tmp_path)
+    dr = spec_full.domain_randomization
+    assert dr is not None
+    assert dr.enabled is True
+    assert dr.is_active is True
+    assert dr.friction_scale == (0.6, 1.4)
+    assert dr.mass_scale == (0.85, 1.15)
+    assert dr.action_delay_steps == 2
+    assert dr.imu_noise_std == pytest.approx(0.02)
+    assert dr.push_interval_steps == 100
+    assert dr.push_vel_std == pytest.approx(0.15)
+
+    # Explicit enabled: false parses and marks config inactive.
+    cfg["domain_randomization"]["enabled"] = False
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    spec_disabled = get_object_spec("dr_laptop", objects_dir=tmp_path)
+    assert spec_disabled.domain_randomization is not None
+    assert spec_disabled.domain_randomization.enabled is False
+    assert spec_disabled.domain_randomization.is_active is False
+
+    # Invalid YAML structures and values raise clear TypeError / ValueError.
+    invalid_cases: list[tuple[object, type[Exception]]] = [
+        (["not", "a", "dict"], TypeError),
+        (True, TypeError),
+        ({"unknown_field": 1}, ValueError),
+        ({"enabled": "yes"}, TypeError),
+        ({"friction_scale": [0.5]}, ValueError),
+        ({"friction_scale": [1.2, 0.8]}, ValueError),
+        ({"friction_scale": [0.0, 1.2]}, ValueError),
+        ({"friction_scale": [-0.5, 1.2]}, ValueError),
+        ({"friction_scale": [True, 1.2]}, TypeError),
+        ({"friction_scale": [0.5, float("inf")]}, ValueError),
+        ({"mass_scale": [0.8, 0.7]}, ValueError),
+        ({"mass_scale": [0.0, 1.0]}, ValueError),
+        ({"action_delay_steps": -1}, ValueError),
+        ({"action_delay_steps": 1.5}, TypeError),
+        ({"action_delay_steps": True}, TypeError),
+        ({"imu_noise_std": -0.01}, ValueError),
+        ({"imu_noise_std": float("nan")}, ValueError),
+        ({"imu_noise_std": False}, TypeError),
+        ({"push_interval_steps": -5}, ValueError),
+        ({"push_interval_steps": True}, TypeError),
+        ({"push_vel_std": -0.1}, ValueError),
+        ({"push_vel_std": float("inf")}, ValueError),
+        ({"push_vel_std": False}, TypeError),
+    ]
+    for bad_dr, exc_type in invalid_cases:
+        bad_cfg = dict(base_cfg, domain_randomization=bad_dr)
+        cfg_path.write_text(yaml.safe_dump(bad_cfg, sort_keys=False), encoding="utf-8")
+        with pytest.raises(exc_type):
+            get_object_spec("dr_laptop", objects_dir=tmp_path)

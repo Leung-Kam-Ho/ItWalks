@@ -12,13 +12,19 @@ import yaml
 
 from itwalks.env import ItWalksEnv
 from itwalks.ppo import PPOConfig
-from itwalks.registry import ActuatorConfig, ObjectSpec, get_object_spec
+from itwalks.registry import (
+    ActuatorConfig,
+    DomainRandomizationConfig,
+    ObjectSpec,
+    get_object_spec,
+)
 from itwalks.rewards import RewardContext
 from itwalks.scene_builder import (
     build_race_model,
     build_single_object_model,
     compute_object_observation,
     describe_observation_layout,
+    map_normalized_action,
 )
 from itwalks.urdf_loader import scaffold_urdf_object
 
@@ -569,6 +575,338 @@ def test_step_refreshes_kinematics_contacts_and_preserves_actuator_force(
         assert checked_steps == len(actions)
     finally:
         env.close()
+
+
+def test_domain_randomization_disabled_preserves_exact_determinism() -> None:
+    """Omitting or disabling domain_randomization produces bit-for-bit identical rollouts."""
+    base_spec = get_object_spec("laptop")
+    dr_cfg = DomainRandomizationConfig(
+        friction_scale=(0.5, 1.5),
+        mass_scale=(0.8, 1.2),
+        action_delay_steps=2,
+        imu_noise_std=0.05,
+        push_interval_steps=5,
+        push_vel_std=0.2,
+    )
+    dr_spec = replace(base_spec, domain_randomization=dr_cfg)
+    disabled_spec = replace(base_spec, domain_randomization=replace(dr_cfg, enabled=False))
+
+    env_nominal = ItWalksEnv(base_spec)
+    env_forced_off = ItWalksEnv(dr_spec, domain_randomization=False)
+    env_yaml_off = ItWalksEnv(disabled_spec)
+    try:
+        assert not env_nominal.domain_randomization_enabled
+        assert not env_forced_off.domain_randomization_enabled
+        assert not env_yaml_off.domain_randomization_enabled
+
+        obs_a, _ = env_nominal.reset(seed=7)
+        obs_b, _ = env_forced_off.reset(seed=7)
+        obs_c, _ = env_yaml_off.reset(seed=7)
+        assert np.array_equal(obs_a, obs_b)
+        assert np.array_equal(obs_a, obs_c)
+
+        for step_idx in range(25):
+            act = np.array([np.sin(0.4 * (step_idx + 1))], dtype=np.float32)
+            out_a = env_nominal.step(act)
+            out_b = env_forced_off.step(act)
+            out_c = env_yaml_off.step(act)
+            assert np.array_equal(out_a[0], out_b[0])
+            assert np.array_equal(out_a[0], out_c[0])
+            assert out_a[1] == out_b[1] == out_c[1]
+            assert np.array_equal(env_nominal.data.qpos, env_forced_off.data.qpos)
+            assert np.array_equal(env_nominal.data.qvel, env_yaml_off.data.qvel)
+    finally:
+        env_nominal.close()
+        env_forced_off.close()
+        env_yaml_off.close()
+
+
+def test_domain_randomization_seeded_reproducibility_mass_friction_and_restoration() -> None:
+    """DR samples friction & mass/inertia deterministically per seed and restores nominal cleanly."""
+    base_spec = get_object_spec("laptop")
+    dr_cfg = DomainRandomizationConfig(
+        friction_scale=(0.55, 1.45),
+        mass_scale=(0.80, 1.25),
+        action_delay_steps=2,
+        imu_noise_std=0.03,
+        push_interval_steps=10,
+        push_vel_std=0.15,
+    )
+    dr_spec = replace(base_spec, domain_randomization=dr_cfg)
+
+    env_ref = ItWalksEnv(base_spec)
+    env = ItWalksEnv(dr_spec)
+    warnings_seen: list[str] = []
+    mujoco.set_mju_user_warning(warnings_seen.append)
+    try:
+        assert env.domain_randomization_enabled
+        nominal_friction = env_ref.model.geom_friction.copy()
+        nominal_mass = env_ref.model.body_mass.copy()
+        nominal_inertia = env_ref.model.body_inertia.copy()
+        nominal_subtreemass = env_ref.model.body_subtreemass.copy()
+        nominal_dof_m0 = env_ref.model.dof_M0.copy()
+
+        # 1. Seeded reproducibility: seed=17 -> seed=99 -> seed=17 reproduces bit-for-bit.
+        obs_17_a, _ = env.reset(seed=17)
+        state_17_a = env.domain_randomization_state
+        friction_17_a = env.model.geom_friction.copy()
+        mass_17_a = env.model.body_mass.copy()
+        inertia_17_a = env.model.body_inertia.copy()
+        traj_17_a = []
+        for s in range(25):
+            act = np.array([np.cos(0.3 * s)], dtype=np.float32)
+            o, r, _, _, _ = env.step(act)
+            traj_17_a.append((o.copy(), r))
+
+        # Verify scales stay strictly within bounds and inertia scales proportionally with mass.
+        assert 0.55 <= state_17_a["friction_scale"] <= 1.45
+        assert np.allclose(friction_17_a, nominal_friction * state_17_a["friction_scale"])
+        mass_ids = np.where(nominal_mass > 0.0)[0]
+        assert len(mass_ids) >= 2
+        assert np.all(state_17_a["mass_scales"] >= 0.80)
+        assert np.all(state_17_a["mass_scales"] <= 1.25)
+        assert np.allclose(mass_17_a[mass_ids], nominal_mass[mass_ids] * state_17_a["mass_scales"])
+        assert np.allclose(
+            inertia_17_a[mass_ids],
+            nominal_inertia[mass_ids] * state_17_a["mass_scales"][:, None],
+        )
+        # Derived MuJoCo mass constants (mj_setConst) reflect the randomized masses.
+        assert env.model.body_subtreemass[0] == pytest.approx(float(np.sum(mass_17_a)))
+
+        # Run a different seed and confirm parameters actually vary across seeds.
+        env.reset(seed=99)
+        state_99 = env.domain_randomization_state
+        assert state_99["friction_scale"] != state_17_a["friction_scale"]
+        assert not np.allclose(state_99["mass_scales"], state_17_a["mass_scales"])
+
+        # Re-seed with 17: must match run A bit-for-bit (no compounding across resets).
+        obs_17_b, _ = env.reset(seed=17)
+        assert np.array_equal(obs_17_a, obs_17_b)
+        assert np.array_equal(env.model.geom_friction, friction_17_a)
+        assert np.array_equal(env.model.body_mass, mass_17_a)
+        assert np.array_equal(env.model.body_inertia, inertia_17_a)
+        for s in range(25):
+            act = np.array([np.cos(0.3 * s)], dtype=np.float32)
+            o, r, _, _, _ = env.step(act)
+            assert np.array_equal(o, traj_17_a[s][0])
+            assert r == traj_17_a[s][1]
+
+        # 2. Per-episode disable via reset(options=...) restores nominal physics cleanly.
+        obs_opt_off, _ = env.reset(seed=5, options={"domain_randomization": False})
+        obs_ref_5, _ = env_ref.reset(seed=5)
+        assert not env.domain_randomization_state["active"]
+        assert np.array_equal(env.model.geom_friction, nominal_friction)
+        assert np.array_equal(env.model.body_mass, nominal_mass)
+        assert np.array_equal(env.model.body_inertia, nominal_inertia)
+        assert np.allclose(env.model.body_subtreemass, nominal_subtreemass, atol=0.0)
+        assert np.allclose(env.model.dof_M0, nominal_dof_m0, atol=0.0)
+        assert np.array_equal(obs_opt_off, obs_ref_5)
+
+        # Next reset without options re-applies configured DR.
+        env.reset(seed=17)
+        assert env.domain_randomization_state["active"]
+        assert np.array_equal(env.model.body_mass, mass_17_a)
+
+        # 3. Persistent disable via set_domain_randomization(False) immediately restores nominal.
+        env.set_domain_randomization(False)
+        assert not env.domain_randomization_enabled
+        assert np.array_equal(env.model.geom_friction, nominal_friction)
+        assert np.array_equal(env.model.body_mass, nominal_mass)
+        assert np.array_equal(env.model.body_inertia, nominal_inertia)
+        obs_off, _ = env.reset(seed=5)
+        assert np.array_equal(obs_off, obs_ref_5)
+
+        # Re-enabling works cleanly.
+        env.set_domain_randomization(True)
+        assert env.domain_randomization_enabled
+        obs_reenabled, _ = env.reset(seed=17)
+        assert np.array_equal(obs_reenabled, obs_17_a)
+        assert not warnings_seen, f"Unexpected MuJoCo warnings: {warnings_seen}"
+    finally:
+        env.close()
+        env_ref.close()
+        mujoco.set_mju_user_warning(None)
+
+
+def test_domain_randomization_action_delay_fifo() -> None:
+    """action_delay_steps simulates 0..N step servo latency via an exact FIFO action queue."""
+    base_spec = get_object_spec("laptop")
+    dr_spec = replace(
+        base_spec,
+        domain_randomization=DomainRandomizationConfig(action_delay_steps=3),
+    )
+    env = ItWalksEnv(dr_spec)
+    try:
+        seen_delays: set[int] = set()
+        seed_with_delay_ge_2: int | None = None
+        for seed in range(40):
+            env.reset(seed=seed)
+            delay = env.domain_randomization_state["action_delay_steps"]
+            assert 0 <= delay <= 3
+            seen_delays.add(delay)
+            if delay >= 2 and seed_with_delay_ge_2 is None:
+                seed_with_delay_ge_2 = seed
+        assert seen_delays == {0, 1, 2, 3}
+        assert seed_with_delay_ge_2 is not None
+
+        env.reset(seed=seed_with_delay_ge_2)
+        delay = env.domain_randomization_state["action_delay_steps"]
+        assert delay >= 2
+
+        actions = [
+            np.array([0.9], dtype=np.float32),
+            np.array([-0.6], dtype=np.float32),
+            np.array([0.4], dtype=np.float32),
+            np.array([-0.2], dtype=np.float32),
+            np.array([0.75], dtype=np.float32),
+            np.array([-0.85], dtype=np.float32),
+        ]
+        zero_ctrl = map_normalized_action(env.obj_slice, np.zeros(env.act_dim, dtype=np.float32))
+        for idx, act in enumerate(actions):
+            env.step(act)
+            # prev_action reflects the commanded action (as on real hardware).
+            assert np.allclose(env.prev_action, act)
+            expected_ctrl = (
+                zero_ctrl
+                if idx < delay
+                else map_normalized_action(env.obj_slice, actions[idx - delay])
+            )
+            assert np.allclose(env.data.ctrl[env.obj_slice.actuator_ids], expected_ctrl, atol=1e-6)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("obs_mode", ["imu", "full", "servo_only"])
+def test_domain_randomization_imu_noise_targets_only_imu_channels(obs_mode: str) -> None:
+    """imu_noise_std adds Gaussian noise exclusively to gravity_local and ang_vel_local."""
+    std = 0.08
+    base_spec = get_object_spec("laptop")
+    dr_spec = replace(
+        base_spec,
+        domain_randomization=DomainRandomizationConfig(imu_noise_std=std),
+    )
+    env = ItWalksEnv(dr_spec, obs_mode=obs_mode)  # type: ignore[arg-type]
+    try:
+        layout = describe_observation_layout(
+            obs_mode,  # type: ignore[arg-type]
+            len(env.obj_slice.joint_qpos_adrs),
+            env.act_dim,
+        )
+        imu_mask = np.zeros(env.observation_space.shape[0], dtype=bool)
+        for entry in layout:
+            if entry["name"] in ("gravity_local", "ang_vel_local"):
+                imu_mask[int(entry["start"]) : int(entry["end"])] = True
+
+        obs, _ = env.reset(seed=42)
+        clean_0 = compute_object_observation(
+            env.model, env.data, env.obj_slice, env.prev_action, obs_mode=obs_mode  # type: ignore[arg-type]
+        )
+        assert np.array_equal(obs[~imu_mask], clean_0[~imu_mask])
+
+        deltas: list[np.ndarray] = []
+        if np.any(imu_mask):
+            deltas.append(obs[imu_mask] - clean_0[imu_mask])
+        for step_idx in range(60):
+            act = np.array([np.sin(0.2 * step_idx)], dtype=np.float32)
+            obs, _, term, trunc, _ = env.step(act)
+            assert not term and not trunc
+            clean = compute_object_observation(
+                env.model, env.data, env.obj_slice, env.prev_action, obs_mode=obs_mode  # type: ignore[arg-type]
+            )
+            # Non-IMU channels must remain completely untouched.
+            assert np.array_equal(obs[~imu_mask], clean[~imu_mask])
+            if np.any(imu_mask):
+                deltas.append(obs[imu_mask] - clean[imu_mask])
+
+        if obs_mode == "servo_only":
+            assert not np.any(imu_mask)
+        else:
+            stacked = np.concatenate(deltas)
+            assert np.any(np.abs(stacked) > 1e-3)
+            # Empirical std over 61 * 6 = 366 samples should closely track configured std=0.08.
+            assert float(np.std(stacked)) == pytest.approx(std, rel=0.35)
+    finally:
+        env.close()
+
+
+def test_domain_randomization_velocity_pushes() -> None:
+    """push_interval_steps and push_vel_std inject horizontal root velocity perturbations on cadence."""
+    base_spec = get_object_spec("laptop")
+    dr_spec = replace(
+        base_spec,
+        domain_randomization=DomainRandomizationConfig(
+            push_interval_steps=5,
+            push_vel_std=0.3,
+        ),
+    )
+    env_nom = ItWalksEnv(base_spec)
+    env_push = ItWalksEnv(dr_spec)
+    try:
+        obs_n, _ = env_nom.reset(seed=3)
+        obs_p, _ = env_push.reset(seed=3)
+        assert np.array_equal(obs_n, obs_p)
+
+        zero_act = np.zeros(env_nom.act_dim, dtype=np.float32)
+        for step_idx in range(1, 5):
+            on, _, _, _, _ = env_nom.step(zero_act)
+            op, _, _, _, _ = env_push.step(zero_act)
+            assert env_push.domain_randomization_state["push_count"] == 0
+            assert np.array_equal(on, op)
+            assert np.array_equal(env_nom.data.qvel, env_push.data.qvel)
+
+        # Step 5 triggers the first push -> horizontal root velocity / position diverges cleanly.
+        env_nom.step(zero_act)
+        obs_p5, rew_p5, _, _, info_p5 = env_push.step(zero_act)
+        assert env_push.domain_randomization_state["push_count"] == 1
+        assert np.all(np.isfinite(obs_p5)) and np.isfinite(rew_p5)
+        assert not info_p5.get("unstable", False)
+        qvel_adr = env_push.obj_slice.root_qvel_adr
+        assert not np.allclose(
+            env_push.data.qvel[qvel_adr : qvel_adr + 2],
+            env_nom.data.qvel[qvel_adr : qvel_adr + 2],
+            atol=1e-4,
+        )
+
+        # Steps 6..10 trigger the second push on step 10.
+        for _ in range(5):
+            env_push.step(zero_act)
+        assert env_push.domain_randomization_state["push_count"] == 2
+    finally:
+        env_nom.close()
+        env_push.close()
+
+
+@pytest.mark.parametrize("object_name", ["laptop", "desk_lamp", "3d_printer", "poppy"])
+def test_domain_randomization_all_features_stable_without_warnings(object_name: str) -> None:
+    """Enabling all DR features together produces finite states and zero MuJoCo warnings."""
+    dr_cfg = DomainRandomizationConfig(
+        friction_scale=(0.6, 1.4),
+        mass_scale=(0.85, 1.15),
+        action_delay_steps=2,
+        imu_noise_std=0.02,
+        push_interval_steps=15,
+        push_vel_std=0.15,
+    )
+    spec = replace(get_object_spec(object_name), domain_randomization=dr_cfg)
+    warnings_seen: list[str] = []
+    mujoco.set_mju_user_warning(warnings_seen.append)
+    env = ItWalksEnv(spec)
+    try:
+        for seed in (0, 1):
+            obs, _ = env.reset(seed=seed)
+            assert np.all(np.isfinite(obs))
+            for step_idx in range(35):
+                act = np.sin(np.full(env.act_dim, step_idx * 0.2, dtype=np.float32))
+                obs, reward, terminated, truncated, info = env.step(act)
+                assert np.all(np.isfinite(obs))
+                assert np.isfinite(reward)
+                assert not info.get("unstable", False)
+                if terminated or truncated:
+                    break
+        assert not warnings_seen, f"Unexpected MuJoCo warnings on {object_name}: {warnings_seen}"
+    finally:
+        env.close()
+        mujoco.set_mju_user_warning(None)
 
 
 def test_phase_clock_hz_yaml_parsing_validation_and_env_obs(tmp_path: Path) -> None:

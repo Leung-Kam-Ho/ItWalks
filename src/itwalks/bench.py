@@ -218,6 +218,7 @@ def benchmark_object(
     random_policy: bool = False,
     stochastic: bool = False,
     seed_start: int = 0,
+    domain_randomization: bool = False,
 ) -> BenchmarkResult:
     """Run headless multi-seed rollouts and collect servo telemetry + stability audit."""
     if seeds < 1:
@@ -254,7 +255,12 @@ def benchmark_object(
         resolved_ckpt = str(ckpt_path)
         policy_mode = "stochastic" if stochastic else "deterministic"
 
-    env = ItWalksEnv(spec, obs_mode=obs_mode, phase_clock_hz=phase_clock_hz)
+    env = ItWalksEnv(
+        spec,
+        obs_mode=obs_mode,
+        phase_clock_hz=phase_clock_hz,
+        domain_randomization=domain_randomization,
+    )
     env.max_steps = eval_steps
 
     # Telemetry accumulators across all valid steps & seeds.

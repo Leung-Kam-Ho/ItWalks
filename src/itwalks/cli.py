@@ -97,6 +97,11 @@ def train_cmd(
         min=1,
         help="Number of fixed seeds used per deterministic evaluation.",
     ),
+    domain_randomization: bool = typer.Option(
+        True,
+        "--domain-randomization/--no-domain-randomization",
+        help="Enable object.yaml domain_randomization during training (if configured).",
+    ),
     resume: bool = typer.Option(
         False, "--resume", help="Continue fine-tuning from existing best.pt/latest.pt checkpoint."
     ),
@@ -126,6 +131,7 @@ def train_cmd(
         obs_mode=obs_mode,
         eval_interval=eval_interval,
         eval_seeds=eval_seeds,
+        domain_randomization=domain_randomization,
         resume=resume,
     )
     train_ppo(object_name, config=cfg)
@@ -142,6 +148,11 @@ def eval_cmd(
         False, "--stochastic", help="Sample actions from policy std instead of deterministic mean."
     ),
     seed: int = typer.Option(0, help="Reset seed."),
+    domain_randomization: bool = typer.Option(
+        False,
+        "--domain-randomization",
+        help="Enable object.yaml domain_randomization during evaluation (disabled by default).",
+    ),
 ) -> None:
     """Watch a trained object live in the interactive 3D MuJoCo viewer."""
     evaluate_interactive(
@@ -152,6 +163,7 @@ def eval_cmd(
         random_policy=random,
         stochastic=stochastic,
         seed=seed,
+        domain_randomization=domain_randomization,
     )
 
 
@@ -180,6 +192,11 @@ def bench_cmd(
     json_output: bool = typer.Option(
         False, "--json", help="Emit machine-readable JSON instead of the formatted table."
     ),
+    domain_randomization: bool = typer.Option(
+        False,
+        "--domain-randomization",
+        help="Enable object.yaml domain_randomization during benchmarking (disabled by default).",
+    ),
 ) -> None:
     """Run headless multi-seed benchmark, servo telemetry, and stability audit."""
     result = benchmark_object(
@@ -190,6 +207,7 @@ def bench_cmd(
         checkpoint_dir=checkpoint_dir,
         random_policy=random,
         stochastic=stochastic,
+        domain_randomization=domain_randomization,
     )
     if json_output:
         typer.echo(json.dumps(result.to_dict(), indent=2, allow_nan=False))
@@ -214,6 +232,11 @@ def render_cmd(
         False, "--stochastic", help="Sample actions from policy std instead of deterministic mean."
     ),
     seed: int = typer.Option(0, help="Reset seed."),
+    domain_randomization: bool = typer.Option(
+        False,
+        "--domain-randomization",
+        help="Enable object.yaml domain_randomization during rendering (disabled by default).",
+    ),
 ) -> None:
     """Render an MP4 video of a single object walking."""
     output_path = out if out is not None else Path("renders") / f"{object_name}.mp4"
@@ -231,6 +254,7 @@ def render_cmd(
         random_policy=random,
         stochastic=stochastic,
         seed=seed,
+        domain_randomization=domain_randomization,
     )
 
 
