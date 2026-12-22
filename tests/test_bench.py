@@ -356,7 +356,7 @@ def test_bench_per_joint_telemetry_and_gear_scaling() -> None:
 
 def test_servo_presets_and_feasibility_classifications() -> None:
     """Built-in presets and custom limits accurately flag OK, THERMAL WARN, and OVERLOAD."""
-    for preset_name in ("st3215-7v4", "st3215-12v", "xl430", "mg996r"):
+    for preset_name in ("st3215-7v4", "st3215-12v", "st3215-hs", "xl430", "mg996r"):
         assert preset_name in SERVO_PRESETS
         spec = resolve_servo_spec(servo=preset_name.upper())
         assert spec is not None
@@ -589,11 +589,11 @@ def test_desk_lamp_st3215_spec_stability_and_reward_audit() -> None:
         seeds=2,
         steps=15,
         random_policy=True,
-        servo="st3215-12v",
+        servo="st3215-hs",
     )
     assert res.stability_ok is True
     assert len(res.stability_audit) == 3
     assert len(res.joint_telemetry) == 3
-    assert res.servo is not None and res.servo.name == "st3215-12v"
+    assert res.servo is not None and res.servo.name == "st3215-hs"
     assert "st3215_env_max" in res.extra_info
     assert "base_in_air" in res.extra_info

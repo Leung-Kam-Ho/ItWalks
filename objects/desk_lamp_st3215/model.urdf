@@ -110,7 +110,7 @@
     <child link="lower_arm"/>
     <origin xyz="-0.028 0 0.020" rpy="0 -0.20 0"/>
     <axis xyz="0 1 0"/>
-    <limit lower="-1.1" upper="1.1" effort="2.94" velocity="6.28"/>
+    <limit lower="-1.1" upper="1.1" effort="1.96" velocity="11.10"/>
     <dynamics damping="0.06"/>
   </joint>
 
@@ -156,7 +156,7 @@
     <child link="upper_arm"/>
     <origin xyz="0 0 0.250" rpy="0 0.20 0"/>
     <axis xyz="0 1 0"/>
-    <limit lower="-1.25" upper="0.78" effort="2.94" velocity="6.28"/>
+    <limit lower="-1.25" upper="0.78" effort="1.96" velocity="11.10"/>
     <dynamics damping="0.06"/>
   </joint>
 
@@ -217,7 +217,7 @@
     <child link="shade_head"/>
     <origin xyz="0.210 0 0" rpy="0 0 0"/>
     <axis xyz="0 1 0"/>
-    <limit lower="-1.50" upper="0.85" effort="2.94" velocity="6.28"/>
+    <limit lower="-1.50" upper="0.85" effort="1.96" velocity="11.10"/>
     <dynamics damping="0.06"/>
   </joint>
 </robot>
