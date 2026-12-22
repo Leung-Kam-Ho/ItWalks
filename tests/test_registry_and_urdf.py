@@ -29,6 +29,7 @@ def test_registry_discovers_builtin_objects() -> None:
     expected = {
         "3d_printer",
         "desk_lamp",
+        "desk_lamp_st3215",
         "filing_cabinet",
         "laptop",
         "office_chair",
@@ -630,7 +631,9 @@ def test_import_lightweight_crawler_stability_guard_and_tiny_urdf_damping(tmp_pa
         mujoco.set_mju_user_warning(None)
 
 
-@pytest.mark.parametrize("object_name", ["laptop", "stapler", "desk_lamp", "poppy", "filing_cabinet"])
+@pytest.mark.parametrize(
+    "object_name", ["laptop", "stapler", "desk_lamp", "desk_lamp_st3215", "poppy", "filing_cabinet"]
+)
 def test_builtin_urdf_joint_damping_only_sets_linear_term(object_name: str) -> None:
     """spec.joint_damping sets only linear damping (never MuJoCo 4.x quadratic/cubic damping)."""
     warnings_seen: list[str] = []

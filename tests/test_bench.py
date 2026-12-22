@@ -575,3 +575,25 @@ def test_bench_csv_and_plot_exports_and_cli(tmp_path: Path) -> None:
     with Image.open(plot_fr_only) as img2:
         assert img2.format == "PNG"
         assert img2.width >= 800
+
+
+def test_desk_lamp_st3215_spec_stability_and_reward_audit() -> None:
+    """desk_lamp_st3215 compiles cleanly, passes implicitfast stability audit, and reports st3215_env_max."""
+    spec = get_object_spec("desk_lamp_st3215")
+    assert spec.phase_clock_hz == (1.0, 2.0)
+    assert spec.default_envs == 16
+    assert len(spec.actuators) == 3
+
+    res = benchmark_object(
+        "desk_lamp_st3215",
+        seeds=2,
+        steps=15,
+        random_policy=True,
+        servo="st3215-12v",
+    )
+    assert res.stability_ok is True
+    assert len(res.stability_audit) == 3
+    assert len(res.joint_telemetry) == 3
+    assert res.servo is not None and res.servo.name == "st3215-12v"
+    assert "st3215_env_max" in res.extra_info
+    assert "base_in_air" in res.extra_info
