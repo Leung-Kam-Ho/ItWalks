@@ -28,6 +28,7 @@ Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop �
   - `filing_cabinet` — slams 3 sliding drawers in and out to scoot forward
   - `laptop` — flaps its hinged display like a clam
   - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a balanced Z-stance URDF and custom 4-phase 1 Hz crouch → single-arc hop → cushion → forward-scan settle reward — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
+  - `desk_lamp_st3215` — lightweight `0.51 kg` 3D-printed carbon/PLA desk lamp (`22 cm + 19 cm` arms) specifically sized and reward-shaped to hop upright within real **Feetech ST3215 (12 V)** servo torque, speed, linear envelope, and thermal limits (`OK` on all 3 joints)
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
@@ -373,6 +374,7 @@ ItWalks/
 │   ├── filing_cabinet/      # URDF + object.yaml (3 sliding drawers)
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
 │   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
+│   ├── desk_lamp_st3215/    # 0.51 kg ST3215-12V hardware-feasible hopping desk lamp URDF + envelope-shaped reward.py
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO

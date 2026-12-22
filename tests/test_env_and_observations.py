@@ -31,6 +31,7 @@ from itwalks.urdf_loader import scaffold_urdf_object
 ALL_OBJECT_NAMES = [
     "3d_printer",
     "desk_lamp",
+    "desk_lamp_st3215",
     "filing_cabinet",
     "laptop",
     "office_chair",
