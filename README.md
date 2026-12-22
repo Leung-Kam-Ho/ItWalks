@@ -213,6 +213,18 @@ Run a headless multi-seed evaluation, per-joint generalized torque/speed/power t
 | `mg996r` | TowerPro MG996R (6V) | `1.08 N·m` | `71 RPM` (`7.44 rad/s`) | `0.32 N·m` |
 | `xm430` | Dynamixel XM430-W350 (12V) | `4.10 N·m` | `46 RPM` (`4.82 rad/s`) | `1.23 N·m` |
 
+**Examples:**
+```bash
+# Audit a trained policy against a Feetech ST3215 (7.4V) and export envelope PNG + per-step CSV
+uv run itwalks bench desk_lamp --servo st3215-7v4 --plot renders/desk_lamp_envelope.png --csv renders/desk_lamp_telemetry.csv
+
+# Audit against custom servo limits and emit machine-readable JSON
+uv run itwalks bench desk_lamp --stall-torque 15.0 --no-load-rpm 120 --continuous-ratio 0.30 --json
+
+# Audit untrained physics & stability bounds without a checkpoint
+uv run itwalks bench desk_lamp --random --seeds 5 --plot renders/desk_lamp_forcerange.png
+```
+
 ### `itwalks render <object_name>`
 Render an offscreen MP4 video of a single object walking with optional caption overlays and live torque HUD.
 
@@ -234,6 +246,15 @@ Render an offscreen MP4 video of a single object walking with optional caption o
 | `--torque-hud` | `False` | Draw live color-coded per-joint torque utilization bars on the video |
 | `--servo TEXT` | `None` | Servo preset for `--torque-hud` reference scale (default: actuator `forcerange`) |
 | `--stall-torque FLOAT` | `None` | Custom stall torque reference in N·m for `--torque-hud` scale |
+
+**Examples:**
+```bash
+# Render with live per-joint torque bars scaled to each actuator's forcerange
+uv run itwalks render desk_lamp --torque-hud --out renders/desk_lamp_torque_hud.mp4
+
+# Render with live torque bars scaled to a specific physical servo (or custom --stall-torque)
+uv run itwalks render laptop --torque-hud --servo st3215-7v4 --out renders/laptop_torque_hud.mp4
+```
 
 ### `itwalks race <object_1> <object_2> [...]`
 Pit multiple objects side-by-side in one combined MuJoCo race arena, print final standings, and export an MP4.
