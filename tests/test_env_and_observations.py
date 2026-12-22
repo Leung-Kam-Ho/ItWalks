@@ -569,3 +569,100 @@ def test_step_refreshes_kinematics_contacts_and_preserves_actuator_force(
         assert checked_steps == len(actions)
     finally:
         env.close()
+
+
+def test_phase_clock_hz_yaml_parsing_validation_and_env_obs(tmp_path: Path) -> None:
+    """object.yaml parses optional phase_clock_hz, rejects invalid specs, and drives ItWalksEnv obs."""
+    assert get_object_spec("laptop").phase_clock_hz == (1.0, 2.5)
+    assert get_object_spec("desk_lamp").phase_clock_hz == (1.0, 2.5)
+
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="harmonic_laptop", objects_dir=tmp_path)
+    cfg_path = dest / "object.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+
+    # Default when omitted is (1.0, 2.5).
+    assert get_object_spec("harmonic_laptop", objects_dir=tmp_path).phase_clock_hz == (1.0, 2.5)
+
+    # Custom integer harmonics parse cleanly as tuple[float, float].
+    raw_cfg["phase_clock_hz"] = [1.0, 2.0]
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    spec = get_object_spec("harmonic_laptop", objects_dir=tmp_path)
+    assert spec.phase_clock_hz == (1.0, 2.0)
+
+    # Invalid values raise ValueError or TypeError.
+    for bad_val, exc_type in (
+        ([1.0], ValueError),
+        ([1.0, 2.0, 3.0], ValueError),
+        ([0.0, 2.0], ValueError),
+        ([1.0, -2.0], ValueError),
+        ([float("nan"), 2.0], ValueError),
+        ([1.0, float("inf")], ValueError),
+        ([True, 2.0], TypeError),
+        ("1.0, 2.0", TypeError),
+        (1.0, TypeError),
+        ({"f1": 1.0, "f2": 2.0}, TypeError),
+    ):
+        bad_cfg = dict(raw_cfg)
+        bad_cfg["phase_clock_hz"] = bad_val
+        cfg_path.write_text(yaml.safe_dump(bad_cfg, sort_keys=False), encoding="utf-8")
+        with pytest.raises(exc_type, match="phase_clock_hz"):
+            get_object_spec("harmonic_laptop", objects_dir=tmp_path)
+
+    # ItWalksEnv uses spec.phase_clock_hz and repeats cleanly at t=1.0 s for [1.0, 2.0].
+    env = ItWalksEnv(spec)
+    try:
+        assert env.phase_clock_hz == (1.0, 2.0)
+        obs0, _ = env.reset(seed=0)
+        assert np.allclose(obs0[-4:], [0.0, 1.0, 0.0, 1.0], atol=1e-6)
+
+        for step_idx in range(1, 6):
+            obs, _, _, _, _ = env.step(np.zeros(env.act_dim, dtype=np.float32))
+            t = step_idx * env.dt
+            expected_clock = np.array(
+                [
+                    np.sin(2.0 * np.pi * 1.0 * t),
+                    np.cos(2.0 * np.pi * 1.0 * t),
+                    np.sin(2.0 * np.pi * 2.0 * t),
+                    np.cos(2.0 * np.pi * 2.0 * t),
+                ],
+                dtype=np.float32,
+            )
+            assert np.allclose(obs[-4:], expected_clock, atol=1e-6)
+
+        # At t=1.0 s, (1.0, 2.0) returns to [0, 1, 0, 1] while (1.0, 2.5) flips sign to [0, 1, 0, -1].
+        env.data.time = 1.0
+        obs_1s = compute_object_observation(
+            env.model, env.data, env.obj_slice, np.zeros(env.act_dim, dtype=np.float32)
+        )
+        assert np.allclose(obs_1s[-4:], [0.0, 1.0, 0.0, 1.0], atol=1e-6)
+        obs_1s_default = compute_object_observation(
+            env.model,
+            env.data,
+            env.obj_slice,
+            np.zeros(env.act_dim, dtype=np.float32),
+            phase_clock_hz=(1.0, 2.5),
+        )
+        assert np.allclose(obs_1s_default[-4:], [0.0, 1.0, 0.0, -1.0], atol=1e-6)
+    finally:
+        env.close()
+
+    # Explicit phase_clock_hz override on ItWalksEnv takes precedence over spec.phase_clock_hz.
+    env_override = ItWalksEnv(spec, phase_clock_hz=(0.5, 1.5))
+    try:
+        assert env_override.phase_clock_hz == (0.5, 1.5)
+        env_override.reset(seed=0)
+        obs1, _, _, _, _ = env_override.step(np.zeros(env_override.act_dim, dtype=np.float32))
+        t = env_override.dt
+        expected_override = np.array(
+            [
+                np.sin(2.0 * np.pi * 0.5 * t),
+                np.cos(2.0 * np.pi * 0.5 * t),
+                np.sin(2.0 * np.pi * 1.5 * t),
+                np.cos(2.0 * np.pi * 1.5 * t),
+            ],
+            dtype=np.float32,
+        )
+        assert np.allclose(obs1[-4:], expected_override, atol=1e-6)
+    finally:
+        env_override.close()

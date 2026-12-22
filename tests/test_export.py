@@ -411,3 +411,274 @@ int main(void) {
         assert compile_res.returncode == 0, f"C99 compile failed:\n{compile_res.stderr}"
         run_res = subprocess.run([str(c_bin)], capture_output=True, text=True, check=True)
         assert run_res.stdout.startswith("screen_link ")
+
+
+def test_phase_clock_hz_checkpoint_resume_legacy_and_export_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Custom phase_clock_hz persists in checkpoints, validates --resume, preserves legacy (1.0, 2.5), and has exact env/Python/PyTorch/C99 parity."""
+    objects_dir = tmp_path / "objects"
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="harmonic_laptop", objects_dir=objects_dir)
+    cfg_path = dest / "object.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["phase_clock_hz"] = [1.0, 2.0]
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+    monkeypatch.setenv("ITWALKS_OBJECTS_DIR", str(objects_dir))
+
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_path = train_ppo(
+        "harmonic_laptop",
+        config=PPOConfig(
+            total_timesteps=128,
+            num_envs=1,
+            num_steps=64,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=13,
+            checkpoint_dir=str(ckpt_dir),
+        ),
+    )
+    agent, obs_rms, meta = load_policy(ckpt_path)
+    assert meta["phase_clock_hz"] == (1.0, 2.0)
+
+    # Resuming with matching phase_clock_hz succeeds.
+    train_ppo(
+        "harmonic_laptop",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=64,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=14,
+            checkpoint_dir=str(ckpt_dir),
+            resume=True,
+        ),
+    )
+
+    # Resuming after changing phase_clock_hz in object.yaml (to another pair or default) fails.
+    for mismatched in ([1.0, 2.5], [0.5, 1.5], None):
+        bad_cfg = dict(raw_cfg)
+        if mismatched is None:
+            bad_cfg.pop("phase_clock_hz", None)
+        else:
+            bad_cfg["phase_clock_hz"] = mismatched
+        cfg_path.write_text(yaml.safe_dump(bad_cfg, sort_keys=False), encoding="utf-8")
+        with pytest.raises(ValueError, match="phase_clock_hz"):
+            train_ppo(
+                "harmonic_laptop",
+                config=PPOConfig(
+                    total_timesteps=64,
+                    num_envs=1,
+                    num_steps=64,
+                    num_minibatches=2,
+                    update_epochs=1,
+                    hidden_dim=16,
+                    seed=15,
+                    checkpoint_dir=str(ckpt_dir),
+                    resume=True,
+                ),
+            )
+
+    # Legacy checkpoint without phase_clock_hz in metadata defaults to (1.0, 2.5):
+    # - fails to resume when object.yaml has [1.0, 2.0]
+    # - resumes cleanly when object.yaml has default (1.0, 2.5)
+    # - exports using (1.0, 2.5) even if object.yaml currently specifies [1.0, 2.0]
+    legacy_ckpt_dir = tmp_path / "legacy_ckpts"
+    legacy_ckpt_path = legacy_ckpt_dir / "harmonic_laptop" / "best.pt"
+    legacy_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    legacy_state.pop("phase_clock_hz", None)
+    torch.save(legacy_state, legacy_ckpt_path)
+
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="phase_clock_hz"):
+        train_ppo(
+            "harmonic_laptop",
+            config=PPOConfig(
+                total_timesteps=64,
+                num_envs=1,
+                num_steps=64,
+                num_minibatches=2,
+                update_epochs=1,
+                hidden_dim=16,
+                seed=16,
+                checkpoint_dir=str(legacy_ckpt_dir),
+                resume=True,
+            ),
+        )
+
+    legacy_export_dir = tmp_path / "export_legacy_clock"
+    legacy_export_res = export_policy(
+        "harmonic_laptop", output_dir=legacy_export_dir, checkpoint_path=legacy_ckpt_path
+    )
+    assert legacy_export_res.phase_clock_hz == (1.0, 2.5)
+    legacy_payload = json.loads((legacy_export_dir / "policy.json").read_text(encoding="utf-8"))
+    assert legacy_payload["phase_clock_hz"] == [1.0, 2.5]
+    legacy_pt_meta = torch.load(legacy_export_dir / "policy.pt", map_location="cpu", weights_only=False)
+    assert legacy_pt_meta["phase_clock_hz"] == (1.0, 2.5)
+    legacy_header = (legacy_export_dir / "policy.h").read_text(encoding="utf-8")
+    assert "#define ITWALKS_PHASE_CLOCK_HZ_0 1.0f" in legacy_header
+    assert "#define ITWALKS_PHASE_CLOCK_HZ_1 2.5f" in legacy_header
+
+    default_cfg = dict(raw_cfg)
+    default_cfg.pop("phase_clock_hz", None)
+    cfg_path.write_text(yaml.safe_dump(default_cfg, sort_keys=False), encoding="utf-8")
+    train_ppo(
+        "harmonic_laptop",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=64,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=17,
+            checkpoint_dir=str(legacy_ckpt_dir),
+            resume=True,
+        ),
+    )
+    _, _, resumed_legacy_meta = load_policy(legacy_ckpt_dir / "harmonic_laptop" / "latest.pt")
+    assert resumed_legacy_meta["phase_clock_hz"] == (1.0, 2.5)
+
+    # Export the custom (1.0, 2.0) checkpoint while object.yaml has default (1.0, 2.5)
+    # to verify export honors checkpoint metadata over object.yaml.
+    out_dir = tmp_path / "export_harmonic"
+    export_res = export_policy("harmonic_laptop", output_dir=out_dir, checkpoint_path=ckpt_path)
+    assert export_res.phase_clock_hz == (1.0, 2.0)
+
+    payload = json.loads((out_dir / "policy.json").read_text(encoding="utf-8"))
+    assert payload["phase_clock_hz"] == [1.0, 2.0]
+    exported_pt = torch.load(out_dir / "policy.pt", map_location="cpu", weights_only=False)
+    assert exported_pt["phase_clock_hz"] == (1.0, 2.0)
+
+    header_text = (out_dir / "policy.h").read_text(encoding="utf-8")
+    assert "#define ITWALKS_PHASE_CLOCK_HZ_0 1.0f" in header_text
+    assert "#define ITWALKS_PHASE_CLOCK_HZ_1 2.0f" in header_text
+    assert "Phase clock: 1 Hz, 2 Hz" in header_text
+    assert "1 Hz`, `2 Hz" in (out_dir / "README.md").read_text(encoding="utf-8")
+
+    # Restore [1.0, 2.0] in object.yaml and reload latest weights from ckpt_path.
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    agent, obs_rms, _ = load_policy(ckpt_path)
+
+    # Load standalone policy.py and isolated policy_torch.py + policy.pt.
+    py_spec = importlib.util.spec_from_file_location("exported_harmonic_py", out_dir / "policy.py")
+    assert py_spec is not None and py_spec.loader is not None
+    py_mod = importlib.util.module_from_spec(py_spec)
+    py_spec.loader.exec_module(py_mod)
+    py_policy = py_mod.ItWalksPolicy(out_dir / "policy.json")
+    assert py_policy.phase_clock_hz == (1.0, 2.0)
+
+    isolated_torch_dir = tmp_path / "isolated_harmonic_torch"
+    isolated_torch_dir.mkdir()
+    shutil.copy2(out_dir / "policy_torch.py", isolated_torch_dir / "policy_torch.py")
+    shutil.copy2(out_dir / "policy.pt", isolated_torch_dir / "policy.pt")
+    pt_spec = importlib.util.spec_from_file_location(
+        "exported_harmonic_torch", isolated_torch_dir / "policy_torch.py"
+    )
+    assert pt_spec is not None and pt_spec.loader is not None
+    pt_mod = importlib.util.module_from_spec(pt_spec)
+    pt_spec.loader.exec_module(pt_mod)
+    torch_policy = pt_mod.ItWalksTorchPolicy()
+    assert torch_policy.phase_clock_hz == (1.0, 2.0)
+
+    # Multi-step live parity across ItWalksEnv, policy.py, policy_torch.py, and compiled C99 policy.h.
+    env = ItWalksEnv("harmonic_laptop", obs_mode="imu")
+    sensor_trace: list[tuple[list[float], list[float], list[float], list[float]]] = []
+    env_ctrls: list[float] = []
+    try:
+        obs, _ = env.reset(seed=2)
+        py_policy.reset()
+        torch_policy.reset()
+        for step_idx in range(8):
+            grav = obs[0:3].astype(float).tolist()
+            avel = obs[3:6].astype(float).tolist()
+            jpos = obs[6:7].astype(float).tolist()
+            jvel = obs[7:8].astype(float).tolist()
+            sensor_trace.append((grav, avel, jpos, jvel))
+
+            # Verify exact phase_clock and full observation match against ItWalksEnv.
+            py_obs = py_policy.build_obs(jpos, jvel, gravity_local=grav, ang_vel_local=avel)
+            pt_obs = torch_policy.build_obs(jpos, jvel, gravity_local=grav, ang_vel_local=avel)
+            assert np.allclose(py_obs, obs, atol=1e-5)
+            assert np.allclose(pt_obs, obs, atol=1e-5)
+
+            # Confirm step > 0 clock differs markedly from legacy (1.0, 2.5) so parity is non-trivial.
+            if step_idx == 7:
+                t = step_idx * env.dt
+                legacy_s2 = float(np.sin(2.0 * np.pi * 2.5 * t))
+                assert abs(float(obs[-2]) - legacy_s2) > 0.1
+
+            env_act = select_policy_action(agent, obs_rms, obs, stochastic=False)
+            env_ctrl = map_normalized_action(env.obj_slice, env_act)
+            py_ctrl = py_policy.step(jpos, jvel, gravity_local=grav, ang_vel_local=avel, dt=env.dt)
+            pt_ctrl = torch_policy.step(jpos, jvel, gravity_local=grav, ang_vel_local=avel, dt=env.dt)
+
+            assert np.allclose(py_ctrl, env_ctrl, atol=1e-5)
+            assert np.allclose(pt_ctrl, env_ctrl, atol=1e-5)
+            env_ctrls.append(float(env_ctrl[0]))
+
+            obs, _, terminated, truncated, _ = env.step(env_act)
+            assert not terminated and not truncated
+    finally:
+        env.close()
+
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if cc is not None:
+        trace_rows = []
+        for grav, avel, jpos, jvel in sensor_trace:
+            trace_rows.append(
+                f"    {{{{{grav[0]:.8f}f, {grav[1]:.8f}f, {grav[2]:.8f}f}}, "
+                f"{{{avel[0]:.8f}f, {avel[1]:.8f}f, {avel[2]:.8f}f}}, "
+                f"{{{jpos[0]:.8f}f}}, {{{jvel[0]:.8f}f}}}}"
+            )
+        trace_rows_body = ",\n".join(trace_rows)
+        c_src = tmp_path / "test_harmonic_c99.c"
+        c_bin = tmp_path / "test_harmonic_c99"
+        c_src.write_text(
+            f"""#include <stdio.h>
+#include "policy.h"
+
+typedef struct {{
+    float grav[3];
+    float avel[3];
+    float jpos[1];
+    float jvel[1];
+}} step_input_t;
+
+int main(void) {{
+    const step_input_t inputs[{len(sensor_trace)}] = {{
+{trace_rows_body}
+    }};
+    itwalks_policy_state_t st;
+    itwalks_policy_reset(&st);
+    float ctrl[ITWALKS_ACT_DIM];
+    for (int k = 0; k < {len(sensor_trace)}; ++k) {{
+        itwalks_policy_step(
+            &st, inputs[k].grav, inputs[k].avel, inputs[k].jpos, inputs[k].jvel,
+            ITWALKS_CONTROL_DT, ctrl
+        );
+        printf("%.8f\\n", ctrl[0]);
+    }}
+    return 0;
+}}
+""",
+            encoding="utf-8",
+        )
+        compile_res = subprocess.run(
+            [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{out_dir}", str(c_src), "-lm", "-o", str(c_bin)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert compile_res.returncode == 0, f"C99 compile failed:\n{compile_res.stderr}"
+        run_res = subprocess.run([str(c_bin)], capture_output=True, text=True, check=True)
+        c_vals = [float(line.strip()) for line in run_res.stdout.strip().splitlines()]
+        assert len(c_vals) == len(env_ctrls)
+        for c_val, env_val in zip(c_vals, env_ctrls, strict=True):
+            assert c_val == pytest.approx(env_val, abs=1e-4)

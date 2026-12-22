@@ -7,7 +7,12 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 
-from itwalks.registry import ObjectSpec, ObsMode, validate_obs_mode
+from itwalks.registry import (
+    ObjectSpec,
+    ObsMode,
+    validate_obs_mode,
+    validate_phase_clock_hz,
+)
 from itwalks.urdf_loader import load_object_mjspec
 
 ARENA_XML = """
@@ -345,6 +350,7 @@ def compute_object_observation(
     obj_slice: ObjectSlice,
     prev_action: np.ndarray,
     obs_mode: ObsMode = "imu",
+    phase_clock_hz: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Compute the standardized yaw-invariant RL observation vector for an object.
 
@@ -354,20 +360,23 @@ def compute_object_observation(
     - ``"servo_only"``: ``[j_pos, j_vel, prev_action, phase_clock]``
     """
     mode = validate_obs_mode(obs_mode)
+    f1, f2 = validate_phase_clock_hz(
+        obj_slice.spec.phase_clock_hz if phase_clock_hz is None else phase_clock_hz
+    )
 
     j_pos = data.qpos[obj_slice.joint_qpos_adrs]
     j_vel = np.clip(data.qvel[obj_slice.joint_qvel_adrs], -20.0, 20.0)
 
-    # Multi-frequency phase clock (1.0 Hz & 2.5 Hz) lets deterministic policies
-    # sustain rhythmic shaking, rocking, and hopping gaits instead of getting stuck
-    # at a static fixed point or relying on Gaussian exploration noise to oscillate.
+    # Multi-frequency phase clock (default 1.0 Hz & 2.5 Hz; configurable via phase_clock_hz)
+    # lets deterministic policies sustain rhythmic shaking, rocking, and hopping gaits instead
+    # of getting stuck at a static fixed point or relying on Gaussian exploration noise.
     t = float(data.time)
     phase_clock = np.array(
         [
-            np.sin(2.0 * np.pi * 1.0 * t),
-            np.cos(2.0 * np.pi * 1.0 * t),
-            np.sin(2.0 * np.pi * 2.5 * t),
-            np.cos(2.0 * np.pi * 2.5 * t),
+            np.sin(2.0 * np.pi * f1 * t),
+            np.cos(2.0 * np.pi * f1 * t),
+            np.sin(2.0 * np.pi * f2 * t),
+            np.cos(2.0 * np.pi * f2 * t),
         ],
         dtype=np.float64,
     )

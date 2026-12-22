@@ -10,14 +10,24 @@ from typing import Any
 
 import mujoco
 import numpy as np
+import torch
 
-from itwalks.ppo import default_checkpoint_path, load_policy
-from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
+from itwalks.ppo import (
+    default_checkpoint_path,
+    load_policy,
+    resolve_checkpoint_phase_clock_hz,
+)
+from itwalks.registry import (
+    DEFAULT_PHASE_CLOCK_HZ,
+    ObsMode,
+    get_object_spec,
+    validate_obs_mode,
+    validate_phase_clock_hz,
+)
 from itwalks.scene_builder import build_single_object_model, describe_observation_layout
 
 _OBS_CLIP = 10.0
 _JOINT_VEL_CLIP = 20.0
-_PHASE_CLOCK_HZ = (1.0, 2.5)
 _OBS_MODE_IDS: dict[ObsMode, int] = {"full": 0, "imu": 1, "servo_only": 2}
 
 
@@ -34,6 +44,7 @@ class ExportResult:
     fp32_bytes: int
     files: tuple[Path, ...]
     imu_body: str | None = None
+    phase_clock_hz: tuple[float, float] = DEFAULT_PHASE_CLOCK_HZ
 
 
 def _c_float(value: float) -> str:
@@ -67,6 +78,9 @@ def _render_c_header(payload: dict[str, Any]) -> str:
     obs_mode: ObsMode = payload["obs_mode"]
     imu_body = payload.get("imu_body")
     imu_body_label = str(imu_body) if imu_body is not None else "root_body"
+    phase_clock_hz = validate_phase_clock_hz(
+        payload.get("phase_clock_hz", DEFAULT_PHASE_CLOCK_HZ)
+    )
     obs_dim = int(payload["obs_dim"])
     act_dim = int(payload["act_dim"])
     hidden_dim = int(payload["hidden_dim"])
@@ -164,6 +178,7 @@ def _render_c_header(payload: dict[str, Any]) -> str:
         f" * Object: {payload['display_name']} ({payload['object_name']})",
         f" * Observation mode: {obs_mode} (obs_dim={obs_dim}, act_dim={act_dim}, hidden_dim={hidden_dim})",
         f" * IMU body: {imu_body_label}",
+        f" * Phase clock: {phase_clock_hz[0]:g} Hz, {phase_clock_hz[1]:g} Hz",
         f" * Control rate: {payload['control_hz']:.2f} Hz (dt={payload['control_dt']:.4f} s)",
         f" * Joints ({num_joints}): {joint_comment}",
         f" * Actuators ({act_dim}): {actuator_comment}",
@@ -195,6 +210,8 @@ def _render_c_header(payload: dict[str, Any]) -> str:
         f"#define ITWALKS_OBS_CLIP {_c_float(_OBS_CLIP)}",
         f"#define ITWALKS_JVEL_CLIP {_c_float(_JOINT_VEL_CLIP)}",
         "#define ITWALKS_TWO_PI 6.28318530717958647692f",
+        f"#define ITWALKS_PHASE_CLOCK_HZ_0 {_c_float(phase_clock_hz[0])}",
+        f"#define ITWALKS_PHASE_CLOCK_HZ_1 {_c_float(phase_clock_hz[1])}",
         "",
         *layout_defines,
         "",
@@ -235,8 +252,8 @@ def _render_c_header(payload: dict[str, Any]) -> str:
         "}",
         "",
         "static inline void itwalks_phase_clock(float time_sec, float clock_out[4]) {",
-        "    const float a1 = ITWALKS_TWO_PI * 1.0f * time_sec;",
-        "    const float a2 = ITWALKS_TWO_PI * 2.5f * time_sec;",
+        "    const float a1 = ITWALKS_TWO_PI * ITWALKS_PHASE_CLOCK_HZ_0 * time_sec;",
+        "    const float a2 = ITWALKS_TWO_PI * ITWALKS_PHASE_CLOCK_HZ_1 * time_sec;",
         "    clock_out[0] = sinf(a1);",
         "    clock_out[1] = cosf(a1);",
         "    clock_out[2] = sinf(a2);",
@@ -358,6 +375,10 @@ class ItWalksPolicy:
         self.control_hz: float = float(self.meta["control_hz"])
         self.obs_clip: float = float(self.meta["normalization"]["clip"])
         self.joint_vel_clip: float = float(self.meta["joint_vel_clip"])
+        raw_clock = self.meta.get("phase_clock_hz", (1.0, 2.5))
+        if len(raw_clock) != 2:
+            raise ValueError(f"Expected 2 phase_clock_hz entries, got {raw_clock!r}.")
+        self.phase_clock_hz: tuple[float, float] = (float(raw_clock[0]), float(raw_clock[1]))
 
         self._obs_mean: list[float] = [float(x) for x in self.meta["normalization"]["mean"]]
         self._obs_inv_std: list[float] = [float(x) for x in self.meta["normalization"]["inv_std"]]
@@ -378,14 +399,14 @@ class ItWalksPolicy:
         self.prev_action = [0.0] * self.act_dim
         self.time_sec = 0.0
 
-    @staticmethod
-    def phase_clock(time_sec: float) -> list[float]:
+    def phase_clock(self, time_sec: float) -> list[float]:
         two_pi = 2.0 * math.pi
+        f1, f2 = self.phase_clock_hz
         return [
-            math.sin(two_pi * 1.0 * time_sec),
-            math.cos(two_pi * 1.0 * time_sec),
-            math.sin(two_pi * 2.5 * time_sec),
-            math.cos(two_pi * 2.5 * time_sec),
+            math.sin(two_pi * f1 * time_sec),
+            math.cos(two_pi * f1 * time_sec),
+            math.sin(two_pi * f2 * time_sec),
+            math.cos(two_pi * f2 * time_sec),
         ]
 
     def build_obs(
@@ -499,6 +520,9 @@ def _render_torch_runner(payload: dict[str, Any]) -> str:
     ctrl_high = [float(a["ctrl_high"]) for a in payload["actuators"]]
     default_obs_mode = repr(str(payload["obs_mode"]))
     default_imu_body = repr(payload.get("imu_body"))
+    default_phase_clock_hz = validate_phase_clock_hz(
+        payload.get("phase_clock_hz", DEFAULT_PHASE_CLOCK_HZ)
+    )
     default_object_name = repr(str(payload["object_name"]))
     num_joints = int(payload["num_joints"])
     control_dt = float(payload["control_dt"])
@@ -522,6 +546,7 @@ from torch import nn
 
 _DEFAULT_OBS_MODE: str = {default_obs_mode}
 _DEFAULT_IMU_BODY: str | None = {default_imu_body}
+_DEFAULT_PHASE_CLOCK_HZ: tuple[float, float] = {default_phase_clock_hz!r}
 _NUM_JOINTS: int = {num_joints}
 _CONTROL_DT: float = {control_dt!r}
 _CONTROL_HZ: float = {control_hz!r}
@@ -581,6 +606,12 @@ class ItWalksTorchPolicy:
         self.control_hz: float = _CONTROL_HZ
         self.obs_clip: float = _OBS_CLIP
         self.joint_vel_clip: float = _JOINT_VEL_CLIP
+        raw_clock = ckpt.get("phase_clock_hz", _DEFAULT_PHASE_CLOCK_HZ)
+        if raw_clock is None:
+            raw_clock = _DEFAULT_PHASE_CLOCK_HZ
+        if len(raw_clock) != 2:
+            raise ValueError(f"Expected 2 phase_clock_hz entries, got {{raw_clock!r}}.")
+        self.phase_clock_hz: tuple[float, float] = (float(raw_clock[0]), float(raw_clock[1]))
 
         self._ctrl_low: list[float] = list(_CTRL_LOW)
         self._ctrl_high: list[float] = list(_CTRL_HIGH)
@@ -604,14 +635,14 @@ class ItWalksTorchPolicy:
         self.prev_action = [0.0] * self.act_dim
         self.time_sec = 0.0
 
-    @staticmethod
-    def phase_clock(time_sec: float) -> list[float]:
+    def phase_clock(self, time_sec: float) -> list[float]:
         two_pi = 2.0 * math.pi
+        f1, f2 = self.phase_clock_hz
         return [
-            math.sin(two_pi * 1.0 * time_sec),
-            math.cos(two_pi * 1.0 * time_sec),
-            math.sin(two_pi * 2.5 * time_sec),
-            math.cos(two_pi * 2.5 * time_sec),
+            math.sin(two_pi * f1 * time_sec),
+            math.cos(two_pi * f1 * time_sec),
+            math.sin(two_pi * f2 * time_sec),
+            math.cos(two_pi * f2 * time_sec),
         ]
 
     def build_obs(
@@ -719,6 +750,9 @@ def _render_readme(payload: dict[str, Any]) -> str:
     obs_mode: ObsMode = payload["obs_mode"]
     imu_body = payload.get("imu_body")
     imu_body_display = f"`{imu_body}`" if imu_body is not None else "`root_body` (URDF root link)"
+    phase_clock_hz = validate_phase_clock_hz(
+        payload.get("phase_clock_hz", DEFAULT_PHASE_CLOCK_HZ)
+    )
     fp32_kb = payload["fp32_bytes"] / 1024.0
     layout_rows = "\n".join(
         f"| `{f['start']}:{f['end']}` | `{f['name']}` | {f['size']} |"
@@ -762,6 +796,7 @@ Self-contained deployment bundle with **zero** PyTorch, MuJoCo, or ItWalks depen
 - **Object:** {payload['display_name']} (`{payload['object_name']}`)
 - **Observation mode:** `{obs_mode}`
 - **IMU mount body:** {imu_body_display} — `gravity_local` and `ang_vel_local` are expressed in this link's local frame (mount the physical 6-axis IMU on this link).
+- **Phase clock:** `{phase_clock_hz[0]:g} Hz`, `{phase_clock_hz[1]:g} Hz`
 - **Dimensions:** `obs_dim={payload['obs_dim']}`, `hidden_dim={payload['hidden_dim']}`, `act_dim={payload['act_dim']}`
 - **Control rate:** `{payload['control_hz']:.2f} Hz` (`dt = {payload['control_dt']:.4f} s`)
 - **FP32 weight footprint:** `{payload['fp32_bytes']:,} bytes` (`{fp32_kb:.2f} KB`)
@@ -846,6 +881,7 @@ def export_policy(
     obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
     raw_imu_body = ckpt_meta.get("imu_body", spec.imu_body)
     imu_body: str | None = str(raw_imu_body) if raw_imu_body is not None else None
+    phase_clock_hz = resolve_checkpoint_phase_clock_hz(ckpt_meta)
 
     model, obj_slice = build_single_object_model(spec)
     prefix = obj_slice.prefix
@@ -940,7 +976,7 @@ def export_policy(
         "control_dt": dt,
         "control_hz": 1.0 / dt,
         "joint_vel_clip": _JOINT_VEL_CLIP,
-        "phase_clock_hz": list(_PHASE_CLOCK_HZ),
+        "phase_clock_hz": list(phase_clock_hz),
         "obs_layout": obs_layout,
         "joints": joint_names,
         "actuators": actuators_meta,
@@ -972,7 +1008,12 @@ def export_policy(
     header_path.write_text(_render_c_header(payload), encoding="utf-8")
     py_path.write_text(_PYTHON_RUNNER_SOURCE, encoding="utf-8")
     torch_py_path.write_text(_render_torch_runner(payload), encoding="utf-8")
-    shutil.copy2(ckpt_path, pt_path)
+    if "phase_clock_hz" in ckpt_meta:
+        shutil.copy2(ckpt_path, pt_path)
+    else:
+        pt_meta = dict(ckpt_meta)
+        pt_meta["phase_clock_hz"] = phase_clock_hz
+        torch.save(pt_meta, pt_path)
     readme_path.write_text(_render_readme(payload), encoding="utf-8")
 
     print(
@@ -989,4 +1030,5 @@ def export_policy(
         fp32_bytes=fp32_bytes,
         files=(json_path, header_path, py_path, torch_py_path, pt_path, readme_path),
         imu_body=imu_body,
+        phase_clock_hz=phase_clock_hz,
     )
