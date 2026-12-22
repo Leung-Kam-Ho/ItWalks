@@ -76,6 +76,13 @@ SERVO_PRESETS: dict[str, ServoSpec] = {
         no_load_rpm=60.0,
         continuous_ratio=DEFAULT_CONTINUOUS_RATIO,
     ),
+    "st3215-hs": ServoSpec(
+        name="st3215-hs",
+        label="Feetech ST3215-HS (12V)",
+        stall_torque=1.96,
+        no_load_rpm=106.0,
+        continuous_ratio=DEFAULT_CONTINUOUS_RATIO,
+    ),
     "xl430": ServoSpec(
         name="xl430",
         label="Dynamixel XL430-W250 (12V)",

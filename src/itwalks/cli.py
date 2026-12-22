@@ -200,7 +200,7 @@ def bench_cmd(
     servo: str | None = typer.Option(
         None,
         "--servo",
-        help="Real-servo preset for per-joint feasibility audit (st3215-7v4, st3215-12v, xl430, mg996r, xm430).",
+        help="Real-servo preset for per-joint feasibility audit (st3215-7v4, st3215-12v, st3215-hs, xl430, mg996r, xm430).",
     ),
     stall_torque: float | None = typer.Option(
         None,
@@ -281,7 +281,7 @@ def render_cmd(
     servo: str | None = typer.Option(
         None,
         "--servo",
-        help="Servo preset for the --torque-hud scale (st3215-7v4, st3215-12v, xl430, mg996r, xm430).",
+        help="Servo preset for the --torque-hud scale (st3215-7v4, st3215-12v, st3215-hs, xl430, mg996r, xm430).",
     ),
     stall_torque: float | None = typer.Option(
         None,

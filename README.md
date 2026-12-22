@@ -28,7 +28,7 @@ Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop �
   - `filing_cabinet` — slams 3 sliding drawers in and out to scoot forward
   - `laptop` — flaps its hinged display like a clam
   - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a balanced Z-stance URDF and custom 4-phase 1 Hz crouch → single-arc hop → cushion → forward-scan settle reward — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
-  - `desk_lamp_st3215` — lightweight `0.46 kg` 3D-printed carbon/PLA desk lamp (`25 cm + 21 cm` arms) specifically sized and reward-shaped to hop upright within real **Feetech ST3215 (12 V)** servo torque, speed, linear envelope, and thermal limits (`OK` on all 3 joints)
+  - `desk_lamp_st3215` — lightweight `0.46 kg` 3D-printed carbon/PLA desk lamp (`25 cm + 21 cm` arms) specifically sized and reward-shaped to hop upright within real **Feetech ST3215-HS (12 V)** high-speed servo torque, speed, linear envelope, and thermal limits (`OK` on all 3 joints)
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
@@ -197,7 +197,7 @@ Run a headless multi-seed evaluation, per-joint generalized torque/speed/power t
 | `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
 | `--json` | `False` | Emit machine-readable JSON instead of the formatted summary table |
 | `--domain-randomization` | `False` | Enable `object.yaml` `domain_randomization` during benchmarking (disabled by default) |
-| `--servo TEXT` | `None` | Real-servo preset for feasibility audit (`st3215-7v4`, `st3215-12v`, `xl430`, `mg996r`, `xm430`) |
+| `--servo TEXT` | `None` | Real-servo preset for feasibility audit (`st3215-7v4`, `st3215-12v`, `st3215-hs`, `xl430`, `mg996r`, `xm430`) |
 | `--stall-torque FLOAT` | `None` | Custom servo stall torque in N·m (or override the `--servo` preset) |
 | `--no-load-rpm FLOAT` | `None` | Custom servo no-load speed in RPM (or override the `--servo` preset) |
 | `--continuous-ratio FLOAT` | `0.30` | Continuous thermal torque limit as a fraction of stall torque (`tau_rms <= ratio * tau_stall`) |
@@ -210,14 +210,15 @@ Run a headless multi-seed evaluation, per-joint generalized torque/speed/power t
 | :--- | :--- | :---: | :---: | :---: |
 | `st3215-7v4` | Feetech ST3215 (7.4V) | `1.95 N·m` | `45 RPM` (`4.71 rad/s`) | `0.59 N·m` |
 | `st3215-12v` | Feetech ST3215 (12V) | `2.94 N·m` | `60 RPM` (`6.28 rad/s`) | `0.88 N·m` |
+| `st3215-hs` | Feetech ST3215-HS (12V) | `1.96 N·m` | `106 RPM` (`11.10 rad/s`) | `0.59 N·m` |
 | `xl430` | Dynamixel XL430-W250 (12V) | `1.50 N·m` | `61 RPM` (`6.39 rad/s`) | `0.45 N·m` |
 | `mg996r` | TowerPro MG996R (6V) | `1.08 N·m` | `71 RPM` (`7.44 rad/s`) | `0.32 N·m` |
 | `xm430` | Dynamixel XM430-W350 (12V) | `4.10 N·m` | `46 RPM` (`4.82 rad/s`) | `1.23 N·m` |
 
 **Examples:**
 ```bash
-# Audit a trained policy against a Feetech ST3215 (7.4V) and export envelope PNG + per-step CSV
-uv run itwalks bench desk_lamp --servo st3215-7v4 --plot renders/desk_lamp_envelope.png --csv renders/desk_lamp_telemetry.csv
+# Audit a trained policy against a Feetech ST3215-HS (12V) preset and export envelope PNG + per-step CSV
+uv run itwalks bench desk_lamp_st3215 --servo st3215-hs --plot renders/desk_lamp_st3215_envelope.png --csv renders/desk_lamp_st3215_telemetry.csv
 
 # Audit against custom servo limits and emit machine-readable JSON
 uv run itwalks bench desk_lamp --stall-torque 15.0 --no-load-rpm 120 --continuous-ratio 0.30 --json
@@ -245,7 +246,7 @@ Render an offscreen MP4 video of a single object walking with optional caption o
 | `--seed INT` | `0` | Environment reset seed |
 | `--domain-randomization` | `False` | Enable `object.yaml` `domain_randomization` during rendering (disabled by default) |
 | `--torque-hud` | `False` | Draw live color-coded per-joint torque utilization bars on the video |
-| `--servo TEXT` | `None` | Servo preset for `--torque-hud` reference scale (default: actuator `forcerange`) |
+| `--servo TEXT` | `None` | Servo preset for `--torque-hud` reference scale (`st3215-7v4`, `st3215-12v`, `st3215-hs`, `xl430`, `mg996r`, `xm430`; default: actuator `forcerange`) |
 | `--stall-torque FLOAT` | `None` | Custom stall torque reference in N·m for `--torque-hud` scale |
 
 **Examples:**
@@ -253,8 +254,8 @@ Render an offscreen MP4 video of a single object walking with optional caption o
 # Render with live per-joint torque bars scaled to each actuator's forcerange
 uv run itwalks render desk_lamp --torque-hud --out renders/desk_lamp_torque_hud.mp4
 
-# Render with live torque bars scaled to a specific physical servo (or custom --stall-torque)
-uv run itwalks render laptop --torque-hud --servo st3215-7v4 --out renders/laptop_torque_hud.mp4
+# Render with live torque bars scaled to a specific physical servo preset (or custom --stall-torque)
+uv run itwalks render desk_lamp_st3215 --torque-hud --servo st3215-hs --out renders/desk_lamp_st3215_torque_hud.mp4
 ```
 
 ### `itwalks race <object_1> <object_2> [...]`
@@ -374,7 +375,7 @@ ItWalks/
 │   ├── filing_cabinet/      # URDF + object.yaml (3 sliding drawers)
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
 │   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
-│   ├── desk_lamp_st3215/    # 0.46 kg ST3215-12V hardware-feasible hopping desk lamp URDF + envelope-shaped reward.py
+│   ├── desk_lamp_st3215/    # 0.46 kg ST3215-HS (12V) hardware-feasible hopping desk lamp URDF + envelope-shaped reward.py
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO

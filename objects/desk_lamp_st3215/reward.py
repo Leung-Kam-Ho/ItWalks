@@ -1,12 +1,12 @@
-"""ST3215-12V servo-feasible 1 Hz Pixar Luxo Jr. hopping reward for Desk Lamp (ST3215).
+"""ST3215-HS (12V) servo-feasible 1 Hz Pixar Luxo Jr. hopping reward for Desk Lamp.
 
 Directly mirrors the proven 4-phase 1 Hz squash-and-stretch reward of
 ``objects/desk_lamp/reward.py`` (grounded anticipation crouch -> buoyant
 single-arc airborne flight -> flat cushioned landing -> alert forward-scan
-settle) on a dynamically-scaled 0.545 kg carbon/PLA lamp (25 cm + 21 cm arms,
-54% weighted base) while adding a survival-safe Feetech ST3215 (12 V) linear
-torque–speed envelope barrier (2.94 N·m stall, 60 RPM / 6.28 rad/s no-load,
-0.88 N·m continuous thermal limit).
+settle) on a lightweight 0.46 kg carbon/PLA lamp (25 cm + 21 cm arms,
+54% weighted base) while enforcing a Feetech ST3215-HS (12 V) linear
+torque–speed envelope barrier (1.96 N·m stall, 106 RPM / 11.10 rad/s no-load,
+0.59 N·m continuous thermal limit).
 """
 
 from __future__ import annotations
@@ -23,28 +23,28 @@ CROUCH_PHASE_END = 0.22       # Grounded anticipation crouch [0.00, 0.22)
 HOP_PHASE_END = 0.54          # Single buoyant parabolic launch + flight [0.22, 0.54)
 LAND_PHASE_END = 0.68         # Cushioned follow-through touchdown [0.54, 0.68)
 
-TARGET_HOP_CLEARANCE = 0.105  # meters: buoyant ~10.5 cm Luxo Jr. apex inside ST3215-12V limits
-TARGET_HOP_VEL = 0.85         # m/s: lively forward hop speed
+TARGET_HOP_CLEARANCE = 0.135  # meters: full Pixar ~13.5 cm apex matching default desk_lamp
+TARGET_HOP_VEL = 1.00         # m/s: full lively forward hop speed matching default desk_lamp
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
 BASE_REST_Z = 0.011           # meters: base_link center z when flat on floor (h = 0.022 m)
 
-# Feetech ST3215 (12 V) physical envelope limits used for smooth barrier shaping.
-ST3215_STALL_TORQUE = 2.94
-ST3215_NOLOAD_RAD_S = 60.0 * 2.0 * math.pi / 60.0  # 6.2832 rad/s
-ST3215_CONT_TORQUE = 0.30 * ST3215_STALL_TORQUE    # 0.882 N·m
+# Feetech ST3215-HS (12 V) physical envelope limits used for smooth barrier shaping.
+ST3215_STALL_TORQUE = 1.96
+ST3215_NOLOAD_RAD_S = 106.0 * 2.0 * math.pi / 60.0  # 11.1003 rad/s
+ST3215_CONT_TORQUE = 0.30 * ST3215_STALL_TORQUE     # 0.588 N·m
 
 # Local unit vector along the bulb/camera optical axis (cylinder -Z tilted by -0.45 rad).
 BULB_AXIS_LOCAL = np.array([np.sin(0.45), 0.0, -np.cos(0.45)], dtype=np.float64)
 
 # Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad),
 # matching objects/desk_lamp/reward.py:
-Q_STAND = np.array([0.00, -0.10, -1.00], dtype=np.float64)
-Q_CROUCH = np.array([-0.18, 0.45, -0.35], dtype=np.float64)
-Q_HOP = np.array([0.10, -0.62, -0.58], dtype=np.float64)
-Q_LAND = np.array([-0.05, 0.10, -0.65], dtype=np.float64)
-POSE_WEIGHTS = np.array([0.55, 1.15, 0.75], dtype=np.float64)
+Q_STAND = np.array([-0.04, -0.14, -0.98], dtype=np.float64)
+Q_CROUCH = np.array([-0.16, 0.54, -0.32], dtype=np.float64)
+Q_HOP = np.array([-0.06, -0.84, -0.52], dtype=np.float64)
+Q_LAND = np.array([-0.06, 0.14, -0.62], dtype=np.float64)
+POSE_WEIGHTS = np.array([0.65, 1.35, 0.75], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
 
@@ -147,21 +147,21 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     abs_torques = np.abs(torques)
     torque_sq = float(np.mean(np.square(torques))) if torques.size > 0 else 0.0
 
-    # Real-time ST3215-12V linear torque-speed envelope barrier: lets PPO use the full
-    # green triangle (high torque at low speed + high speed at low torque) while keeping env < 1.0.
+    # Real-time ST3215-HS (12V) linear torque-speed envelope barrier: lets PPO use the full
+    # 1.96 N·m / 11.10 rad/s green triangle while keeping env < 1.0 and RMS <= 0.59 N·m.
     if abs_torques.size > 0 and abs_jvel.size == abs_torques.size:
         env_util = abs_torques / ST3215_STALL_TORQUE + abs_jvel / ST3215_NOLOAD_RAD_S
         max_env_util = float(np.max(env_util))
-        env_soft = np.maximum(0.0, env_util - 0.84)
-        env_hard = np.maximum(0.0, env_util - 0.92)
-        speed_excess = np.maximum(0.0, abs_jvel - 5.8)
+        env_soft = np.maximum(0.0, env_util - 0.82)
+        env_hard = np.maximum(0.0, env_util - 0.91)
+        speed_excess = np.maximum(0.0, abs_jvel - 9.8)
         servo_env_cost = float(
             6.0 * np.sum(np.square(np.minimum(env_soft, 0.4)))
             + 42.0 * np.sum(env_hard)
             + 6.0 * np.sum(speed_excess)
         )
         thermal_excess = np.maximum(0.0, abs_torques - ST3215_CONT_TORQUE)
-        thermal_cost = 0.25 * float(np.mean(np.square(np.minimum(thermal_excess, 2.0))))
+        thermal_cost = 0.35 * float(np.mean(np.square(np.minimum(thermal_excess, 2.0))))
     else:
         max_env_util = 0.0
         servo_env_cost = 0.0
@@ -206,7 +206,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             vel_reward = 2.0 * capped_vx
 
         # Big joyful skyward upper-arm stretch during launch and flight (matching desk_lamp!).
-        stretch_bonus = _pose_reward(q, Q_HOP, scale=1.70) if (0.10 <= u <= 0.80) else 0.0
+        stretch_bonus = _pose_reward(q, Q_HOP, scale=2.40) if (0.10 <= u <= 0.80) else 0.0
 
         excess_pitch_cost = 1.65 * max(0.0, pitch_sin - 0.24)
         phase_reward = (
