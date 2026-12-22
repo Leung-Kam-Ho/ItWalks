@@ -22,200 +22,200 @@
     <color rgba="1.00 0.97 0.82 1.0"/>
   </material>
 
-  <!-- Weighted 3D-printed Circular Base (0.240 kg = 47% of 0.510 kg total):
-       houses 3S 12V LiPo (~95 g) + MCU/IMU (~25 g) + lower_arm ST3215 servo (55 g) + PLA shell/rubber pad (65 g). -->
+  <!-- Weighted 3D-printed Circular Base (0.250 kg = 54.3% of 0.460 kg total, matching desk_lamp's 55% ratio):
+       houses 3S 12V LiPo (~105 g) + MCU/IMU (~25 g) + lower_arm ST3215 servo (55 g) + PLA shell/rubber pad (65 g). -->
   <link name="base_link">
     <inertial>
       <origin xyz="0 0 -0.001" rpy="0 0 0"/>
-      <mass value="0.240"/>
-      <inertia ixx="0.00050" ixy="0" ixz="0" iyy="0.00050" iyz="0" izz="0.00090"/>
+      <mass value="0.250"/>
+      <inertia ixx="0.00105" ixy="0" ixz="0" iyy="0.00105" iyz="0" izz="0.00190"/>
     </inertial>
     <!-- Non-slip rubber foot rim -->
     <visual>
-      <origin xyz="0 0 -0.007" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.085" length="0.006"/></geometry>
+      <origin xyz="0 0 -0.008" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.095" length="0.006"/></geometry>
       <material name="rubber_pad"/>
     </visual>
     <!-- Main sculpted yellow base -->
     <visual>
       <origin xyz="0 0 0.001" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.083" length="0.011"/></geometry>
+      <geometry><cylinder radius="0.093" length="0.012"/></geometry>
       <material name="lamp_yellow"/>
     </visual>
     <!-- Top bevelled cap -->
     <visual>
-      <origin xyz="0 0 0.008" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.064" length="0.006"/></geometry>
+      <origin xyz="0 0 0.009" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.072" length="0.007"/></geometry>
       <material name="lamp_yellow_dark"/>
     </visual>
     <!-- Base ST3215 servo housing mounted at rear collar -->
     <visual>
-      <origin xyz="-0.025 0 0.015" rpy="0 0 0"/>
+      <origin xyz="-0.028 0 0.016" rpy="0 0 0"/>
       <geometry><box size="0.024 0.036 0.020"/></geometry>
       <material name="servo_case"/>
     </visual>
-    <!-- Clean circular collision disc (h = 0.020 m -> rest center z = 0.010 m) -->
+    <!-- Clean circular collision disc (h = 0.022 m -> rest center z = 0.011 m) -->
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.085" length="0.020"/></geometry>
+      <geometry><cylinder radius="0.095" length="0.022"/></geometry>
     </collision>
   </link>
 
-  <!-- Lower Arm (0.095 kg = 40 g lightweight carbon/PLA twin struts + 55 g elbow ST3215 servo, L = 0.220 m) -->
+  <!-- Lower Arm (0.075 kg = 20 g carbon-tube twin struts + 55 g elbow ST3215 servo, L = 0.250 m) -->
   <link name="lower_arm">
     <inertial>
-      <origin xyz="0 0 0.150" rpy="0 0 0"/>
-      <mass value="0.095"/>
-      <inertia ixx="0.00050" ixy="0" ixz="0" iyy="0.00050" iyz="0" izz="0.00004"/>
+      <origin xyz="0 0 0.175" rpy="0 0 0"/>
+      <mass value="0.075"/>
+      <inertia ixx="0.00050" ixy="0" ixz="0" iyy="0.00050" iyz="0" izz="0.00003"/>
     </inertial>
     <!-- Shoulder pivot barrel -->
     <visual>
       <origin xyz="0 0 0" rpy="1.5708 0 0"/>
-      <geometry><cylinder radius="0.012" length="0.032"/></geometry>
+      <geometry><cylinder radius="0.012" length="0.034"/></geometry>
       <material name="servo_accent"/>
     </visual>
-    <!-- Twin parallel lightweight carbon/PLA struts -->
+    <!-- Twin parallel lightweight carbon struts -->
     <visual>
-      <origin xyz="0 0.012 0.110" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.0045" length="0.220"/></geometry>
+      <origin xyz="0 0.013 0.125" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.0045" length="0.250"/></geometry>
       <material name="lamp_carbon"/>
     </visual>
     <visual>
-      <origin xyz="0 -0.012 0.110" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.0045" length="0.220"/></geometry>
+      <origin xyz="0 -0.013 0.125" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.0045" length="0.250"/></geometry>
       <material name="lamp_carbon"/>
     </visual>
     <!-- Cross brace -->
     <visual>
-      <origin xyz="0 0 0.110" rpy="1.5708 0 0"/>
-      <geometry><cylinder radius="0.004" length="0.026"/></geometry>
+      <origin xyz="0 0 0.125" rpy="1.5708 0 0"/>
+      <geometry><cylinder radius="0.004" length="0.028"/></geometry>
       <material name="servo_case"/>
     </visual>
     <!-- Elbow ST3215 servo housing -->
     <visual>
-      <origin xyz="0 0 0.210" rpy="0 0 0"/>
+      <origin xyz="0 0 0.238" rpy="0 0 0"/>
       <geometry><box size="0.024 0.034 0.024"/></geometry>
       <material name="servo_case"/>
     </visual>
     <!-- Collision strut -->
     <collision>
-      <origin xyz="0 0 0.110" rpy="0 0 0"/>
-      <geometry><cylinder radius="0.010" length="0.220"/></geometry>
+      <origin xyz="0 0 0.125" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.010" length="0.250"/></geometry>
     </collision>
   </link>
 
-  <!-- Rear-offset & swept back so q=0 is a balanced Z-stance centered over the base -->
+  <!-- Rear-offset & swept back so q=0 is a balanced Pixar Z-stance centered over the base -->
   <joint name="lower_arm_hinge" type="revolute">
     <parent link="base_link"/>
     <child link="lower_arm"/>
-    <origin xyz="-0.025 0 0.018" rpy="0 -0.22 0"/>
+    <origin xyz="-0.028 0 0.020" rpy="0 -0.20 0"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.1" upper="1.1" effort="2.94" velocity="6.28"/>
     <dynamics damping="0.06"/>
   </joint>
 
-  <!-- Upper Arm (0.090 kg = 35 g lightweight carbon/PLA twin struts + 55 g wrist ST3215 servo, L = 0.190 m) -->
+  <!-- Upper Arm (0.070 kg = 15 g carbon-tube twin struts + 55 g wrist ST3215 servo, L = 0.210 m) -->
   <link name="upper_arm">
     <inertial>
-      <origin xyz="0.120 0 0" rpy="0 0 0"/>
-      <mass value="0.090"/>
-      <inertia ixx="0.00004" ixy="0" ixz="0" iyy="0.00040" iyz="0" izz="0.00040"/>
+      <origin xyz="0.145 0 0" rpy="0 0 0"/>
+      <mass value="0.070"/>
+      <inertia ixx="0.00003" ixy="0" ixz="0" iyy="0.00038" iyz="0" izz="0.00038"/>
     </inertial>
     <!-- Elbow pivot hub -->
     <visual>
       <origin xyz="0 0 0" rpy="1.5708 0 0"/>
-      <geometry><cylinder radius="0.011" length="0.030"/></geometry>
+      <geometry><cylinder radius="0.011" length="0.032"/></geometry>
       <material name="servo_accent"/>
     </visual>
-    <!-- Twin parallel upper struts -->
+    <!-- Twin parallel upper carbon struts -->
     <visual>
-      <origin xyz="0.095 0.010 0" rpy="0 1.5708 0"/>
-      <geometry><cylinder radius="0.004" length="0.190"/></geometry>
+      <origin xyz="0.105 0.010 0" rpy="0 1.5708 0"/>
+      <geometry><cylinder radius="0.004" length="0.210"/></geometry>
       <material name="lamp_carbon"/>
     </visual>
     <visual>
-      <origin xyz="0.095 -0.010 0" rpy="0 1.5708 0"/>
-      <geometry><cylinder radius="0.004" length="0.190"/></geometry>
+      <origin xyz="0.105 -0.010 0" rpy="0 1.5708 0"/>
+      <geometry><cylinder radius="0.004" length="0.210"/></geometry>
       <material name="lamp_carbon"/>
     </visual>
     <!-- Wrist ST3215 servo housing -->
     <visual>
-      <origin xyz="0.178 0 0" rpy="0 0 0"/>
+      <origin xyz="0.198 0 0" rpy="0 0 0"/>
       <geometry><box size="0.022 0.032 0.022"/></geometry>
       <material name="servo_case"/>
     </visual>
     <!-- Collision strut -->
     <collision>
-      <origin xyz="0.095 0 0" rpy="0 1.5708 0"/>
-      <geometry><cylinder radius="0.009" length="0.190"/></geometry>
+      <origin xyz="0.105 0 0" rpy="0 1.5708 0"/>
+      <geometry><cylinder radius="0.009" length="0.210"/></geometry>
     </collision>
   </link>
 
   <joint name="upper_arm_hinge" type="revolute">
     <parent link="lower_arm"/>
     <child link="upper_arm"/>
-    <origin xyz="0 0 0.220" rpy="0 0.22 0"/>
+    <origin xyz="0 0 0.250" rpy="0 0.20 0"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.25" upper="0.78" effort="2.94" velocity="6.28"/>
     <dynamics damping="0.06"/>
   </joint>
 
-  <!-- Lightweight Hollow 3D-Printed Pixar Cone Shade + LED Bulb (0.085 kg) -->
+  <!-- Lightweight Hollow 3D-Printed Pixar Cone Shade + LED Bulb (0.065 kg) -->
   <link name="shade_head">
     <inertial>
-      <origin xyz="0.035 0 -0.010" rpy="0 0 0"/>
-      <mass value="0.085"/>
-      <inertia ixx="0.00015" ixy="0" ixz="0" iyy="0.00015" iyz="0" izz="0.00018"/>
+      <origin xyz="0.038 0 -0.012" rpy="0 0 0"/>
+      <mass value="0.065"/>
+      <inertia ixx="0.00014" ixy="0" ixz="0" iyy="0.00014" iyz="0" izz="0.00017"/>
     </inertial>
     <!-- Wrist pivot hub + neck stem -->
     <visual>
       <origin xyz="0 0 0" rpy="1.5708 0 0"/>
-      <geometry><cylinder radius="0.009" length="0.026"/></geometry>
+      <geometry><cylinder radius="0.009" length="0.028"/></geometry>
       <material name="servo_accent"/>
     </visual>
     <visual>
-      <origin xyz="0.012 0 0.006" rpy="0 1.12 0"/>
-      <geometry><cylinder radius="0.0055" length="0.024"/></geometry>
+      <origin xyz="0.013 0 0.007" rpy="0 1.12 0"/>
+      <geometry><cylinder radius="0.006" length="0.026"/></geometry>
       <material name="servo_case"/>
     </visual>
-    <!-- Coaxial 4-tier tapered cone shade facing forward-down (-0.45 rad) -->
+    <!-- Coaxial 4-tier tapered Pixar cone shade facing forward-down (-0.45 rad) -->
     <visual>
-      <origin xyz="0.022 0 0.017" rpy="0 -0.45 0"/>
-      <geometry><cylinder radius="0.016" length="0.018"/></geometry>
+      <origin xyz="0.024 0 0.020" rpy="0 -0.45 0"/>
+      <geometry><cylinder radius="0.018" length="0.020"/></geometry>
       <material name="lamp_yellow_dark"/>
     </visual>
     <visual>
-      <origin xyz="0.029 0 0.003" rpy="0 -0.45 0"/>
-      <geometry><cylinder radius="0.027" length="0.020"/></geometry>
+      <origin xyz="0.032 0 0.004" rpy="0 -0.45 0"/>
+      <geometry><cylinder radius="0.030" length="0.022"/></geometry>
       <material name="lamp_yellow"/>
     </visual>
     <visual>
-      <origin xyz="0.036 0 -0.011" rpy="0 -0.45 0"/>
-      <geometry><cylinder radius="0.038" length="0.020"/></geometry>
+      <origin xyz="0.040 0 -0.012" rpy="0 -0.45 0"/>
+      <geometry><cylinder radius="0.042" length="0.022"/></geometry>
       <material name="lamp_yellow"/>
     </visual>
     <visual>
-      <origin xyz="0.043 0 -0.025" rpy="0 -0.45 0"/>
-      <geometry><cylinder radius="0.049" length="0.020"/></geometry>
+      <origin xyz="0.048 0 -0.028" rpy="0 -0.45 0"/>
+      <geometry><cylinder radius="0.054" length="0.022"/></geometry>
       <material name="lamp_yellow"/>
     </visual>
     <!-- Warm glowing LED bulb centered inside skirt -->
     <visual>
-      <origin xyz="0.046 0 -0.032" rpy="0 0 0"/>
-      <geometry><sphere radius="0.020"/></geometry>
+      <origin xyz="0.052 0 -0.036" rpy="0 0 0"/>
+      <geometry><sphere radius="0.023"/></geometry>
       <material name="bulb_warm"/>
     </visual>
     <!-- Coaxial collision cylinder enclosing the shade -->
     <collision>
-      <origin xyz="0.035 0 -0.012" rpy="0 -0.45 0"/>
-      <geometry><cylinder radius="0.048" length="0.072"/></geometry>
+      <origin xyz="0.040 0 -0.012" rpy="0 -0.45 0"/>
+      <geometry><cylinder radius="0.053" length="0.080"/></geometry>
     </collision>
   </link>
 
   <joint name="shade_hinge" type="revolute">
     <parent link="upper_arm"/>
     <child link="shade_head"/>
-    <origin xyz="0.190 0 0" rpy="0 0 0"/>
+    <origin xyz="0.210 0 0" rpy="0 0 0"/>
     <axis xyz="0 1 0"/>
     <limit lower="-1.50" upper="0.85" effort="2.94" velocity="6.28"/>
     <dynamics damping="0.06"/>
