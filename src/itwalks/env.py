@@ -16,6 +16,7 @@ from itwalks.registry import (
     ObsMode,
     get_object_spec,
     validate_obs_mode,
+    validate_phase_clock_hz,
 )
 from itwalks.rewards import RewardContext, evaluate_reward, load_reward_fn
 from itwalks.scene_builder import (
@@ -46,6 +47,7 @@ class ItWalksEnv(gym.Env):
         render_width: int = 1280,
         render_height: int = 720,
         obs_mode: ObsMode | None = None,
+        phase_clock_hz: tuple[float, float] | None = None,
         domain_randomization: bool | DomainRandomizationConfig | None = None,
     ) -> None:
         super().__init__()
@@ -54,6 +56,9 @@ class ItWalksEnv(gym.Env):
         )
         self.obs_mode: ObsMode = validate_obs_mode(
             obs_mode if obs_mode is not None else self.spec_obj.obs_mode
+        )
+        self.phase_clock_hz: tuple[float, float] = validate_phase_clock_hz(
+            phase_clock_hz if phase_clock_hz is not None else self.spec_obj.phase_clock_hz
         )
         self.render_mode = render_mode
         self.render_width = render_width
@@ -254,6 +259,7 @@ class ItWalksEnv(gym.Env):
             self.obj_slice,
             self.prev_action,
             obs_mode=self.obs_mode,
+            phase_clock_hz=self.phase_clock_hz,
         )
         dr = self._episode_dr_config
         if apply_noise and dr is not None and dr.imu_noise_std > 0.0 and self._imu_obs_slices:

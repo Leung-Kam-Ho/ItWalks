@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -13,6 +13,7 @@ import yaml
 
 ObsMode = Literal["full", "imu", "servo_only"]
 VALID_OBS_MODES: tuple[ObsMode, ...] = ("full", "imu", "servo_only")
+DEFAULT_PHASE_CLOCK_HZ: tuple[float, float] = (1.0, 2.5)
 
 
 def validate_obs_mode(obs_mode: str) -> ObsMode:
@@ -22,6 +23,42 @@ def validate_obs_mode(obs_mode: str) -> ObsMode:
             f"Unsupported obs_mode '{obs_mode}'. Expected one of: {', '.join(VALID_OBS_MODES)}."
         )
     return obs_mode  # type: ignore[return-value]
+
+
+def validate_phase_clock_hz(phase_clock_hz: Iterable[float]) -> tuple[float, float]:
+    """Validate a 2-element phase clock frequency pair in Hz and return ``(f1, f2)``."""
+    if isinstance(phase_clock_hz, (str, bytes, Mapping)):
+        raise TypeError(
+            "phase_clock_hz must be a 2-element sequence of finite positive numbers, "
+            f"got {phase_clock_hz!r}."
+        )
+    try:
+        items = list(phase_clock_hz)
+    except TypeError as exc:
+        raise TypeError(
+            "phase_clock_hz must be a 2-element sequence of finite positive numbers, "
+            f"got {phase_clock_hz!r}."
+        ) from exc
+
+    if len(items) != 2:
+        raise ValueError(
+            f"phase_clock_hz must have exactly 2 frequencies, got {len(items)}: {items!r}."
+        )
+
+    parsed: list[float] = []
+    for idx, raw in enumerate(items):
+        if isinstance(raw, bool):
+            raise TypeError(
+                f"phase_clock_hz[{idx}] must be a finite positive number, got {raw!r}."
+            )
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(
+                f"phase_clock_hz[{idx}] must be a finite positive frequency in Hz (> 0), "
+                f"got {raw!r}."
+            )
+        parsed.append(val)
+    return (parsed[0], parsed[1])
 
 
 @dataclass
@@ -190,6 +227,7 @@ class ObjectSpec:
     episode_steps: int = 500
     obs_mode: ObsMode = "imu"
     imu_body: str | None = None
+    phase_clock_hz: tuple[float, float] = DEFAULT_PHASE_CLOCK_HZ
     ctrl_cost_weight: float = 0.001
     action_rate_cost_weight: float = 0.08
     lateral_cost_weight: float = 0.05
@@ -197,6 +235,9 @@ class ObjectSpec:
     camera_distance: float = 2.6
     camera_elevation: float = -22.0
     domain_randomization: DomainRandomizationConfig | None = None
+
+    def __post_init__(self) -> None:
+        self.phase_clock_hz = validate_phase_clock_hz(self.phase_clock_hz)
 
 
 def get_objects_dir() -> Path:
@@ -285,6 +326,12 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
     obs_mode = validate_obs_mode(str(data.get("obs_mode", "imu")))
     imu_body_raw = data.get("imu_body")
     imu_body = str(imu_body_raw).strip() or None if imu_body_raw is not None else None
+    phase_clock_raw = data.get("phase_clock_hz")
+    phase_clock_hz = (
+        validate_phase_clock_hz(phase_clock_raw)
+        if phase_clock_raw is not None
+        else DEFAULT_PHASE_CLOCK_HZ
+    )
     domain_randomization = _parse_domain_randomization(
         data.get("domain_randomization"), cfg_path
     )
@@ -314,6 +361,7 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         episode_steps=int(data.get("episode_steps", 500)),
         obs_mode=obs_mode,
         imu_body=imu_body,
+        phase_clock_hz=phase_clock_hz,
         ctrl_cost_weight=float(data.get("ctrl_cost_weight", 0.001)),
         action_rate_cost_weight=float(data.get("action_rate_cost_weight", 0.08)),
         lateral_cost_weight=float(data.get("lateral_cost_weight", 0.05)),
