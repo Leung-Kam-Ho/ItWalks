@@ -184,7 +184,7 @@ Watch an object live in the interactive 3D MuJoCo viewer (automatically uses `mj
 | `--domain-randomization` | `False` | Enable `object.yaml` `domain_randomization` during interactive evaluation (disabled by default) |
 
 ### `itwalks bench <object_name>`
-Run a headless multi-seed evaluation, hardware/servo telemetry summary, `implicitfast` joint stability audit, and custom `reward.py` `extra_info` breakdown.
+Run a headless multi-seed evaluation, per-joint generalized torque/speed/power telemetry & real-servo feasibility audit, `implicitfast` joint stability audit, optional CSV/PNG export, and custom `reward.py` `extra_info` breakdown.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
@@ -196,9 +196,37 @@ Run a headless multi-seed evaluation, hardware/servo telemetry summary, `implici
 | `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
 | `--json` | `False` | Emit machine-readable JSON instead of the formatted summary table |
 | `--domain-randomization` | `False` | Enable `object.yaml` `domain_randomization` during benchmarking (disabled by default) |
+| `--servo TEXT` | `None` | Real-servo preset for feasibility audit (`st3215-7v4`, `st3215-12v`, `xl430`, `mg996r`, `xm430`) |
+| `--stall-torque FLOAT` | `None` | Custom servo stall torque in N·m (or override the `--servo` preset) |
+| `--no-load-rpm FLOAT` | `None` | Custom servo no-load speed in RPM (or override the `--servo` preset) |
+| `--continuous-ratio FLOAT` | `0.30` | Continuous thermal torque limit as a fraction of stall torque (`tau_rms <= ratio * tau_stall`) |
+| `--csv PATH` | `None` | Export per-step `(seed, step, time, joint, pos, vel, torque, power, saturated)` rows to CSV |
+| `--plot PATH` | `None` | Render a multi-panel PNG of per-joint torque–speed envelopes and torque-vs-time waveforms |
+
+**Built-in `--servo` presets** (checked against peak stall torque, no-load speed, linear DC/BLDC envelope `|tau|/tau_stall + |omega|/omega_noload <= 1`, and RMS thermal duty `OK` / `THERMAL WARN` / `OVERLOAD`):
+
+| Preset | Model | Stall Torque | No-Load Speed | Default Cont. (30%) |
+| :--- | :--- | :---: | :---: | :---: |
+| `st3215-7v4` | Feetech ST3215 (7.4V) | `1.95 N·m` | `45 RPM` (`4.71 rad/s`) | `0.59 N·m` |
+| `st3215-12v` | Feetech ST3215 (12V) | `2.94 N·m` | `60 RPM` (`6.28 rad/s`) | `0.88 N·m` |
+| `xl430` | Dynamixel XL430-W250 (12V) | `1.50 N·m` | `61 RPM` (`6.39 rad/s`) | `0.45 N·m` |
+| `mg996r` | TowerPro MG996R (6V) | `1.08 N·m` | `71 RPM` (`7.44 rad/s`) | `0.32 N·m` |
+| `xm430` | Dynamixel XM430-W350 (12V) | `4.10 N·m` | `46 RPM` (`4.82 rad/s`) | `1.23 N·m` |
+
+**Examples:**
+```bash
+# Audit a trained policy against a Feetech ST3215 (7.4V) and export envelope PNG + per-step CSV
+uv run itwalks bench desk_lamp --servo st3215-7v4 --plot renders/desk_lamp_envelope.png --csv renders/desk_lamp_telemetry.csv
+
+# Audit against custom servo limits and emit machine-readable JSON
+uv run itwalks bench desk_lamp --stall-torque 15.0 --no-load-rpm 120 --continuous-ratio 0.30 --json
+
+# Audit untrained physics & stability bounds without a checkpoint
+uv run itwalks bench desk_lamp --random --seeds 5 --plot renders/desk_lamp_forcerange.png
+```
 
 ### `itwalks render <object_name>`
-Render an offscreen MP4 video of a single object walking with optional caption overlays.
+Render an offscreen MP4 video of a single object walking with optional caption overlays and live torque HUD.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
@@ -215,6 +243,18 @@ Render an offscreen MP4 video of a single object walking with optional caption o
 | `--stochastic` | `False` | Sample actions from the policy's learned distribution instead of deterministic mean |
 | `--seed INT` | `0` | Environment reset seed |
 | `--domain-randomization` | `False` | Enable `object.yaml` `domain_randomization` during rendering (disabled by default) |
+| `--torque-hud` | `False` | Draw live color-coded per-joint torque utilization bars on the video |
+| `--servo TEXT` | `None` | Servo preset for `--torque-hud` reference scale (default: actuator `forcerange`) |
+| `--stall-torque FLOAT` | `None` | Custom stall torque reference in N·m for `--torque-hud` scale |
+
+**Examples:**
+```bash
+# Render with live per-joint torque bars scaled to each actuator's forcerange
+uv run itwalks render desk_lamp --torque-hud --out renders/desk_lamp_torque_hud.mp4
+
+# Render with live torque bars scaled to a specific physical servo (or custom --stall-torque)
+uv run itwalks render laptop --torque-hud --servo st3215-7v4 --out renders/laptop_torque_hud.mp4
+```
 
 ### `itwalks race <object_1> <object_2> [...]`
 Pit multiple objects side-by-side in one combined MuJoCo race arena, print final standings, and export an MP4.
@@ -343,6 +383,7 @@ ItWalks/
 │   ├── blob_generator.py    # Seeded procedural `random_blob_<N>` generator
 │   ├── race.py              # Multi-object race runner & leaderboard
 │   ├── bench.py             # Headless multi-seed benchmark, servo telemetry & stability audit
+│   ├── servo.py             # Servo presets, torque/speed feasibility audit & envelope plots
 │   ├── render.py            # Offscreen MP4 renderer, overlays & viewer
 │   ├── export.py            # Dependency-free C99 / JSON / Python policy exporter
 │   ├── registry.py          # Auto-discovery for objects/

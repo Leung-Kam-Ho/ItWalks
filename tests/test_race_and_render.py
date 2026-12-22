@@ -13,14 +13,17 @@ import numpy as np
 import pytest
 import torch
 import yaml
+from typer.testing import CliRunner
 
 from itwalks.bench import benchmark_object
+from itwalks.cli import app as cli_app
 from itwalks.env import ItWalksEnv
 from itwalks.ppo import PPOConfig, train_ppo
 from itwalks.race import run_race
 from itwalks.registry import get_object_spec
 from itwalks.render import draw_video_overlay, evaluate_interactive, render_object_video
 from itwalks.scene_builder import build_race_model, compute_object_observation
+from itwalks.servo import TorqueHudEntry
 from itwalks.urdf_loader import scaffold_urdf_object
 
 
@@ -259,3 +262,146 @@ def test_eval_render_race_and_bench_honor_checkpoint_phase_clock_hz(
     assert len(race_res) == 2 and all(r.trained for r in race_res)
     assert seen_race_clocks["clock_laptop"] == {(1.0, 2.0)}
     assert seen_race_clocks["legacy_laptop"] == {(1.0, 2.5)}
+
+
+def test_video_overlay_torque_hud_and_default_unchanged() -> None:
+    """draw_video_overlay draws live per-joint torque bars when requested and leaves default output unchanged."""
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    base_a = draw_video_overlay(
+        frame,
+        title="Desk lamp",
+        caption="hops upright",
+        badge="+0.42m",
+    )
+    base_b = draw_video_overlay(
+        frame,
+        title="Desk lamp",
+        caption="hops upright",
+        badge="+0.42m",
+        torque_hud=None,
+    )
+    assert np.array_equal(base_a, base_b)
+
+    hud_entries = [
+        TorqueHudEntry(joint="lower_arm_hinge", torque=0.3, limit=2.0, saturated=False),
+        TorqueHudEntry(joint="upper_arm_hinge", torque=1.3, limit=2.0, saturated=False),
+        TorqueHudEntry(joint="shade_hinge", torque=2.2, limit=2.0, saturated=True),
+    ]
+    with_hud = draw_video_overlay(
+        frame,
+        title="Desk lamp",
+        caption="hops upright",
+        badge="+0.42m",
+        torque_hud=hud_entries,
+        torque_hud_title="TORQUE (st3215-7v4 · 1.95 N·m)",
+    )
+    assert with_hud.shape == frame.shape
+    assert with_hud.dtype == np.uint8
+    # Top-right region must contain the rendered torque HUD bars while top-left badge stays identical.
+    assert not np.array_equal(with_hud[:, 380:, :], base_a[:, 380:, :])
+    assert np.array_equal(with_hud[:100, :140, :], base_a[:100, :140, :])
+
+    # Tiny frames must still render safely without coordinate or font errors.
+    tiny = np.zeros((64, 64, 3), dtype=np.uint8)
+    tiny_out = draw_video_overlay(tiny, torque_hud=hud_entries)
+    assert tiny_out.shape == tiny.shape
+
+
+def test_render_object_video_torque_hud_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`itwalks render --torque-hud` renders live torque bars while keeping default rendering unchanged."""
+    import itwalks.render as render_mod
+
+    captured: list[np.ndarray] = []
+
+    class _CaptureWriter:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def append_data(self, frame: np.ndarray) -> None:
+            captured.append(frame.copy())
+
+    monkeypatch.setattr(render_mod.imageio, "get_writer", lambda *_a, **_kw: _CaptureWriter())
+
+    # 1. Default render (torque_hud=False)
+    captured.clear()
+    render_object_video(
+        "desk_lamp",
+        output_path=tmp_path / "default.mp4",
+        steps=2,
+        width=320,
+        height=180,
+        random_policy=True,
+        seed=0,
+    )
+    default_frames = [f.copy() for f in captured]
+    assert len(default_frames) == 2
+
+    # 2. Opt-in torque HUD with forcerange reference
+    captured.clear()
+    render_object_video(
+        "desk_lamp",
+        output_path=tmp_path / "hud.mp4",
+        steps=2,
+        width=320,
+        height=180,
+        random_policy=True,
+        seed=0,
+        torque_hud=True,
+    )
+    hud_frames = [f.copy() for f in captured]
+    assert len(hud_frames) == 2
+    assert not np.array_equal(hud_frames[0], default_frames[0])
+
+    # 3. Opt-in torque HUD via CLI with --servo preset and custom --stall-torque
+    runner = CliRunner()
+    captured.clear()
+    cli_res = runner.invoke(
+        cli_app,
+        [
+            "render",
+            "desk_lamp",
+            "--random",
+            "--steps",
+            "2",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--torque-hud",
+            "--servo",
+            "st3215-7v4",
+            "--out",
+            str(tmp_path / "cli_hud.mp4"),
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    assert len(captured) == 2
+    assert not np.array_equal(captured[0], default_frames[0])
+
+    captured.clear()
+    cli_res_custom = runner.invoke(
+        cli_app,
+        [
+            "render",
+            "desk_lamp",
+            "--random",
+            "--steps",
+            "2",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--torque-hud",
+            "--stall-torque",
+            "2.0",
+            "--out",
+            str(tmp_path / "cli_custom.mp4"),
+        ],
+    )
+    assert cli_res_custom.exit_code == 0, cli_res_custom.output
+    assert len(captured) == 2
