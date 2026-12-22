@@ -18,6 +18,7 @@ renders/
 exports/
 *.mp4
 *.gif
+!assets/*.gif
 *.pt
 *.npz
 

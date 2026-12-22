@@ -10,6 +10,12 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
 | :---: | :---: | :---: |
 | ![3D Printer](assets/3d_printer.png) | ![Laptop](assets/laptop.png) | ![Office Chair](assets/office_chair.png) |
 
+### Featured: Tuned Desk Lamp (1 Hz Upright Hop)
+
+Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop → cushion → forward-scan settle reward (see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)):
+
+![Desk Lamp hopping upright at 1 Hz](assets/desk_lamp.gif)
+
 ---
 
 ## Highlights
