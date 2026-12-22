@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "itwalks"
 version = "0.1.0"
-description = "Making non-walking objects walk (weirdly) using MuJoCo, URDF/MJCF, and CleanRL-style PPO."
+description = "Making non-walking objects walk (weirdly) with MuJoCo, CleanRL PPO, real-servo feasibility audits, and C99 MCU export."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

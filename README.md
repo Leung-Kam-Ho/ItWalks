@@ -32,6 +32,7 @@ Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop �
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
+- **Sim-to-Real & Servo Feasibility Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, and export zero-dependency C99 (`policy.h`) for MCUs.
 - **Fast on a Laptop CPU** — Runs natively on macOS (Apple Silicon), Linux, and Windows without requiring an NVIDIA GPU.
 
 ---
