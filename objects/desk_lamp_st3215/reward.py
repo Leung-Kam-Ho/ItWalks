@@ -23,8 +23,8 @@ CROUCH_PHASE_END = 0.22       # Grounded anticipation crouch [0.00, 0.22)
 HOP_PHASE_END = 0.54          # Single buoyant parabolic launch + flight [0.22, 0.54)
 LAND_PHASE_END = 0.68         # Cushioned follow-through touchdown [0.54, 0.68)
 
-TARGET_HOP_CLEARANCE = 0.115  # meters: buoyant ~11.5 cm Luxo Jr. apex inside ST3215-HS limits
-TARGET_HOP_VEL = 0.92         # m/s: lively forward hop speed
+TARGET_HOP_CLEARANCE = 0.135  # meters: full Pixar ~13.5 cm apex matching default desk_lamp
+TARGET_HOP_VEL = 1.00         # m/s: full lively forward hop speed matching default desk_lamp
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
@@ -40,11 +40,11 @@ BULB_AXIS_LOCAL = np.array([np.sin(0.45), 0.0, -np.cos(0.45)], dtype=np.float64)
 
 # Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad),
 # matching objects/desk_lamp/reward.py:
-Q_STAND = np.array([0.00, -0.10, -1.00], dtype=np.float64)
-Q_CROUCH = np.array([-0.18, 0.45, -0.35], dtype=np.float64)
-Q_HOP = np.array([0.10, -0.62, -0.58], dtype=np.float64)
-Q_LAND = np.array([-0.05, 0.10, -0.65], dtype=np.float64)
-POSE_WEIGHTS = np.array([0.55, 1.15, 0.75], dtype=np.float64)
+Q_STAND = np.array([-0.04, -0.14, -0.98], dtype=np.float64)
+Q_CROUCH = np.array([-0.16, 0.54, -0.32], dtype=np.float64)
+Q_HOP = np.array([-0.06, -0.84, -0.52], dtype=np.float64)
+Q_LAND = np.array([-0.06, 0.14, -0.62], dtype=np.float64)
+POSE_WEIGHTS = np.array([0.65, 1.35, 0.75], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
 
@@ -206,7 +206,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             vel_reward = 2.0 * capped_vx
 
         # Big joyful skyward upper-arm stretch during launch and flight (matching desk_lamp!).
-        stretch_bonus = _pose_reward(q, Q_HOP, scale=1.70) if (0.10 <= u <= 0.80) else 0.0
+        stretch_bonus = _pose_reward(q, Q_HOP, scale=2.40) if (0.10 <= u <= 0.80) else 0.0
 
         excess_pitch_cost = 1.65 * max(0.0, pitch_sin - 0.24)
         phase_reward = (
