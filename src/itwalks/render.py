@@ -21,6 +21,12 @@ from itwalks.ppo import (
     select_policy_action,
 )
 from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
+from itwalks.servo import (
+    TorqueHudEntry,
+    resolve_joint_actuators,
+    resolve_servo_spec,
+    sample_torque_hud,
+)
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -46,12 +52,32 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageF
     return ImageFont.load_default()
 
 
+def _torque_bar_color(util: float, saturated: bool) -> tuple[int, int, int, int]:
+    """Map torque utilization in [0, 1+] to a green -> yellow -> red RGBA color."""
+    if saturated or util >= 0.90:
+        return (239, 68, 68, 240)
+    clamped = max(0.0, util)
+    if clamped <= 0.50:
+        t = clamped / 0.50
+        r = round(34 + t * (250 - 34))
+        g = round(197 + t * (204 - 197))
+        b = round(94 + t * (21 - 94))
+        return (r, g, b, 235)
+    t = (clamped - 0.50) / 0.40
+    r = round(250 + t * (239 - 250))
+    g = round(204 + t * (68 - 204))
+    b = round(21 + t * (68 - 21))
+    return (r, g, b, 238)
+
+
 def draw_video_overlay(
     frame: np.ndarray,
     title: str | None = None,
     caption: str | None = None,
     badge: str | None = None,
     leaderboard: list[tuple[str, float]] | None = None,
+    torque_hud: list[TorqueHudEntry] | None = None,
+    torque_hud_title: str | None = None,
 ) -> np.ndarray:
     """Draw clean Threads-video-inspired title, subtitle caption, and optional HUD."""
     img = Image.fromarray(frame).convert("RGBA")
@@ -119,6 +145,7 @@ def draw_video_overlay(
         )
         draw.text((bx, by), badge, font=badge_font, fill=(255, 198, 92, 255))
 
+    right_hud_top = max(20, title_bottom)
     if leaderboard:
         lb_font = _load_font(max(14, h // 38), bold=False)
         lb_bold = _load_font(max(15, h // 36), bold=True)
@@ -128,7 +155,7 @@ def draw_video_overlay(
         box_h = len(rows) * row_h + 20
         x1 = w - 20
         x0 = x1 - box_w
-        y0 = max(20, title_bottom)
+        y0 = right_hud_top
         y1 = y0 + box_h
         draw.rounded_rectangle([x0, y0, x1, y1], radius=12, fill=(10, 18, 34, 175))
         for i, (name, dist) in enumerate(rows):
@@ -145,6 +172,86 @@ def draw_video_overlay(
                     font=lb_font,
                     fill=(140, 220, 255, 255),
                 )
+        right_hud_top = y1 + 12
+
+    if torque_hud:
+        hud_font = _load_font(max(11, min(14, h // 44)), bold=False)
+        hud_bold = _load_font(max(12, min(15, h // 42)), bold=True)
+        pad = max(8, min(14, w // 70))
+        row_h = max(16, min(26, h // 26))
+        header_h = max(18, min(26, h // 26))
+        margin = max(8, min(20, w // 40))
+
+        # Fit as many joints as comfortably fit inside the frame.
+        avail_h = max(row_h + header_h + 2 * pad, h - right_hud_top - margin)
+        max_rows = max(1, (avail_h - header_h - 2 * pad) // row_h)
+        visible = torque_hud[:max_rows]
+
+        target_w = max(220, min(360, int(w * 0.28)))
+        box_w = min(target_w, max(48, w - 2 * margin))
+        box_h = min(h - 2 * margin, header_h + len(visible) * row_h + 2 * pad)
+        x1 = w - margin
+        x0 = max(margin, x1 - box_w)
+        y0 = min(right_hud_top, max(margin, h - box_h - margin))
+        y1 = min(h - margin, y0 + box_h)
+
+        draw.rounded_rectangle([x0, y0, x1, y1], radius=12, fill=(10, 18, 34, 185))
+        hdr = torque_hud_title or "JOINT TORQUE"
+        draw.text((x0 + pad, y0 + pad - 1), hdr, font=hud_bold, fill=(255, 198, 92, 255))
+
+        inner_w = max(20, (x1 - x0) - 2 * pad)
+        label_w = int(inner_w * 0.36)
+        val_w = int(inner_w * 0.26)
+        bar_x0 = x0 + pad + label_w + 6
+        bar_x1 = max(bar_x0 + 12, x1 - pad - val_w - 6)
+        bar_h = max(6, int(row_h * 0.48))
+
+        for i, entry in enumerate(visible):
+            ry = y0 + pad + header_h + i * row_h
+            if ry + row_h > y1:
+                break
+
+            j_label = entry.joint if len(entry.joint) <= 15 else (entry.joint[:14] + "…")
+            draw.text((x0 + pad, ry + 1), j_label, font=hud_font, fill=(238, 244, 255, 255))
+
+            abs_tq = abs(entry.torque)
+            if entry.limit is not None and entry.limit > 0.0:
+                util = abs_tq / entry.limit
+            else:
+                util = 0.0
+            fill_frac = min(1.0, max(0.0, util))
+            bar_color = _torque_bar_color(util, entry.saturated)
+
+            by0 = ry + max(2, (row_h - bar_h) // 2)
+            by1 = by0 + bar_h
+            draw.rounded_rectangle(
+                [bar_x0, by0, bar_x1, by1],
+                radius=max(2, bar_h // 3),
+                fill=(38, 52, 74, 210),
+            )
+            fill_w = round((bar_x1 - bar_x0) * fill_frac)
+            if fill_w > 0:
+                draw.rounded_rectangle(
+                    [bar_x0, by0, min(bar_x1, bar_x0 + max(3, fill_w)), by1],
+                    radius=max(2, bar_h // 3),
+                    fill=bar_color,
+                )
+            if util > 1.0 or entry.saturated:
+                draw.rounded_rectangle(
+                    [bar_x0, by0, bar_x1, by1],
+                    radius=max(2, bar_h // 3),
+                    outline=(248, 113, 113, 255),
+                    width=1,
+                )
+
+            unit = "N·m" if entry.joint_type == "hinge" else "N"
+            if box_w >= 270:
+                val_str = f"{abs_tq:.2f} {unit}"
+            else:
+                val_str = f"{abs_tq:.2f}"
+            vb = draw.textbbox((0, 0), val_str, font=hud_font)
+            val_col = (248, 113, 113, 255) if (util > 1.0 or entry.saturated) else (190, 224, 255, 255)
+            draw.text((x1 - pad - (vb[2] - vb[0]), ry + 1), val_str, font=hud_font, fill=val_col)
 
     composed = Image.alpha_composite(img, overlay).convert("RGB")
     return np.asarray(composed)
@@ -166,8 +273,12 @@ def render_object_video(
     stochastic: bool = False,
     seed: int = 0,
     domain_randomization: bool = False,
+    torque_hud: bool = False,
+    servo: str | None = None,
+    stall_torque: float | None = None,
 ) -> Path:
-    """Roll out a single object and save an MP4 video with optional caption overlays."""
+    """Roll out a single object and save an MP4 video with optional caption and torque HUD overlays."""
+    servo_spec = resolve_servo_spec(servo=servo, stall_torque=stall_torque)
     spec = get_object_spec(object_name)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -203,6 +314,14 @@ def render_object_video(
     env.max_steps = max(env.max_steps, steps)
     obs, info = env.reset(seed=seed)
 
+    joint_bindings = resolve_joint_actuators(env.model, env.obj_slice) if torque_hud else []
+    hud_title: str | None = None
+    if torque_hud:
+        if servo_spec is not None and servo_spec.stall_torque is not None:
+            hud_title = f"TORQUE ({servo_spec.name} · {servo_spec.stall_torque:.2f} N·m)"
+        else:
+            hud_title = "JOINT TORQUE (forcerange)"
+
     frames_written = 0
     final_dist = 0.0
     try:
@@ -221,12 +340,19 @@ def render_object_video(
 
                 frame = env.render()
                 if frame is not None:
-                    if show_overlay:
+                    if show_overlay or torque_hud:
+                        hud_entries = (
+                            sample_torque_hud(env.data, joint_bindings, servo=servo_spec)
+                            if torque_hud
+                            else None
+                        )
                         frame = draw_video_overlay(
                             frame,
-                            title=title,
-                            caption=caption,
-                            badge=f"{final_dist:+.2f}m",
+                            title=title if show_overlay else None,
+                            caption=caption if show_overlay else None,
+                            badge=f"{final_dist:+.2f}m" if show_overlay else None,
+                            torque_hud=hud_entries,
+                            torque_hud_title=hud_title,
                         )
                     writer.append_data(frame)
                     frames_written += 1

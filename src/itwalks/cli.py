@@ -197,6 +197,36 @@ def bench_cmd(
         "--domain-randomization",
         help="Enable object.yaml domain_randomization during benchmarking (disabled by default).",
     ),
+    servo: str | None = typer.Option(
+        None,
+        "--servo",
+        help="Real-servo preset for per-joint feasibility audit (st3215-7v4, st3215-12v, xl430, mg996r, xm430).",
+    ),
+    stall_torque: float | None = typer.Option(
+        None,
+        "--stall-torque",
+        help="Custom servo stall torque in N·m (or override the --servo preset).",
+    ),
+    no_load_rpm: float | None = typer.Option(
+        None,
+        "--no-load-rpm",
+        help="Custom servo no-load speed in RPM (or override the --servo preset).",
+    ),
+    continuous_ratio: float = typer.Option(
+        0.30,
+        "--continuous-ratio",
+        help="Continuous thermal torque limit as a fraction of stall torque (default: 0.30).",
+    ),
+    csv_path: Path | None = typer.Option(
+        None,
+        "--csv",
+        help="Export per-step joint telemetry (seed, step, time, joint, pos, vel, torque, power, saturated) to CSV.",
+    ),
+    plot_path: Path | None = typer.Option(
+        None,
+        "--plot",
+        help="Save a multi-panel PNG of per-joint torque-speed envelopes and torque-vs-time waveforms.",
+    ),
 ) -> None:
     """Run headless multi-seed benchmark, servo telemetry, and stability audit."""
     result = benchmark_object(
@@ -208,6 +238,12 @@ def bench_cmd(
         random_policy=random,
         stochastic=stochastic,
         domain_randomization=domain_randomization,
+        servo=servo,
+        stall_torque=stall_torque,
+        no_load_rpm=no_load_rpm,
+        continuous_ratio=continuous_ratio,
+        csv_path=csv_path,
+        plot_path=plot_path,
     )
     if json_output:
         typer.echo(json.dumps(result.to_dict(), indent=2, allow_nan=False))
@@ -237,6 +273,21 @@ def render_cmd(
         "--domain-randomization",
         help="Enable object.yaml domain_randomization during rendering (disabled by default).",
     ),
+    torque_hud: bool = typer.Option(
+        False,
+        "--torque-hud",
+        help="Draw live per-joint torque utilization bars on the rendered video.",
+    ),
+    servo: str | None = typer.Option(
+        None,
+        "--servo",
+        help="Servo preset for the --torque-hud scale (st3215-7v4, st3215-12v, xl430, mg996r, xm430).",
+    ),
+    stall_torque: float | None = typer.Option(
+        None,
+        "--stall-torque",
+        help="Custom stall torque reference in N·m for the --torque-hud scale.",
+    ),
 ) -> None:
     """Render an MP4 video of a single object walking."""
     output_path = out if out is not None else Path("renders") / f"{object_name}.mp4"
@@ -255,6 +306,9 @@ def render_cmd(
         stochastic=stochastic,
         seed=seed,
         domain_randomization=domain_randomization,
+        torque_hud=torque_hud,
+        servo=servo,
+        stall_torque=stall_torque,
     )
 
 

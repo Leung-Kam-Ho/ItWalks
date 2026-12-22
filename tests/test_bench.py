@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
 import mujoco
 import numpy as np
 import pytest
+from PIL import Image
 from typer.testing import CliRunner
 
 from itwalks.bench import (
     MAX_EXPLICIT_KP_RATIO,
     MAX_EXPLICIT_KV_RATIO,
+    SERVO_PRESETS,
     audit_implicitfast_stability,
     benchmark_object,
+    evaluate_joint_feasibility,
     format_benchmark_report,
+    resolve_servo_spec,
 )
 from itwalks.cli import app as cli_app
 from itwalks.ppo import PPOConfig, train_ppo
@@ -268,3 +273,305 @@ def test_bench_trained_checkpoint_and_cli(tmp_path: Path) -> None:
     assert payload_stoch["policy_mode"] == "stochastic"
     assert payload_stoch["checkpoint"] == str(ckpt_path)
     assert len(payload_stoch["episodes"]) == 2
+
+
+def test_bench_per_joint_telemetry_and_gear_scaling() -> None:
+    """Per-joint telemetry uses generalized torque (gear * actuator_force) and detects saturation."""
+    mjcf = """<mujoco model="geared_rig">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.2">
+      <geom type="box" size="0.2 0.2 0.1" mass="5.0"/>
+      <body name="arm_geared" pos="0.2 0 0">
+        <joint name="j_geared" type="hinge" axis="0 1 0" range="-1.5 1.5" armature="0.02" damping="0.1"/>
+        <geom type="box" pos="0.15 0 0" size="0.15 0.03 0.03" mass="1.0"/>
+      </body>
+      <body name="arm_direct" pos="-0.2 0 0">
+        <joint name="j_direct" type="hinge" axis="0 1 0" range="-1.5 1.5" armature="0.02" damping="0.1"/>
+        <geom type="box" pos="-0.15 0 0" size="0.15 0.03 0.03" mass="1.0"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>"""
+    # j_geared is a motor with gear=5.0 and forcerange=(-0.5, 0.5):
+    # raw actuator_force clips at +/-0.5, while generalized joint torque reaches +/-2.5 N·m!
+    spec = ObjectSpec(
+        name="geared_rig",
+        display_name="Geared Rig",
+        caption="gear scaling test",
+        format="mjcf",
+        model_xml=mjcf,
+        spawn_z=0.11,
+        episode_steps=20,
+        actuators=[
+            ActuatorConfig(
+                joint="j_geared",
+                type="motor",
+                gear=5.0,
+                ctrlrange=(-1.0, 1.0),
+                forcerange=(-0.5, 0.5),
+            ),
+            ActuatorConfig(
+                joint="j_direct",
+                type="position",
+                kp=10.0,
+                kv=0.2,
+                ctrlrange=(-1.0, 1.0),
+                forcerange=(-10.0, 10.0),
+            ),
+        ],
+    )
+    res = benchmark_object(spec, seeds=2, steps=20, random_policy=True)
+    by_joint = {jt.joint: jt for jt in res.joint_telemetry}
+    assert set(by_joint.keys()) == {"j_geared", "j_direct"}
+
+    geared = by_joint["j_geared"]
+    assert geared.gear == pytest.approx(5.0)
+    assert geared.forcerange_torque_limit == pytest.approx(2.5)
+    # Generalized torque must reflect gear=5.0 (exceeding raw actuator_force limit 0.5 N).
+    assert geared.peak_torque > 2.0
+    assert geared.peak_torque <= 2.5 + 1e-6
+    assert geared.saturation_pct > 0.0
+    assert geared.peak_torque >= geared.p95_torque >= 0.0
+    assert geared.peak_torque >= geared.rms_torque >= 0.0
+    assert geared.peak_vel >= geared.p95_vel >= 0.0
+    assert geared.peak_power >= geared.mean_power >= 0.0
+    assert geared.feasibility is None
+
+    # Backward-compatible aggregate telemetry reflects generalized torque too.
+    assert res.telemetry.max_abs_torque >= geared.peak_torque - 1e-6
+
+    report = format_benchmark_report(res)
+    assert "Per-Joint Torque & Speed" in report
+    assert "j_geared" in report
+    assert "j_direct" in report
+
+    payload = res.to_dict()
+    assert "telemetry" in payload
+    assert "joint_telemetry" in payload
+    assert len(payload["joint_telemetry"]) == 2
+    assert payload["servo"] is None
+    assert payload["servo_feasibility_ok"] is None
+
+
+def test_servo_presets_and_feasibility_classifications() -> None:
+    """Built-in presets and custom limits accurately flag OK, THERMAL WARN, and OVERLOAD."""
+    for preset_name in ("st3215-7v4", "st3215-12v", "xl430", "mg996r"):
+        assert preset_name in SERVO_PRESETS
+        spec = resolve_servo_spec(servo=preset_name.upper())
+        assert spec is not None
+        assert spec.stall_torque is not None and spec.stall_torque > 0.0
+        assert spec.no_load_rpm is not None and spec.no_load_rpm > 0.0
+        assert spec.no_load_rad_s == pytest.approx(spec.no_load_rpm * 2.0 * np.pi / 60.0)
+        assert spec.continuous_torque == pytest.approx(spec.stall_torque * 0.30)
+
+    overridden = resolve_servo_spec(servo="st3215-7v4", stall_torque=3.0, continuous_ratio=0.25)
+    assert overridden is not None
+    assert overridden.stall_torque == pytest.approx(3.0)
+    assert overridden.no_load_rpm == pytest.approx(SERVO_PRESETS["st3215-7v4"].no_load_rpm)
+    assert overridden.continuous_torque == pytest.approx(0.75)
+
+    with pytest.raises(ValueError, match="Unknown servo preset"):
+        resolve_servo_spec(servo="nonexistent-servo")
+
+    servo = resolve_servo_spec(stall_torque=2.0, no_load_rpm=60.0, continuous_ratio=0.30)
+    assert servo is not None
+    assert servo.no_load_rad_s is not None
+    omega_max = servo.no_load_rad_s
+
+    # 1. OK: well inside stall, speed, linear envelope, and continuous thermal limits.
+    f_ok = evaluate_joint_feasibility(
+        np.array([0.2, 0.4, 0.3]),
+        np.array([0.5, 1.0, 0.8]),
+        peak_torque=0.4,
+        rms_torque=float(np.sqrt(np.mean(np.square([0.2, 0.4, 0.3])))),
+        peak_vel=1.0,
+        servo=servo,
+    )
+    assert f_ok.status == "OK"
+    assert f_ok.stall_ok and f_ok.speed_ok and f_ok.envelope_ok and f_ok.thermal_ok
+    assert f_ok.envelope_violation_pct == pytest.approx(0.0)
+
+    # 2. THERMAL WARN: steady 0.9 N·m at 0 rad/s (inside stall=2.0 and envelope=0.45, exceeds cont=0.60).
+    f_therm = evaluate_joint_feasibility(
+        np.array([0.9, 0.9, 0.9]),
+        np.array([0.0, 0.0, 0.0]),
+        peak_torque=0.9,
+        rms_torque=0.9,
+        peak_vel=0.0,
+        servo=servo,
+    )
+    assert f_therm.status == "THERMAL WARN"
+    assert f_therm.stall_ok and f_therm.speed_ok and f_therm.envelope_ok
+    assert not f_therm.thermal_ok
+
+    # 3. OVERLOAD from peak torque alone.
+    f_tq = evaluate_joint_feasibility(
+        np.array([2.2, 0.1]),
+        np.array([0.0, 0.0]),
+        peak_torque=2.2,
+        rms_torque=float(np.sqrt(np.mean(np.square([2.2, 0.1])))),
+        peak_vel=0.0,
+        servo=servo,
+    )
+    assert f_tq.status == "OVERLOAD"
+    assert not f_tq.stall_ok and not f_tq.envelope_ok
+
+    # 4. OVERLOAD from peak speed alone.
+    f_vel = evaluate_joint_feasibility(
+        np.array([0.0, 0.0]),
+        np.array([omega_max * 1.15, 0.1]),
+        peak_torque=0.0,
+        rms_torque=0.0,
+        peak_vel=omega_max * 1.15,
+        servo=servo,
+    )
+    assert f_vel.status == "OVERLOAD"
+    assert f_vel.stall_ok and not f_vel.speed_ok and not f_vel.envelope_ok
+
+    # 5. OVERLOAD from combined torque+speed linear envelope violation even though neither peak exceeds limit!
+    f_combo = evaluate_joint_feasibility(
+        np.array([1.3, 0.2]),  # 65% of stall (<= 100%)
+        np.array([omega_max * 0.55, 0.1]),  # 55% of no-load speed (<= 100%)
+        peak_torque=1.3,
+        rms_torque=float(np.sqrt(np.mean(np.square([1.3, 0.2])))),
+        peak_vel=omega_max * 0.55,
+        servo=servo,
+    )
+    assert f_combo.stall_ok and f_combo.speed_ok
+    assert not f_combo.envelope_ok
+    assert f_combo.max_envelope_utilization == pytest.approx(1.20)
+    assert f_combo.envelope_violation_pct == pytest.approx(50.0)
+    assert f_combo.status == "OVERLOAD"
+
+    # End-to-end rollout check: oversized servo passes, tiny servo overloads.
+    res_ok = benchmark_object(
+        "desk_lamp",
+        seeds=1,
+        steps=10,
+        random_policy=True,
+        stall_torque=100.0,
+        no_load_rpm=500.0,
+    )
+    assert res_ok.servo_feasibility_ok is True
+    assert all(jt.feasibility is not None and jt.feasibility.status == "OK" for jt in res_ok.joint_telemetry)
+
+    res_over = benchmark_object(
+        "desk_lamp",
+        seeds=1,
+        steps=10,
+        random_policy=True,
+        stall_torque=0.05,
+        no_load_rpm=5.0,
+    )
+    assert res_over.servo_feasibility_ok is False
+    assert any(
+        jt.feasibility is not None and jt.feasibility.status == "OVERLOAD"
+        for jt in res_over.joint_telemetry
+    )
+
+
+def test_bench_csv_and_plot_exports_and_cli(tmp_path: Path) -> None:
+    """`itwalks bench` exports valid per-step CSV and PNG envelope plots with --servo and custom flags."""
+    runner = CliRunner()
+    csv_file = tmp_path / "out" / "telemetry.csv"
+    plot_file = tmp_path / "out" / "envelope.png"
+
+    res = runner.invoke(
+        cli_app,
+        [
+            "bench",
+            "desk_lamp",
+            "--random",
+            "--seeds",
+            "2",
+            "--steps",
+            "12",
+            "--servo",
+            "st3215-7v4",
+            "--csv",
+            str(csv_file),
+            "--plot",
+            str(plot_file),
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["servo"]["name"] == "st3215-7v4"
+    assert len(payload["joint_telemetry"]) == 3
+    for jt in payload["joint_telemetry"]:
+        assert jt["feasibility"] is not None
+        assert jt["feasibility"]["status"] in ("OK", "THERMAL WARN", "OVERLOAD")
+
+    # Verify CSV structure & math invariants.
+    assert csv_file.is_file()
+    with csv_file.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert list(rows[0].keys()) == [
+        "seed",
+        "step",
+        "time",
+        "joint",
+        "pos",
+        "vel",
+        "torque",
+        "power",
+        "saturated",
+    ]
+    expected_steps = sum(ep["steps"] for ep in payload["episodes"])
+    assert expected_steps > 0
+    assert len(rows) == expected_steps * 3
+    seen_joints = {r["joint"] for r in rows}
+    assert seen_joints == {"lower_arm_hinge", "upper_arm_hinge", "shade_hinge"}
+    for r in rows[:10]:
+        vel = float(r["vel"])
+        tq = float(r["torque"])
+        pwr = float(r["power"])
+        assert np.isfinite(float(r["pos"])) and np.isfinite(vel) and np.isfinite(tq)
+        assert pwr == pytest.approx(abs(tq * vel), abs=1e-4)
+        assert r["saturated"] in ("0", "1")
+
+    # Verify PNG output with Pillow.
+    assert plot_file.is_file()
+    with Image.open(plot_file) as img:
+        assert img.format == "PNG"
+        assert img.width >= 800
+        assert img.height >= 600
+        arr = np.asarray(img)
+        assert arr.std() > 1.0
+
+    # Also verify --plot works without --servo (forcerange reference) and terminal table formats servo status.
+    plot_no_servo = tmp_path / "forcerange.png"
+    res_table = runner.invoke(
+        cli_app,
+        [
+            "bench",
+            "desk_lamp",
+            "--random",
+            "--seeds",
+            "1",
+            "--steps",
+            "8",
+            "--stall-torque",
+            "2.0",
+            "--no-load-rpm",
+            "50",
+            "--continuous-ratio",
+            "0.25",
+            "--plot",
+            str(plot_no_servo),
+        ],
+    )
+    assert res_table.exit_code == 0, res_table.output
+    assert "Per-Joint Torque & Speed" in res_table.output
+    assert "ENV_MAX" in res_table.output
+    assert "ENV_OUT%" in res_table.output
+    assert plot_no_servo.is_file()
+
+    # Forcerange-only plot (no servo spec).
+    plot_fr_only = tmp_path / "fr_only.png"
+    benchmark_object("desk_lamp", seeds=1, steps=6, random_policy=True, plot_path=plot_fr_only)
+    with Image.open(plot_fr_only) as img2:
+        assert img2.format == "PNG"
+        assert img2.width >= 800
