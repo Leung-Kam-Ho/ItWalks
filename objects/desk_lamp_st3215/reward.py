@@ -32,8 +32,8 @@ CROUCH_PHASE_END = 0.22       # Grounded anticipation crouch [0.00, 0.22)
 HOP_PHASE_END = 0.54          # Single parabolic launch + flight [0.22, 0.54)
 LAND_PHASE_END = 0.68         # Cushioned follow-through touchdown [0.54, 0.68)
 
-TARGET_HOP_CLEARANCE = 0.065  # meters: buoyant ~6.5 cm airborne desktop hop
-TARGET_HOP_VEL = 0.65         # m/s: lively forward speed within ST3215-12V speed envelope
+TARGET_HOP_CLEARANCE = 0.095  # meters: buoyant ~9.5 cm joyful airborne desktop hop
+TARGET_HOP_VEL = 0.80         # m/s: lively forward speed within ST3215-12V speed envelope
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
@@ -47,11 +47,16 @@ ST3215_CONT_TORQUE = 0.30 * ST3215_STALL_TORQUE    # 0.882 N·m
 # Local unit vector along the bulb/camera optical axis (cylinder -Z tilted by -0.45 rad).
 BULB_AXIS_LOCAL = np.array([np.sin(0.45), 0.0, -np.cos(0.45)], dtype=np.float64)
 
-# Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad).
-Q_STAND = np.array([0.00, 0.00, -1.05], dtype=np.float64)
-Q_CROUCH = np.array([-0.24, 0.58, -0.28], dtype=np.float64)
-Q_LAND = np.array([-0.14, 0.22, -0.45], dtype=np.float64)
-POSE_WEIGHTS = np.array([0.55, 1.00, 0.75], dtype=np.float64)
+# Expressive, joyful Pixar Luxo Jr. reference postures [lower_arm, upper_arm, shade_head] (rad):
+# - Q_STAND: proud upright chest (-0.18 upper arm) with curious slightly-upward forward gaze
+# - Q_CROUCH: springy anticipation coil watching ahead
+# - Q_HOP: eager tall mid-air stretch looking forward
+# - Q_LAND: resilient, non-slumped touchdown ready to perk right back up
+Q_STAND = np.array([-0.10, -0.22, -0.92], dtype=np.float64)
+Q_CROUCH = np.array([-0.22, 0.44, -0.52], dtype=np.float64)
+Q_HOP = np.array([0.04, -0.45, -0.72], dtype=np.float64)
+Q_LAND = np.array([-0.08, -0.05, -0.88], dtype=np.float64)
+POSE_WEIGHTS = np.array([0.55, 1.15, 0.90], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
 
@@ -194,38 +199,51 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         target_clear = TARGET_HOP_CLEARANCE * 4.0 * u * (1.0 - u)
 
         # Dense upward takeoff push during the first 35% of the hop window.
-        takeoff_bonus = 2.00 * min(max(0.0, base_vz), 1.10) if u < 0.35 else 0.0
+        takeoff_bonus = 2.30 * min(max(0.0, base_vz), 1.25) if u < 0.35 else 0.0
 
         # Gate arc tracking by actual lift so sitting still earns 0 hop reward.
         lift_gate = min(1.0, clearance / 0.008)
-        arc_track = 2.80 * lift_gate * max(0.0, 1.0 - abs(clearance - target_clear) / 0.065)
+        arc_track = 3.20 * lift_gate * max(0.0, 1.0 - abs(clearance - target_clear) / 0.085)
 
-        in_core_flight = 0.18 <= u <= 0.82
+        in_core_flight = 0.16 <= u <= 0.84
         air_bonus = (
-            2.20
-            if (in_core_flight and base_in_air and clearance > 0.014 and base_vx > 0.15)
+            2.40
+            if (in_core_flight and base_in_air and clearance > 0.018 and base_vx > 0.18)
             else 0.0
         )
 
+        # Cheerful tall mid-air stretch and eager forward gaze while soaring.
+        stretch_bonus = _pose_reward(q, Q_HOP, scale=0.75) if base_in_air else 0.0
+        hop_gaze_bonus = 0.85 * max(0.0, bulb_fwd_cos)
+
         capped_vx = min(base_vx, TARGET_HOP_VEL)
         overspeed = max(0.0, base_vx - TARGET_HOP_VEL)
-        air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.014)
+        air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.015)
         if capped_vx >= 0.0:
-            vel_reward = 9.0 * capped_vx * (0.20 + 0.80 * air_gate) - 2.0 * overspeed
+            vel_reward = 9.5 * capped_vx * (0.20 + 0.80 * air_gate) - 2.0 * overspeed
         else:
             vel_reward = 2.5 * capped_vx
 
         excess_pitch_cost = 1.40 * max(0.0, pitch_sin - 0.28)
-        phase_reward = takeoff_bonus + arc_track + air_bonus + vel_reward - excess_pitch_cost
+        phase_reward = (
+            takeoff_bonus
+            + arc_track
+            + air_bonus
+            + stretch_bonus
+            + hop_gaze_bonus
+            + vel_reward
+            - excess_pitch_cost
+        )
 
     elif phase < LAND_PHASE_END:
-        # Phase 3: Cushioned follow-through landing ("absorb").
+        # Phase 3: Resilient, perked-up cushioned landing ("absorb without slumping").
         if base_in_contact and clearance < 0.008:
             land_ground = 1.15
         else:
             land_ground = -2.40 * min(1.0, max(0.25, clearance / 0.018))
         flat_bonus = 1.05 * max(0.0, upright)
-        cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.50)
+        cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.95)
+        land_gaze_bonus = 0.90 * max(0.0, bulb_fwd_cos)
         absorb_cost = (
             0.75 * abs(base_vx)
             + 0.65 * max(0.0, base_vz)
@@ -233,17 +251,20 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             + 0.40 * abs(roll_rate)
             + 0.40 * abs(yaw_rate)
         )
-        phase_reward = land_ground + flat_bonus + cushion_pose_bonus - absorb_cost
+        phase_reward = (
+            land_ground + flat_bonus + cushion_pose_bonus + land_gaze_bonus - absorb_cost
+        )
 
     else:
-        # Phase 4: Alert upright Luxo Jr. settle [0.68, 1.00) — calm & scan forward (+X).
+        # Phase 4: Proud, alert Luxo Jr. settle [0.68, 1.00) — tall chest & eager forward gaze.
         if base_in_contact and clearance < 0.007:
             grounded_bonus = 0.90
         else:
             grounded_bonus = -2.20 * min(1.0, max(0.25, clearance / 0.018))
         flat_bonus = 1.15 * max(0.0, upright)
-        stand_pose_bonus = _pose_reward(q, Q_STAND, scale=1.20)
-        gaze_forward_bonus = 1.50 * max(0.0, bulb_fwd_cos) - 0.40 * abs(float(bulb_dir[2]))
+        stand_pose_bonus = _pose_reward(q, Q_STAND, scale=2.10)
+        # Aim bulb/camera cheerfully forward (+4 deg slight upward tilt for alert personality).
+        gaze_forward_bonus = 2.80 * max(0.0, bulb_fwd_cos) - 0.65 * abs(float(bulb_dir[2]) - 0.07)
         stillness_cost = (
             0.80 * abs(base_vx)
             + 0.30 * abs(fwd_vel)

@@ -6,7 +6,7 @@ spawn_z: 0.013
 friction: [0.95, 0.02, 0.002]
 joint_armature: 0.003
 joint_damping: 0.06
-action_rate_cost_weight: 0.35
+action_rate_cost_weight: 0.25
 phase_clock_hz: [1.0, 2.0]
 default_steps: 1000000
 default_envs: 16
@@ -26,7 +26,7 @@ actuators:
     ctrlrange: [-1.25, 0.78]
   - joint: shade_hinge
     type: position
-    kp: 6.0
+    kp: 7.0
     kv: 0.10
     forcerange: [-1.8, 1.8]
     ctrlrange: [-1.50, 0.85]
