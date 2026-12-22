@@ -10,11 +10,14 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
 | :---: | :---: | :---: |
 | ![3D Printer](assets/3d_printer.png) | ![Laptop](assets/laptop.png) | ![Office Chair](assets/office_chair.png) |
 
-### Featured: Tuned Desk Lamp (1 Hz Upright Hop)
+### Featured: Tuned Desk Lamps (1 Hz Upright Hop — Sim vs. Real ST3215-HS Hardware)
 
-Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop → cushion → forward-scan settle reward (see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)):
+Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop → cushion → forward-scan settle reward (see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)). Side-by-side comparison of the full-size `desk_lamp` and the 3D-printable **`desk_lamp_st3215`** verified against real **Feetech ST3215-HS (12 V)** servos (`--servo st3215-hs`, **`OK`** on all 3 joints):
 
-![Desk Lamp hopping upright at 1 Hz](assets/desk_lamp.gif)
+| Default `desk_lamp` (`2.62 kg`) | `desk_lamp_st3215` (`0.46 kg`, real **ST3215-HS 12 V**) |
+| :---: | :---: |
+| ![Desk Lamp hopping upright at 1 Hz](assets/desk_lamp.gif) | ![Desk Lamp ST3215-HS hopping upright at 1 Hz with live torque HUD](assets/desk_lamp_st3215_hs.gif) |
+| Peak `17.0 N·m` · RMS `3.80 N·m` · `115.6 W`<br>`+14.0 cm` lift · `+2.57 m` / 8 s *(needs QDD BLDC)* | Peak `1.50 N·m` · RMS `0.47 N·m` · `4.43 W`<br>`+9.0 cm` lift · `+1.68 m` / 8 s · **`OK` on all 3 joints** |
 
 ---
 
