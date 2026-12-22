@@ -40,10 +40,11 @@ BULB_AXIS_LOCAL = np.array([np.sin(0.45), 0.0, -np.cos(0.45)], dtype=np.float64)
 
 # Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad),
 # matching objects/desk_lamp/reward.py:
-Q_STAND = np.array([0.00, -0.06, -1.02], dtype=np.float64)
-Q_CROUCH = np.array([-0.24, 0.58, -0.28], dtype=np.float64)
-Q_LAND = np.array([-0.10, 0.16, -0.55], dtype=np.float64)
-POSE_WEIGHTS = np.array([0.55, 1.00, 0.75], dtype=np.float64)
+Q_STAND = np.array([0.00, -0.10, -1.00], dtype=np.float64)
+Q_CROUCH = np.array([-0.18, 0.45, -0.35], dtype=np.float64)
+Q_HOP = np.array([0.10, -0.62, -0.58], dtype=np.float64)
+Q_LAND = np.array([-0.05, 0.10, -0.65], dtype=np.float64)
+POSE_WEIGHTS = np.array([0.55, 1.15, 0.75], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
 
@@ -146,22 +147,21 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     abs_torques = np.abs(torques)
     torque_sq = float(np.mean(np.square(torques))) if torques.size > 0 else 0.0
 
-    # Real-time ST3215-12V linear torque-speed envelope barrier (strictly monotonic linear
-    # penalty with log-soft compression above 1.2 so gradient never vanishes and never explodes).
+    # Real-time ST3215-12V linear torque-speed envelope barrier: lets PPO use the full
+    # green triangle (high torque at low speed + high speed at low torque) while keeping env < 1.0.
     if abs_torques.size > 0 and abs_jvel.size == abs_torques.size:
         env_util = abs_torques / ST3215_STALL_TORQUE + abs_jvel / ST3215_NOLOAD_RAD_S
         max_env_util = float(np.max(env_util))
-        env_soft = np.maximum(0.0, env_util - 0.82)
-        env_hard = np.maximum(0.0, env_util - 0.90)
-        speed_excess = np.maximum(0.0, abs_jvel - 5.4)
+        env_soft = np.maximum(0.0, env_util - 0.84)
+        env_hard = np.maximum(0.0, env_util - 0.92)
+        speed_excess = np.maximum(0.0, abs_jvel - 5.8)
         servo_env_cost = float(
-            8.0 * np.sum(np.square(np.minimum(env_soft, 0.4)))
-            + 55.0 * np.sum(np.minimum(env_hard, 0.6))
-            + 18.0 * np.sum(np.log1p(np.maximum(0.0, env_util - 1.50)))
-            + 6.0 * np.sum(np.minimum(speed_excess, 3.0))
+            6.0 * np.sum(np.square(np.minimum(env_soft, 0.4)))
+            + 42.0 * np.sum(env_hard)
+            + 6.0 * np.sum(speed_excess)
         )
         thermal_excess = np.maximum(0.0, abs_torques - ST3215_CONT_TORQUE)
-        thermal_cost = 0.30 * float(np.mean(np.square(np.minimum(thermal_excess, 2.0))))
+        thermal_cost = 0.25 * float(np.mean(np.square(np.minimum(thermal_excess, 2.0))))
     else:
         max_env_util = 0.0
         servo_env_cost = 0.0
@@ -205,8 +205,13 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         else:
             vel_reward = 2.0 * capped_vx
 
+        # Big joyful skyward upper-arm stretch during launch and flight (matching desk_lamp!).
+        stretch_bonus = _pose_reward(q, Q_HOP, scale=1.70) if (0.10 <= u <= 0.80) else 0.0
+
         excess_pitch_cost = 1.65 * max(0.0, pitch_sin - 0.24)
-        phase_reward = takeoff_bonus + arc_track + air_bonus + vel_reward - excess_pitch_cost
+        phase_reward = (
+            takeoff_bonus + arc_track + air_bonus + stretch_bonus + vel_reward - excess_pitch_cost
+        )
 
     elif phase < LAND_PHASE_END:
         # Phase 3: Cushioned follow-through landing — matches desk_lamp.

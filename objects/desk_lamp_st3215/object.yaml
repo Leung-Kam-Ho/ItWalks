@@ -6,7 +6,7 @@ spawn_z: 0.015
 friction: [0.95, 0.02, 0.002]
 joint_armature: 0.0020
 joint_damping: 0.05
-action_rate_cost_weight: 0.35
+action_rate_cost_weight: 0.30
 phase_clock_hz: [1.0, 2.0]
 default_steps: 1000000
 default_envs: 16
@@ -14,19 +14,19 @@ camera_distance: 1.65
 actuators:
   - joint: lower_arm_hinge
     type: position
-    kp: 8.0
-    kv: 0.18
-    forcerange: [-1.30, 1.30]
+    kp: 10.0
+    kv: 0.22
+    forcerange: [-2.5, 2.5]
     ctrlrange: [-1.1, 1.1]
   - joint: upper_arm_hinge
     type: position
-    kp: 6.8
-    kv: 0.14
-    forcerange: [-1.20, 1.20]
+    kp: 9.0
+    kv: 0.18
+    forcerange: [-2.4, 2.4]
     ctrlrange: [-1.25, 0.78]
   - joint: shade_hinge
     type: position
-    kp: 4.2
-    kv: 0.08
-    forcerange: [-1.10, 1.10]
+    kp: 4.8
+    kv: 0.09
+    forcerange: [-1.6, 1.6]
     ctrlrange: [-1.50, 0.85]
