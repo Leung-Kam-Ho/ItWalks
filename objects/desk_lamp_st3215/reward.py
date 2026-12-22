@@ -1,21 +1,12 @@
-"""ST3215-12V servo-feasible 1 Hz Pixar hopping reward for Desk Lamp (ST3215).
+"""ST3215-12V servo-feasible 1 Hz Pixar Luxo Jr. hopping reward for Desk Lamp (ST3215).
 
-Adapted from ``objects/desk_lamp/reward.py`` for a lightweight 0.51 kg 3D-printed
-desktop lamp (0.22 m lower arm + 0.19 m upper arm) driven by three Feetech
-ST3215 (12 V) bus servos (2.94 N·m stall, 60 RPM / 6.28 rad/s no-load, 0.88 N·m
-continuous thermal rating):
-  - ``0.00–0.22 s`` (crouch / anticipation): keep the circular base planted flat
-    while coiling smoothly into a Z-crouch.
-  - ``0.22–0.54 s`` (launch & parabolic flight): spring upward and forward in one
-    clean airborne arc (~6.5 cm apex clearance, ~0.65 m/s forward speed).
-  - ``0.54–0.68 s`` (cushioned landing): touch down flat without bouncing while
-    flexing softly to absorb impact.
-  - ``0.68–1.00 s`` (alert settle & forward scan): calm upright stance aiming the
-    bulb/camera straight forward along ``+X``.
-
-Includes an explicit linear DC/BLDC torque–speed envelope barrier so the learned
-policy stays strictly inside real ST3215-12V limits (``OK`` on all three joints
-in ``itwalks bench desk_lamp_st3215 --servo st3215-12v``).
+Directly mirrors the proven 4-phase 1 Hz squash-and-stretch reward of
+``objects/desk_lamp/reward.py`` (grounded anticipation crouch -> buoyant
+single-arc airborne flight -> flat cushioned landing -> alert forward-scan
+settle) on a dynamically-scaled 0.545 kg carbon/PLA lamp (25 cm + 21 cm arms,
+54% weighted base) while adding a survival-safe Feetech ST3215 (12 V) linear
+torque–speed envelope barrier (2.94 N·m stall, 60 RPM / 6.28 rad/s no-load,
+0.88 N·m continuous thermal limit).
 """
 
 from __future__ import annotations
@@ -29,15 +20,15 @@ from itwalks.rewards import RewardContext
 
 GAIT_PERIOD_SEC = 1.0         # Matches 1.0 Hz primary phase clock ([1.0, 2.0] Hz)
 CROUCH_PHASE_END = 0.22       # Grounded anticipation crouch [0.00, 0.22)
-HOP_PHASE_END = 0.54          # Single parabolic launch + flight [0.22, 0.54)
+HOP_PHASE_END = 0.54          # Single buoyant parabolic launch + flight [0.22, 0.54)
 LAND_PHASE_END = 0.68         # Cushioned follow-through touchdown [0.54, 0.68)
 
-TARGET_HOP_CLEARANCE = 0.095  # meters: buoyant ~9.5 cm joyful airborne desktop hop
-TARGET_HOP_VEL = 0.80         # m/s: lively forward speed within ST3215-12V speed envelope
+TARGET_HOP_CLEARANCE = 0.105  # meters: buoyant ~10.5 cm Luxo Jr. apex inside ST3215-12V limits
+TARGET_HOP_VEL = 0.85         # m/s: lively forward hop speed
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
-BASE_REST_Z = 0.010           # meters: base_link center z when flat on floor (h = 0.020 m)
+BASE_REST_Z = 0.011           # meters: base_link center z when flat on floor (h = 0.022 m)
 
 # Feetech ST3215 (12 V) physical envelope limits used for smooth barrier shaping.
 ST3215_STALL_TORQUE = 2.94
@@ -47,16 +38,13 @@ ST3215_CONT_TORQUE = 0.30 * ST3215_STALL_TORQUE    # 0.882 N·m
 # Local unit vector along the bulb/camera optical axis (cylinder -Z tilted by -0.45 rad).
 BULB_AXIS_LOCAL = np.array([np.sin(0.45), 0.0, -np.cos(0.45)], dtype=np.float64)
 
-# Expressive, joyful Pixar Luxo Jr. reference postures [lower_arm, upper_arm, shade_head] (rad):
-# - Q_STAND: proud upright chest (-0.18 upper arm) with curious slightly-upward forward gaze
-# - Q_CROUCH: springy anticipation coil watching ahead
-# - Q_HOP: eager tall mid-air stretch looking forward
-# - Q_LAND: resilient, non-slumped touchdown ready to perk right back up
-Q_STAND = np.array([-0.10, -0.22, -0.92], dtype=np.float64)
-Q_CROUCH = np.array([-0.22, 0.44, -0.52], dtype=np.float64)
-Q_HOP = np.array([0.04, -0.45, -0.72], dtype=np.float64)
-Q_LAND = np.array([-0.08, -0.05, -0.88], dtype=np.float64)
-POSE_WEIGHTS = np.array([0.55, 1.15, 0.90], dtype=np.float64)
+# Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad),
+# matching objects/desk_lamp/reward.py:
+Q_STAND = np.array([0.00, -0.10, -1.00], dtype=np.float64)
+Q_CROUCH = np.array([-0.18, 0.45, -0.35], dtype=np.float64)
+Q_HOP = np.array([0.10, -0.62, -0.58], dtype=np.float64)
+Q_LAND = np.array([-0.05, 0.10, -0.65], dtype=np.float64)
+POSE_WEIGHTS = np.array([0.55, 1.15, 0.75], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
 
@@ -109,7 +97,7 @@ def _pose_reward(q: np.ndarray, q_target: np.ndarray, scale: float) -> float:
 
 
 def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
-    """Reward smooth 1 Hz upright Pixar hopping strictly inside ST3215-12V servo limits."""
+    """Reward buoyant 1 Hz Luxo Jr. hopping strictly inside ST3215-12V servo limits."""
     base_bid, shade_bid, floor_gid = _get_body_ids(ctx.model, ctx.obj_slice.prefix)
     base_z = float(ctx.data.xpos[base_bid, 2])
     shade_z = float(ctx.data.xpos[shade_bid, 2])
@@ -159,20 +147,21 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     abs_torques = np.abs(torques)
     torque_sq = float(np.mean(np.square(torques))) if torques.size > 0 else 0.0
 
-    # Real-time ST3215-12V linear torque-speed envelope utilization per joint.
+    # Real-time ST3215-12V linear torque-speed envelope barrier: lets PPO use the full
+    # green triangle (high torque at low speed + high speed at low torque) while keeping env < 1.0.
     if abs_torques.size > 0 and abs_jvel.size == abs_torques.size:
         env_util = abs_torques / ST3215_STALL_TORQUE + abs_jvel / ST3215_NOLOAD_RAD_S
         max_env_util = float(np.max(env_util))
-        env_margin_excess = np.maximum(0.0, env_util - 0.80)
-        env_hard_excess = np.maximum(0.0, env_util - 0.90)
-        speed_excess = np.maximum(0.0, abs_jvel - 5.4)
+        env_soft = np.maximum(0.0, env_util - 0.84)
+        env_hard = np.maximum(0.0, env_util - 0.92)
+        speed_excess = np.maximum(0.0, abs_jvel - 5.8)
         servo_env_cost = float(
-            12.0 * np.sum(np.square(env_margin_excess))
-            + 28.0 * np.sum(env_hard_excess)
-            + 2.5 * np.sum(np.square(speed_excess))
+            6.0 * np.sum(np.square(np.minimum(env_soft, 0.4)))
+            + 42.0 * np.sum(env_hard)
+            + 6.0 * np.sum(speed_excess)
         )
         thermal_excess = np.maximum(0.0, abs_torques - ST3215_CONT_TORQUE)
-        thermal_cost = 0.25 * float(np.mean(np.square(thermal_excess)))
+        thermal_cost = 0.25 * float(np.mean(np.square(np.minimum(thermal_excess, 2.0))))
     else:
         max_env_util = 0.0
         servo_env_cost = 0.0
@@ -181,115 +170,100 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     q = ctx.joint_pos
 
     if phase < CROUCH_PHASE_END:
-        # Phase 1: Grounded anticipation crouch ("squash & aim").
+        # Phase 1: Grounded anticipation crouch ("squash & aim") — matches desk_lamp.
         u = min(1.0, phase / (CROUCH_PHASE_END * 0.85))
         q_target = (1.0 - u) * Q_STAND + u * Q_CROUCH
-        crouch_pose_bonus = _pose_reward(q, q_target, scale=1.05)
-        if base_in_contact and clearance < 0.008:
-            grounded_term = 0.75
+        crouch_pose_bonus = _pose_reward(q, q_target, scale=1.15)
+        if base_in_contact and clearance < 0.012:
+            grounded_term = 0.80
         else:
-            grounded_term = -2.40 * min(1.0, max(0.25, clearance / 0.018))
-        flat_bonus = 0.65 * max(0.0, upright)
-        slide_cost = 0.70 * abs(base_vx) + 0.50 * max(0.0, base_vz)
+            grounded_term = -2.50 * min(1.0, max(0.25, clearance / 0.025))
+        flat_bonus = 0.70 * max(0.0, upright)
+        slide_cost = 0.65 * abs(base_vx) + 0.50 * max(0.0, base_vz)
         phase_reward = crouch_pose_bonus + grounded_term + flat_bonus - slide_cost
 
     elif phase < HOP_PHASE_END:
-        # Phase 2: Single cohesive launch & buoyant parabolic flight ("stretch & soar").
+        # Phase 2: Single cohesive launch & buoyant parabolic flight — matches desk_lamp.
         u = (phase - CROUCH_PHASE_END) / (HOP_PHASE_END - CROUCH_PHASE_END)
         target_clear = TARGET_HOP_CLEARANCE * 4.0 * u * (1.0 - u)
 
-        # Dense upward takeoff push during the first 35% of the hop window.
-        takeoff_bonus = 2.30 * min(max(0.0, base_vz), 1.25) if u < 0.35 else 0.0
+        takeoff_bonus = 1.50 * min(max(0.0, base_vz), 1.40) if u < 0.35 else 0.0
+        arc_track = 2.35 * max(0.0, 1.0 - abs(clearance - target_clear) / 0.120)
 
-        # Gate arc tracking by actual lift so sitting still earns 0 hop reward.
-        lift_gate = min(1.0, clearance / 0.008)
-        arc_track = 3.20 * lift_gate * max(0.0, 1.0 - abs(clearance - target_clear) / 0.085)
-
-        in_core_flight = 0.16 <= u <= 0.84
+        in_core_flight = 0.20 <= u <= 0.80
         air_bonus = (
-            2.40
-            if (in_core_flight and base_in_air and clearance > 0.018 and base_vx > 0.18)
+            1.50
+            if (in_core_flight and base_in_air and clearance > 0.024 and base_vx > 0.22)
             else 0.0
         )
 
-        # Cheerful tall mid-air stretch and eager forward gaze while soaring.
-        stretch_bonus = _pose_reward(q, Q_HOP, scale=0.75) if base_in_air else 0.0
-        hop_gaze_bonus = 0.85 * max(0.0, bulb_fwd_cos)
-
         capped_vx = min(base_vx, TARGET_HOP_VEL)
         overspeed = max(0.0, base_vx - TARGET_HOP_VEL)
-        air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.015)
+        air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.024)
         if capped_vx >= 0.0:
-            vel_reward = 9.5 * capped_vx * (0.20 + 0.80 * air_gate) - 2.0 * overspeed
+            vel_reward = 5.4 * capped_vx * (0.25 + 0.75 * air_gate) - 1.5 * overspeed
         else:
-            vel_reward = 2.5 * capped_vx
+            vel_reward = 2.0 * capped_vx
 
-        excess_pitch_cost = 1.40 * max(0.0, pitch_sin - 0.28)
+        # Big joyful skyward upper-arm stretch during launch and flight (matching desk_lamp!).
+        stretch_bonus = _pose_reward(q, Q_HOP, scale=1.70) if (0.10 <= u <= 0.80) else 0.0
+
+        excess_pitch_cost = 1.65 * max(0.0, pitch_sin - 0.24)
         phase_reward = (
-            takeoff_bonus
-            + arc_track
-            + air_bonus
-            + stretch_bonus
-            + hop_gaze_bonus
-            + vel_reward
-            - excess_pitch_cost
+            takeoff_bonus + arc_track + air_bonus + stretch_bonus + vel_reward - excess_pitch_cost
         )
 
     elif phase < LAND_PHASE_END:
-        # Phase 3: Resilient, perked-up cushioned landing ("absorb without slumping").
-        if base_in_contact and clearance < 0.008:
-            land_ground = 1.15
+        # Phase 3: Cushioned follow-through landing — matches desk_lamp.
+        if base_in_contact and clearance < 0.012:
+            land_ground = 1.25
         else:
-            land_ground = -2.40 * min(1.0, max(0.25, clearance / 0.018))
-        flat_bonus = 1.05 * max(0.0, upright)
-        cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.95)
-        land_gaze_bonus = 0.90 * max(0.0, bulb_fwd_cos)
+            land_ground = -2.50 * min(1.0, max(0.25, clearance / 0.025))
+        flat_bonus = 1.15 * max(0.0, upright)
+        cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.60)
         absorb_cost = (
-            0.75 * abs(base_vx)
+            0.70 * abs(base_vx)
             + 0.65 * max(0.0, base_vz)
             + 0.35 * abs(pitch_rate)
             + 0.40 * abs(roll_rate)
             + 0.40 * abs(yaw_rate)
         )
-        phase_reward = (
-            land_ground + flat_bonus + cushion_pose_bonus + land_gaze_bonus - absorb_cost
-        )
+        phase_reward = land_ground + flat_bonus + cushion_pose_bonus - absorb_cost
 
     else:
-        # Phase 4: Proud, alert Luxo Jr. settle [0.68, 1.00) — tall chest & eager forward gaze.
-        if base_in_contact and clearance < 0.007:
-            grounded_bonus = 0.90
+        # Phase 4: Alert upright Luxo Jr. settle [0.68, 1.00) — calm & scan forward (+X).
+        if base_in_contact and clearance < 0.010:
+            grounded_bonus = 1.00
         else:
-            grounded_bonus = -2.20 * min(1.0, max(0.25, clearance / 0.018))
-        flat_bonus = 1.15 * max(0.0, upright)
-        stand_pose_bonus = _pose_reward(q, Q_STAND, scale=2.10)
-        # Aim bulb/camera cheerfully forward (+4 deg slight upward tilt for alert personality).
-        gaze_forward_bonus = 2.80 * max(0.0, bulb_fwd_cos) - 0.65 * abs(float(bulb_dir[2]) - 0.07)
+            grounded_bonus = -2.20 * min(1.0, max(0.25, clearance / 0.025))
+        flat_bonus = 1.25 * max(0.0, upright)
+        stand_pose_bonus = _pose_reward(q, Q_STAND, scale=1.40)
+        gaze_forward_bonus = 1.80 * max(0.0, bulb_fwd_cos) - 0.45 * abs(float(bulb_dir[2]))
         stillness_cost = (
-            0.80 * abs(base_vx)
+            0.75 * abs(base_vx)
             + 0.30 * abs(fwd_vel)
             + 0.45 * abs(pitch_rate)
             + 0.45 * abs(roll_rate)
             + 0.45 * abs(yaw_rate)
-            + 0.10 * min(joint_vel_sq, 20.0)
-            + 0.70 * action_rate_sq
+            + 0.12 * min(joint_vel_sq, 20.0)
+            + 0.90 * action_rate_sq
         )
         phase_reward = (
             grounded_bonus + flat_bonus + stand_pose_bonus + gaze_forward_bonus - stillness_cost
         )
 
-    alive_reward = 0.0 if fallen else 0.75
-    upright_reward = 0.40 * max(0.0, upright)
+    alive_reward = 0.0 if fallen else 0.85
+    upright_reward = 0.45 * max(0.0, upright)
     heading_reward = 0.25 * max(0.0, yaw_cos)
     roll_cost = 1.40 * roll_sin + 0.20 * abs(roll_rate)
     yaw_cost = 0.25 * abs(yaw_rate)
     lateral_cost = 0.20 * abs(float(ctx.pos[1])) + 0.25 * abs(float(ctx.lateral_vel))
 
-    # Always-on ST3215 hardware protection.
+    # Always-on ST3215 hardware protection (torque cost scaled for 0.545 kg torques).
     ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
     action_rate_cost = ctx.spec.action_rate_cost_weight * action_rate_sq
-    joint_vel_cost = 0.018 * min(joint_vel_sq, 40.0)
-    torque_cost = 0.08 * torque_sq
+    joint_vel_cost = 0.022 * min(joint_vel_sq, 40.0)
+    torque_cost = 0.10 * torque_sq
 
     reward = float(
         phase_reward
