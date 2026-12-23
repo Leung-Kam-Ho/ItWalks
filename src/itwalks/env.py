@@ -89,6 +89,7 @@ class ItWalksEnv(gym.Env):
         self.act_dim = len(self.obj_slice.actuator_ids)
         self.prev_action = np.zeros(self.act_dim, dtype=np.float32)
         self.step_count = 0
+        self._train_progress: float = 1.0
         self.prev_pos = np.zeros(3, dtype=np.float64)
         self.start_x = 0.0
         self._reward_fn = load_reward_fn(self.spec_obj)
@@ -195,6 +196,10 @@ class ItWalksEnv(gym.Env):
         self._active_action_delay = 0
         self._action_delay_queue.clear()
         self._push_count = 0
+
+    def set_train_progress(self, progress: float) -> None:
+        """Set normalized training curriculum progress in ``[0.0, 1.0]`` (default ``1.0``)."""
+        self._train_progress = float(np.clip(progress, 0.0, 1.0))
 
     def set_domain_randomization(
         self, domain_randomization: bool | DomainRandomizationConfig | None
@@ -426,6 +431,7 @@ class ItWalksEnv(gym.Env):
             heading_cos=heading_cos,
             joint_pos=self.data.qpos[self.obj_slice.joint_qpos_adrs].copy(),
             joint_vel=self.data.qvel[self.obj_slice.joint_qvel_adrs].copy(),
+            train_progress=self._train_progress,
         )
         reward, custom_terminated, extra_info = evaluate_reward(self._reward_fn, ctx)
 

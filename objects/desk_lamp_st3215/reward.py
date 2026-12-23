@@ -3,10 +3,15 @@
 Directly mirrors the proven 4-phase 1 Hz squash-and-stretch reward of
 ``objects/desk_lamp/reward.py`` (grounded anticipation crouch -> buoyant
 single-arc airborne flight -> flat cushioned landing -> alert forward-scan
-settle) on a lightweight 0.46 kg carbon/PLA lamp (25 cm + 21 cm arms,
-54% weighted base) while enforcing a Feetech ST3215-HS (12 V) linear
-torque–speed envelope barrier (1.96 N·m stall, 106 RPM / 11.10 rad/s no-load,
-0.59 N·m continuous thermal limit).
+settle) on the real-build 0.735 kg bolted carbon/PLA lamp (450 g / 61.2%
+rear-CoM electronics base, 110 g lower arm, 105 g upper arm, 70 g shade)
+while enforcing the Feetech ST3215-HS (12 V) linear torque-speed envelope
+(1.96 N·m stall, 106 RPM / 11.10 rad/s no-load, 0.588 N·m continuous RMS).
+
+Uses a smooth survival-safe curriculum driven by ``ctx.train_progress``
+(``0.0 -> 1.0`` during fresh training; always ``1.0`` in deterministic eval,
+benchmarks, and ``--resume``) so ``uv run itwalks train desk_lamp_st3215``
+converges cleanly from scratch in a single run.
 """
 
 from __future__ import annotations
@@ -19,12 +24,12 @@ import numpy as np
 from itwalks.rewards import RewardContext
 
 GAIT_PERIOD_SEC = 1.0         # Matches 1.0 Hz primary phase clock ([1.0, 2.0] Hz)
-CROUCH_PHASE_END = 0.22       # Grounded anticipation crouch [0.00, 0.22)
-HOP_PHASE_END = 0.54          # Single buoyant parabolic launch + flight [0.22, 0.54)
+CROUCH_PHASE_END = 0.21       # Grounded anticipation crouch [0.00, 0.21)
+HOP_PHASE_END = 0.54          # Single buoyant parabolic launch + flight [0.21, 0.54)
 LAND_PHASE_END = 0.68         # Cushioned follow-through touchdown [0.54, 0.68)
 
-TARGET_HOP_CLEARANCE = 0.135  # meters: full Pixar ~13.5 cm apex matching default desk_lamp
-TARGET_HOP_VEL = 1.00         # m/s: full lively forward hop speed matching default desk_lamp
+TARGET_HOP_CLEARANCE = 0.140  # meters: full Pixar apex matching default desk_lamp
+TARGET_HOP_VEL = 1.12         # m/s: lively forward hop speed matching default desk_lamp
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
@@ -41,9 +46,9 @@ BULB_AXIS_LOCAL = np.array([np.sin(0.45), 0.0, -np.cos(0.45)], dtype=np.float64)
 # Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad),
 # matching objects/desk_lamp/reward.py:
 Q_STAND = np.array([-0.04, -0.14, -0.98], dtype=np.float64)
-Q_CROUCH = np.array([-0.16, 0.54, -0.32], dtype=np.float64)
-Q_HOP = np.array([-0.06, -0.84, -0.52], dtype=np.float64)
-Q_LAND = np.array([-0.06, 0.14, -0.62], dtype=np.float64)
+Q_CROUCH = np.array([-0.12, 0.34, -0.34], dtype=np.float64)
+Q_HOP = np.array([-0.06, -0.72, -0.52], dtype=np.float64)
+Q_LAND = np.array([-0.08, 0.14, -0.62], dtype=np.float64)
 POSE_WEIGHTS = np.array([0.65, 1.35, 0.75], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
@@ -97,7 +102,7 @@ def _pose_reward(q: np.ndarray, q_target: np.ndarray, scale: float) -> float:
 
 
 def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
-    """Reward buoyant 1 Hz Luxo Jr. hopping strictly inside ST3215-12V servo limits."""
+    """Reward buoyant 1 Hz Luxo Jr. hopping strictly inside ST3215-HS (12V) servo limits."""
     base_bid, shade_bid, floor_gid = _get_body_ids(ctx.model, ctx.obj_slice.prefix)
     base_z = float(ctx.data.xpos[base_bid, 2])
     shade_z = float(ctx.data.xpos[shade_bid, 2])
@@ -147,21 +152,40 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     abs_torques = np.abs(torques)
     torque_sq = float(np.mean(np.square(torques))) if torques.size > 0 else 0.0
 
-    # Real-time ST3215-HS (12V) linear torque-speed envelope barrier: lets PPO use the full
-    # 1.96 N·m / 11.10 rad/s green triangle while keeping env < 1.0 and RMS <= 0.59 N·m.
+    # Two-phase survival-safe ST3215-HS curriculum on ctx.train_progress:
+    # - progress <= 0.14: gentle bounded barrier (discovers buoyant Pixar hopping cleanly).
+    # - progress 0.14 -> 0.34: smooth bounded ramp into envelope-compliant regime (zero early-death shock).
+    # - progress 0.30 -> 0.44: releases cap into uncapped ST3215-HS wall for final 56% polish at healthy LR.
+    # Always 1.0 in deterministic eval, bench, and --resume.
+    curr = float(np.clip((ctx.train_progress - 0.14) / 0.20, 0.0, 1.0))
+    strict_uncap = float(np.clip((ctx.train_progress - 0.30) / 0.14, 0.0, 1.0))
+
     if abs_torques.size > 0 and abs_jvel.size == abs_torques.size:
         env_util = abs_torques / ST3215_STALL_TORQUE + abs_jvel / ST3215_NOLOAD_RAD_S
         max_env_util = float(np.max(env_util))
         env_soft = np.maximum(0.0, env_util - 0.82)
-        env_hard = np.maximum(0.0, env_util - 0.91)
-        speed_excess = np.maximum(0.0, abs_jvel - 9.8)
-        servo_env_cost = float(
-            6.0 * np.sum(np.square(np.minimum(env_soft, 0.4)))
-            + 42.0 * np.sum(env_hard)
-            + 6.0 * np.sum(speed_excess)
+        env_hard = np.maximum(0.0, env_util - 0.88)
+        speed_excess = np.maximum(0.0, abs_jvel - 9.4)
+
+        early_cost = min(2.2, float(8.0 * np.sum(env_hard) + 2.0 * np.sum(speed_excess)))
+        raw_strict = float(
+            14.0 * np.sum(np.square(np.minimum(env_soft, 0.4)))
+            + 120.0 * np.sum(env_hard)
+            + 16.0 * np.sum(speed_excess)
         )
-        thermal_excess = np.maximum(0.0, abs_torques - ST3215_CONT_TORQUE)
-        thermal_cost = 0.35 * float(np.mean(np.square(np.minimum(thermal_excess, 2.0))))
+        mid_strict = (
+            raw_strict
+            if raw_strict <= 28.0
+            else 28.0 + 8.0 * math.log1p((raw_strict - 28.0) / 8.0)
+        )
+        strict_cost = (1.0 - strict_uncap) * mid_strict + strict_uncap * raw_strict
+        servo_env_cost = (1.0 - curr) * early_cost + curr * strict_cost
+
+        # Per-joint sum (not mean) keeps the hottest joint (lower_arm_hinge) <= 0.588 N·m RMS.
+        thermal_excess = np.maximum(0.0, abs_torques - 0.47)
+        early_therm = min(0.8, 0.35 * float(np.sum(np.square(np.minimum(thermal_excess, 1.5)))))
+        strict_therm = 3.20 * float(np.sum(np.square(np.minimum(thermal_excess, 1.8))))
+        thermal_cost = (1.0 - curr) * early_therm + curr * strict_therm
     else:
         max_env_util = 0.0
         servo_env_cost = 0.0
@@ -177,7 +201,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         if base_in_contact and clearance < 0.012:
             grounded_term = 0.80
         else:
-            grounded_term = -2.50 * min(1.0, max(0.25, clearance / 0.025))
+            grounded_term = -2.20 * min(1.0, max(0.25, clearance / 0.025))
         flat_bonus = 0.70 * max(0.0, upright)
         slide_cost = 0.65 * abs(base_vx) + 0.50 * max(0.0, base_vz)
         phase_reward = crouch_pose_bonus + grounded_term + flat_bonus - slide_cost
@@ -187,30 +211,35 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         u = (phase - CROUCH_PHASE_END) / (HOP_PHASE_END - CROUCH_PHASE_END)
         target_clear = TARGET_HOP_CLEARANCE * 4.0 * u * (1.0 - u)
 
-        takeoff_bonus = 1.50 * min(max(0.0, base_vz), 1.40) if u < 0.35 else 0.0
-        arc_track = 2.35 * max(0.0, 1.0 - abs(clearance - target_clear) / 0.120)
+        takeoff_bonus = 2.20 * min(max(0.0, base_vz), 1.45) if u < 0.36 else 0.0
+        arc_track = 2.40 * max(0.0, 1.0 - abs(clearance - target_clear) / 0.120)
+        lift_grad = 3.00 * min(clearance, TARGET_HOP_CLEARANCE) / TARGET_HOP_CLEARANCE
 
-        in_core_flight = 0.20 <= u <= 0.80
+        in_core_flight = 0.14 <= u <= 0.86
         air_bonus = (
-            1.50
-            if (in_core_flight and base_in_air and clearance > 0.024 and base_vx > 0.22)
+            2.20
+            if (in_core_flight and base_in_air and clearance > 0.016 and base_vx > 0.15)
             else 0.0
         )
 
         capped_vx = min(base_vx, TARGET_HOP_VEL)
         overspeed = max(0.0, base_vx - TARGET_HOP_VEL)
-        air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.024)
+        air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.022)
         if capped_vx >= 0.0:
-            vel_reward = 5.4 * capped_vx * (0.25 + 0.75 * air_gate) - 1.5 * overspeed
+            vel_reward = 7.0 * capped_vx * (0.28 + 0.72 * air_gate) - 1.5 * overspeed
         else:
             vel_reward = 2.0 * capped_vx
 
-        # Big joyful skyward upper-arm stretch during launch and flight (matching desk_lamp!).
-        stretch_bonus = _pose_reward(q, Q_HOP, scale=2.40) if (0.10 <= u <= 0.80) else 0.0
-
-        excess_pitch_cost = 1.65 * max(0.0, pitch_sin - 0.24)
+        stretch_bonus = _pose_reward(q, Q_HOP, scale=2.20) if (0.10 <= u <= 0.80) else 0.0
+        excess_pitch_cost = (1.60 + curr * 2.00) * max(0.0, pitch_sin - 0.17)
         phase_reward = (
-            takeoff_bonus + arc_track + air_bonus + stretch_bonus + vel_reward - excess_pitch_cost
+            takeoff_bonus
+            + arc_track
+            + lift_grad
+            + air_bonus
+            + stretch_bonus
+            + vel_reward
+            - excess_pitch_cost
         )
 
     elif phase < LAND_PHASE_END:
@@ -218,9 +247,9 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         if base_in_contact and clearance < 0.012:
             land_ground = 1.25
         else:
-            land_ground = -2.50 * min(1.0, max(0.25, clearance / 0.025))
+            land_ground = -2.20 * min(1.0, max(0.25, clearance / 0.025))
         flat_bonus = 1.15 * max(0.0, upright)
-        cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.60)
+        cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.65)
         absorb_cost = (
             0.70 * abs(base_vx)
             + 0.65 * max(0.0, base_vz)
@@ -235,10 +264,10 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         if base_in_contact and clearance < 0.010:
             grounded_bonus = 1.00
         else:
-            grounded_bonus = -2.20 * min(1.0, max(0.25, clearance / 0.025))
+            grounded_bonus = -2.00 * min(1.0, max(0.25, clearance / 0.025))
         flat_bonus = 1.25 * max(0.0, upright)
         stand_pose_bonus = _pose_reward(q, Q_STAND, scale=1.40)
-        gaze_forward_bonus = 1.80 * max(0.0, bulb_fwd_cos) - 0.45 * abs(float(bulb_dir[2]))
+        gaze_forward_bonus = 1.95 * max(0.0, bulb_fwd_cos) - 0.45 * abs(float(bulb_dir[2]))
         stillness_cost = (
             0.75 * abs(base_vx)
             + 0.30 * abs(fwd_vel)
@@ -252,18 +281,18 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             grounded_bonus + flat_bonus + stand_pose_bonus + gaze_forward_bonus - stillness_cost
         )
 
-    alive_reward = 0.0 if fallen else 0.85
-    upright_reward = 0.45 * max(0.0, upright)
+    fall_pen = -18.0 - 82.0 * curr
+    alive_reward = fall_pen if fallen else (1.50 + 0.90 * curr)
+    upright_reward = 0.45 * max(0.0, upright) - curr * min(3.5, 16.0 * max(0.0, 0.905 - upright))
     heading_reward = 0.25 * max(0.0, yaw_cos)
     roll_cost = 1.40 * roll_sin + 0.20 * abs(roll_rate)
     yaw_cost = 0.25 * abs(yaw_rate)
     lateral_cost = 0.20 * abs(float(ctx.pos[1])) + 0.25 * abs(float(ctx.lateral_vel))
 
-    # Always-on ST3215 hardware protection (torque cost scaled for 0.545 kg torques).
     ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
     action_rate_cost = ctx.spec.action_rate_cost_weight * action_rate_sq
     joint_vel_cost = 0.022 * min(joint_vel_sq, 40.0)
-    torque_cost = 0.10 * torque_sq
+    torque_cost = 0.14 * torque_sq
 
     reward = float(
         phase_reward

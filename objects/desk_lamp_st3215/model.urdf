@@ -22,13 +22,15 @@
     <color rgba="1.00 0.97 0.82 1.0"/>
   </material>
 
-  <!-- Weighted 3D-printed Circular Base (0.250 kg = 54.3% of 0.460 kg total, matching desk_lamp's 55% ratio):
-       houses 3S 12V LiPo (~105 g) + MCU/IMU (~25 g) + lower_arm ST3215 servo (55 g) + PLA shell/rubber pad (65 g). -->
+  <!-- Weighted 3D-printed Circular Base (0.450 kg = 61.2% of 0.735 kg real bolted build):
+       houses 3S 12V LiPo (~135 g, mounted -55 mm rearward -> -18 mm combined base CoM)
+       + ESP32 servo driver/IMU/switch (~55 g) + lower_arm ST3215-HS + bracket (~65 g)
+       + sturdy 3D-printed PLA/PETG enclosure & rubber foot pad (~195 g). -->
   <link name="base_link">
     <inertial>
-      <origin xyz="0 0 -0.001" rpy="0 0 0"/>
-      <mass value="0.250"/>
-      <inertia ixx="0.00105" ixy="0" ixz="0" iyy="0.00105" iyz="0" izz="0.00190"/>
+      <origin xyz="-0.018 0 -0.001" rpy="0 0 0"/>
+      <mass value="0.450"/>
+      <inertia ixx="0.00189" ixy="0" ixz="0" iyy="0.00189" iyz="0" izz="0.00342"/>
     </inertial>
     <!-- Non-slip rubber foot rim -->
     <visual>
@@ -61,12 +63,13 @@
     </collision>
   </link>
 
-  <!-- Lower Arm (0.075 kg = 20 g carbon-tube twin struts + 55 g elbow ST3215 servo, L = 0.250 m) -->
+  <!-- Lower Arm (0.110 kg bolted hardware = 55 g elbow ST3215-HS + 12 g twin CF tubes
+       + 24 g 3D-printed clamps/mounts + 9 g 25T horn/bearing/screws + 10 g brace/cable, L = 0.250 m) -->
   <link name="lower_arm">
     <inertial>
-      <origin xyz="0 0 0.175" rpy="0 0 0"/>
-      <mass value="0.075"/>
-      <inertia ixx="0.00050" ixy="0" ixz="0" iyy="0.00050" iyz="0" izz="0.00003"/>
+      <origin xyz="0 0 0.178" rpy="0 0 0"/>
+      <mass value="0.110"/>
+      <inertia ixx="0.00090" ixy="0" ixz="0" iyy="0.00090" iyz="0" izz="0.000045"/>
     </inertial>
     <!-- Shoulder pivot barrel -->
     <visual>
@@ -114,12 +117,13 @@
     <dynamics damping="0.06"/>
   </joint>
 
-  <!-- Upper Arm (0.070 kg = 15 g carbon-tube twin struts + 55 g wrist ST3215 servo, L = 0.210 m) -->
+  <!-- Upper Arm (0.105 kg bolted hardware = 55 g wrist ST3215-HS + 10 g twin CF tubes
+       + 22 g 3D-printed clamps/mounts + 9 g 25T horn/bearing/screws + 9 g cable/hardware, L = 0.210 m) -->
   <link name="upper_arm">
     <inertial>
-      <origin xyz="0.145 0 0" rpy="0 0 0"/>
-      <mass value="0.070"/>
-      <inertia ixx="0.00003" ixy="0" ixz="0" iyy="0.00038" iyz="0" izz="0.00038"/>
+      <origin xyz="0.146 0 0" rpy="0 0 0"/>
+      <mass value="0.105"/>
+      <inertia ixx="0.000045" ixy="0" ixz="0" iyy="0.00064" iyz="0" izz="0.00064"/>
     </inertial>
     <!-- Elbow pivot hub -->
     <visual>
@@ -160,12 +164,12 @@
     <dynamics damping="0.06"/>
   </joint>
 
-  <!-- Lightweight Hollow 3D-Printed Pixar Cone Shade + LED Bulb (0.065 kg) -->
+  <!-- 3D-Printed Hollow Pixar Cone Shade + Wrist Horn/Neck + LED Bulb (0.070 kg) -->
   <link name="shade_head">
     <inertial>
       <origin xyz="0.038 0 -0.012" rpy="0 0 0"/>
-      <mass value="0.065"/>
-      <inertia ixx="0.00014" ixy="0" ixz="0" iyy="0.00014" iyz="0" izz="0.00017"/>
+      <mass value="0.070"/>
+      <inertia ixx="0.000151" ixy="0" ixz="0" iyy="0.000151" iyz="0" izz="0.000183"/>
     </inertial>
     <!-- Wrist pivot hub + neck stem -->
     <visual>
