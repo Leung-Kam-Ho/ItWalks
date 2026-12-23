@@ -10,14 +10,18 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
 | :---: | :---: | :---: |
 | ![3D Printer](assets/3d_printer.png) | ![Laptop](assets/laptop.png) | ![Office Chair](assets/office_chair.png) |
 
-### Featured: Tuned Desk Lamps (1 Hz Upright Hop — Sim vs. Real ST3215-HS Hardware)
+### Featured Showcase: End-to-End Sim-to-Real Pipeline (POC → Servo Audit & Co-Design → Real CAD Zero-Shot)
 
-Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop → cushion → forward-scan settle reward (see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)). Side-by-side comparison of the full-size `desk_lamp` and the 3D-printable **`desk_lamp_st3215`** (see [`BUILD.md`](objects/desk_lamp_st3215/BUILD.md) and [`PAPER.md`](objects/desk_lamp_st3215/PAPER.md)) verified against real **Feetech ST3215-HS (12 V)** servos (`--servo st3215-hs`, **`OK`** on all 3 joints):
+ItWalks covers the full hardware workflow from an initial RL proof-of-concept to a real 3D-printable CAD robot running the trained policy **zero-shot (0 retraining steps)**:
 
-| Default `desk_lamp` (`2.62 kg`) | `desk_lamp_st3215` (`0.735 kg`, `450 g` base, real **ST3215-HS 12 V**) |
-| :---: | :---: |
-| ![Desk Lamp hopping upright at 1 Hz](assets/desk_lamp.gif) | ![Desk Lamp ST3215-HS hopping upright at 1 Hz with live torque HUD](assets/desk_lamp_st3215_hs.gif) |
-| Peak `17.0 N·m` · RMS `3.80 N·m` · `115.6 W`<br>`+14.0 cm` lift · `+2.57 m` / 8 s *(needs QDD BLDC)* | Peak `1.85 N·m` · RMS `0.51 N·m` · `4.47 W`<br>`+9.6 cm` lift · `25.7%` airtime · `+1.53 m` / 8 s · **`OK` on all 3 joints** |
+1. **Sim POC (`desk_lamp`)** — Prove the 4-phase 1 Hz crouch → hop → cushion → forward-scan gait on an idealized primitive URDF ([`TUNING.md`](objects/desk_lamp/TUNING.md)).
+2. **Servo Load Audit & Co-Design (`desk_lamp_st3215`)** — Audit peak torque, speed, linear envelope, and thermal RMS against real **Feetech ST3215-HS (12 V)** servos (`itwalks bench --servo st3215-hs`), co-design link masses, arm lengths, and rearward base CoM to a buildable `0.735 kg` spec ([`BUILD.md`](objects/desk_lamp_st3215/BUILD.md), [`PAPER.md`](objects/desk_lamp_st3215/PAPER.md)) until all 3 joints pass **`OK`**, and export CAD reference `.step` parts (`itwalks export-step desk_lamp_st3215`).
+3. **Real CAD Design + Zero-Shot Transfer** — Design the full 16-part mechanical assembly in Fusion 360 (real ST3215-HS servos, 3D-printed mounts, twin carbon-fiber tubes, white silicone foot, hollow cone shade, and rearward 3S 1300 mAh LiPo), load the STL URDF back into MuJoCo, and run the `desk_lamp_st3215` policy **zero-shot** with `100%` survival and matched torque & hop dynamics.
+
+| 1. Sim POC (`desk_lamp`, `2.62 kg`) | 2. Servo Audit & Co-Design (`desk_lamp_st3215`, `0.735 kg`) | 3. Real Fusion 360 CAD + Zero-Shot (`0.703 kg`) |
+| :---: | :---: | :---: |
+| ![Stage 1: Sim POC desk_lamp hopping at 1 Hz](assets/desk_lamp.gif) | ![Stage 2: ST3215-HS co-designed desk_lamp with live torque HUD](assets/desk_lamp_st3215_hs.gif) | ![Stage 3: Real Fusion 360 CAD desk lamp running zero-shot policy with live torque HUD](assets/real_desk_lamp_cad.gif) |
+| Peak `17.0 N·m` · RMS `3.80 N·m` · `115.6 W`<br>`+14.0 cm` lift · `+2.57 m` / 8 s<br>*(proves gait; needs QDD BLDC)* | Peak `1.85 N·m` · RMS `0.51 N·m` · `4.47 W`<br>`+9.6 cm` lift · `25.7%` airtime · `+1.53 m` / 8 s<br>**`OK` on all 3 ST3215-HS joints** → `.step` | Peak `1.85 N·m` · RMS `0.51 / 0.44 N·m`<br>`+9.0 cm` lift · `22.0%` airtime · `+1.45 m` / 8 s<br>**Zero-shot (`0` retraining) · `3/3` survival** |
 
 ---
 
@@ -35,7 +39,7 @@ Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop �
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
-- **Sim-to-Real & Servo Feasibility Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, and export zero-dependency C99 (`policy.h`) for MCUs.
+- **Sim-to-Real, Servo Audit & CAD Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, export URDF primitives to CAD `.step` (`itwalks export-step`), and export zero-dependency C99 (`policy.h`) for MCUs.
 - **Fast on a Laptop CPU** — Runs natively on macOS (Apple Silicon), Linux, and Windows without requiring an NVIDIA GPU.
 
 ---
