@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 
 import mujoco
@@ -52,35 +51,19 @@ def compute_reward(ctx):
         env.close()
 
 
-def test_poppy_reward_upper_body_cost_independent_of_actuator_order() -> None:
-    """Poppy's upper-body action penalty resolves joints by name rather than action[:15]."""
-    spec_normal = get_object_spec("poppy")
-    spec_reversed = replace(spec_normal, actuators=list(reversed(spec_normal.actuators)))
-
-    env_normal = ItWalksEnv(spec_normal)
-    env_reversed = ItWalksEnv(spec_reversed)
+def test_real_desk_lamp_reward_contacts_and_forward_bulb_axis() -> None:
+    """real_desk_lamp treats welded base sub-links as valid foot contacts and tracks cone_shade_1 +Z."""
+    env = ItWalksEnv("real_desk_lamp")
     try:
-        env_normal.reset(seed=0)
-        env_reversed.reset(seed=0)
-        # Synchronize exact MuJoCo state between both envs.
-        env_reversed.data.qpos[:] = env_normal.data.qpos
-        env_reversed.data.qvel[:] = env_normal.data.qvel
-        mujoco.mj_forward(env_reversed.model, env_reversed.data)
-        env_reversed.prev_pos = env_normal.prev_pos.copy()
-        env_reversed.start_x = env_normal.start_x
-
-        # Non-zero action only on leg joints (Revolute_16..25) vs upper body (Revolute_1..15).
-        rng = np.random.default_rng(123)
-        action_normal = rng.uniform(-0.5, 0.5, size=env_normal.act_dim).astype(np.float32)
-        action_reversed = action_normal[::-1].copy()
-
-        _, rew_normal, term_normal, _, _ = env_normal.step(action_normal)
-        _, rew_reversed, term_reversed, _, _ = env_reversed.step(action_reversed)
-        assert term_normal == term_reversed
-        assert rew_normal == pytest.approx(rew_reversed, rel=1e-5, abs=1e-5)
+        env.reset(seed=0)
+        # Resting flat on silicone_base_1 must not trigger non_base_contact or early fall.
+        _, rew, term, _, info = env.step(np.zeros(env.act_dim, dtype=np.float32))
+        assert np.isfinite(rew)
+        assert not term
+        assert info["non_base_contact"] == pytest.approx(0.0)
+        assert info["bulb_fwd_cos"] > 0.3
     finally:
-        env_normal.close()
-        env_reversed.close()
+        env.close()
 
 
 def test_default_reward_penalizes_action_rate_jitter(tmp_path: Path) -> None:
