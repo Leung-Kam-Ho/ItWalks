@@ -21,6 +21,12 @@ from itwalks.ppo import (
 from itwalks.race import run_race
 from itwalks.registry import ObsMode, get_objects_dir, list_objects
 from itwalks.render import evaluate_interactive, render_object_video
+from itwalks.step_export import (
+    DEFAULT_SCALE_MM,
+    GeometrySource,
+    export_urdf_to_step,
+    parse_joint_overrides,
+)
 from itwalks.urdf_loader import scaffold_urdf_object
 
 app = typer.Typer(
@@ -382,6 +388,71 @@ def export_cmd(
         checkpoint_dir=checkpoint_dir,
     )
     typer.echo(f"Exported {result.object_name} ({result.obs_mode}) -> {result.output_dir}")
+    for file_path in result.files:
+        typer.echo(f"  - {file_path.name}")
+
+
+@app.command("export-step")
+def export_step_cmd(
+    target: str = typer.Argument(
+        ...,
+        help="Registered URDF object name (e.g. desk_lamp_st3215, laptop) or path to a .urdf file.",
+    ),
+    out: Path | None = typer.Option(
+        None, "--out", "-o", help="Output directory (default: exports/<name>/step)."
+    ),
+    geometry: GeometrySource = typer.Option(
+        "visual",
+        "--geometry",
+        help="URDF geometry set to export ('visual' or 'collision').",
+    ),
+    scale: float = typer.Option(
+        DEFAULT_SCALE_MM,
+        "--scale",
+        help="Linear scale from URDF coordinates to STEP millimeters (default: 1000.0 for meters -> mm).",
+    ),
+    fuse: bool = typer.Option(
+        False,
+        "--fuse/--no-fuse",
+        help="Boolean-union touching sub-solids within each link into one solid.",
+    ),
+    links: bool = typer.Option(
+        True,
+        "--links/--no-links",
+        help="Export individual <link>.step files in each link's local frame.",
+    ),
+    assembly: bool = typer.Option(
+        True,
+        "--assembly/--no-assembly",
+        help="Export assembled <robot>_assembly.step in the kinematic pose.",
+    ),
+    joint: list[str] | None = typer.Option(
+        None,
+        "--joint",
+        help="Joint pose override for the assembly as NAME=VALUE (rad or m); repeatable.",
+    ),
+) -> None:
+    """Export analytic-primitive URDF links and assembly to CAD STEP files."""
+    try:
+        joint_positions = parse_joint_overrides(joint)
+        result = export_urdf_to_step(
+            target=target,
+            output_dir=out,
+            geometry=geometry,
+            scale=scale,
+            fuse_links=fuse,
+            export_links=links,
+            export_assembly=assembly,
+            joint_positions=joint_positions,
+        )
+    except (FileNotFoundError, ImportError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"Exported STEP ({result.geometry_source}, scale={result.scale:g} mm/unit) for "
+        f"{result.source_name} -> {result.output_dir}"
+    )
     for file_path in result.files:
         typer.echo(f"  - {file_path.name}")
 

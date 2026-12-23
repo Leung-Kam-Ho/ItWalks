@@ -322,6 +322,24 @@ itwalks_policy_step(
 );
 ```
 
+### `itwalks export-step <target>`
+Export an analytic-primitive URDF object (or any `.urdf` file using `<box>`, `<cylinder>`, `<sphere>`) to CAD STEP files (one `<link>.step` per body part in its link-local frame, plus an assembled `<robot>_assembly.step`). Requires the optional CAD extra:
+
+```bash
+uv sync --extra cad
+uv run itwalks export-step desk_lamp_st3215 --out exports/desk_lamp_st3215/step
+```
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--out, -o PATH` | `exports/<name>/step` | Output directory for generated `.step` files |
+| `--geometry TEXT` | `visual` | URDF geometry set to export (`visual` or `collision`) |
+| `--scale FLOAT` | `1000.0` | Linear scale from URDF units to STEP millimeters (`1000.0` converts meters → mm) |
+| `--fuse / --no-fuse` | `--no-fuse` | Boolean-union touching sub-solids within each link into a single solid |
+| `--links / --no-links` | `--links` | Export individual `<link>.step` files in each link's local coordinate frame |
+| `--assembly / --no-assembly` | `--assembly` | Export `<robot>_assembly.step` positioned via forward kinematics |
+| `--joint TEXT` | `None` | Repeatable `NAME=VALUE` (rad or m) joint pose override for the assembly |
+
 ### `itwalks import-urdf <urdf_path>`
 Import any standard `.urdf` file into `objects/<name>/` with an auto-generated `object.yaml`.
 
@@ -393,6 +411,7 @@ ItWalks/
 │   ├── servo.py             # Servo presets, torque/speed feasibility audit & envelope plots
 │   ├── render.py            # Offscreen MP4 renderer, overlays & viewer
 │   ├── export.py            # Dependency-free C99 / JSON / Python policy exporter
+│   ├── step_export.py       # Analytic-primitive URDF -> CAD STEP exporter (optional `cad` extra)
 │   ├── registry.py          # Auto-discovery for objects/
 │   └── cli.py               # `itwalks` CLI
 └── tests/                   # Physics, URDF, race, and PPO smoke tests
