@@ -35,7 +35,7 @@ ALL_OBJECT_NAMES = [
     "filing_cabinet",
     "laptop",
     "office_chair",
-    "poppy",
+    "real_desk_lamp",
     "stapler",
     "random_blob_4",
 ]
@@ -246,7 +246,7 @@ def test_obs_modes_dimensions_and_sensor_invariance(tmp_path: Path) -> None:
 def test_imu_body_yaml_parsing_and_validation(tmp_path: Path) -> None:
     """object.yaml parses optional imu_body (default None) and rejects unknown body names."""
     assert get_object_spec("laptop").imu_body is None
-    assert get_object_spec("poppy").imu_body is None
+    assert get_object_spec("real_desk_lamp").imu_body is None
 
     laptop_urdf = Path("objects/laptop/model.urdf").resolve()
     dest = scaffold_urdf_object(laptop_urdf, name="imu_cfg_laptop", objects_dir=tmp_path)
@@ -394,10 +394,10 @@ def test_imu_body_observation_tracks_mounted_link_frame() -> None:
     assert race_slices[1].imu_body_id == racer1_screen_bid
 
 
-@pytest.mark.parametrize("imu_body", ["chest_1", "pelvis_1"])
-def test_imu_body_poppy_chest_and_pelvis_yaw_and_xy_invariance(imu_body: str) -> None:
-    """Poppy with imu_body on chest_1 or pelvis_1 is exact and yaw-/XY-invariant."""
-    spec = replace(get_object_spec("poppy"), imu_body=imu_body)
+@pytest.mark.parametrize("imu_body", ["tube_servo_mount_2_1", "shade_head"])
+def test_imu_body_real_desk_lamp_non_root_links_yaw_and_xy_invariance(imu_body: str) -> None:
+    """real_desk_lamp with imu_body on a non-root link is exact and yaw-/XY-invariant."""
+    spec = replace(get_object_spec("real_desk_lamp"), imu_body=imu_body)
     env = ItWalksEnv(spec)
     try:
         env.reset(seed=0)
@@ -414,8 +414,8 @@ def test_imu_body_poppy_chest_and_pelvis_yaw_and_xy_invariance(imu_body: str) ->
         q0 /= np.linalg.norm(q0)
         env.data.qpos[qpos_adr + 3 : qpos_adr + 7] = q0
         env.data.qvel[qvel_adr : qvel_adr + 6] = [0.6, -0.2, 0.1, 0.3, -0.5, 0.7]
-        env.data.qpos[env.obj_slice.joint_qpos_adrs[:5]] = [0.1, -0.15, 0.2, -0.1, 0.12]
-        env.data.qvel[env.obj_slice.joint_qvel_adrs[:5]] = [0.4, -0.6, 0.8, -0.3, 0.5]
+        env.data.qpos[env.obj_slice.joint_qpos_adrs[:3]] = [0.1, -0.15, 0.2]
+        env.data.qvel[env.obj_slice.joint_qvel_adrs[:3]] = [0.4, -0.6, 0.8]
         mujoco.mj_forward(env.model, env.data)
 
         prev_action = np.zeros(env.act_dim, dtype=np.float32)
@@ -877,7 +877,7 @@ def test_domain_randomization_velocity_pushes() -> None:
         env_push.close()
 
 
-@pytest.mark.parametrize("object_name", ["laptop", "desk_lamp", "3d_printer", "poppy"])
+@pytest.mark.parametrize("object_name", ["laptop", "desk_lamp", "3d_printer", "real_desk_lamp"])
 def test_domain_randomization_all_features_stable_without_warnings(object_name: str) -> None:
     """Enabling all DR features together produces finite states and zero MuJoCo warnings."""
     dr_cfg = DomainRandomizationConfig(

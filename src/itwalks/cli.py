@@ -373,7 +373,7 @@ def generate_blob_cmd(
 
 @app.command("export")
 def export_cmd(
-    object_name: str = typer.Argument(..., help="Object name to export (e.g. laptop, poppy)."),
+    object_name: str = typer.Argument(..., help="Object name to export (e.g. laptop, desk_lamp_st3215)."),
     out: Path | None = typer.Option(
         None, "--out", "-o", help="Output directory (default: exports/<object>)."
     ),

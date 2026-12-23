@@ -1,0 +1,322 @@
+"""ST3215-HS (12V) servo-feasible 1 Hz Pixar hopping reward for the real Fusion 360 CAD Desk Lamp.
+
+Mirrors ``objects/desk_lamp_st3215/reward.py`` for the 16-part STL assembly
+(``objects/real_desk_lamp/model.urdf``), accounting for:
+- ``BASE_REST_Z = 0.006`` (3 mm silicone foot bottom at ``z = -0.006 m`` in ``base_link``),
+- fixed-joint base sub-bodies (``silicone_base_1``, ``servo_base_mount_1``, ``st3215_hs_1``,
+  ``lipo_3s_1300``) treated as valid base floor contacts, and
+- bulb optical axis aligned with ``cone_shade_1``'s local ``+Z`` opening.
+"""
+
+from __future__ import annotations
+
+import math
+
+import mujoco
+import numpy as np
+
+from itwalks.rewards import RewardContext
+
+GAIT_PERIOD_SEC = 1.0         # Matches 1.0 Hz primary phase clock ([1.0, 2.0] Hz)
+CROUCH_PHASE_END = 0.21       # Grounded anticipation crouch [0.00, 0.21)
+HOP_PHASE_END = 0.54          # Single buoyant parabolic launch + flight [0.21, 0.54)
+LAND_PHASE_END = 0.68         # Cushioned follow-through touchdown [0.54, 0.68)
+
+TARGET_HOP_CLEARANCE = 0.140  # meters: full Pixar apex matching desk_lamp_st3215
+TARGET_HOP_VEL = 1.12         # m/s: lively forward hop speed
+MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
+MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
+MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
+BASE_REST_Z = 0.006           # meters: base_link origin z when silicone foot sits flat on floor
+
+# Feetech ST3215-HS (12 V) physical envelope limits used for smooth barrier shaping.
+ST3215_STALL_TORQUE = 1.96
+ST3215_NOLOAD_RAD_S = 106.0 * 2.0 * math.pi / 60.0  # 11.1003 rad/s
+ST3215_CONT_TORQUE = 0.30 * ST3215_STALL_TORQUE     # 0.588 N·m
+
+# Local unit vector along cone_shade_1's open mouth / bulb optical axis.
+BULB_AXIS_LOCAL = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+# Rigid sub-bodies rigidly welded to base_link via fixed joints.
+BASE_BODY_NAMES = (
+    "base_link",
+    "silicone_base_1",
+    "servo_base_mount_1",
+    "st3215_hs_1",
+    "lipo_3s_1300",
+)
+
+# Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad).
+Q_STAND = np.array([-0.04, -0.14, -0.98], dtype=np.float64)
+Q_CROUCH = np.array([-0.12, 0.34, -0.34], dtype=np.float64)
+Q_HOP = np.array([-0.06, -0.72, -0.52], dtype=np.float64)
+Q_LAND = np.array([-0.08, 0.14, -0.62], dtype=np.float64)
+POSE_WEIGHTS = np.array([0.65, 1.35, 0.75], dtype=np.float64)
+
+_BODY_ID_CACHE: dict[tuple[int, str], tuple[int, frozenset[int], int, int]] = {}
+
+
+def _get_body_ids(model: mujoco.MjModel, prefix: str) -> tuple[int, frozenset[int], int, int]:
+    key = (id(model), prefix)
+    cached = _BODY_ID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    base_bid = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{prefix}base_link"))
+    base_bids = frozenset(
+        bid
+        for name in BASE_BODY_NAMES
+        if (bid := int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{prefix}{name}"))) >= 0
+    )
+    shade_bid = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{prefix}cone_shade_1"))
+    floor_gid = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor"))
+    ids = (base_bid, base_bids, shade_bid, floor_gid)
+    _BODY_ID_CACHE[key] = ids
+    return ids
+
+
+def _inspect_floor_contacts(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    base_bids: frozenset[int],
+    floor_gid: int,
+) -> tuple[bool, bool]:
+    """Return ``(base_in_contact, non_base_contact)`` with the arena floor."""
+    base_contact = False
+    non_base_contact = False
+    for idx in range(int(data.ncon)):
+        con = data.contact[idx]
+        if con.geom1 == floor_gid:
+            other_bid = int(model.geom_bodyid[con.geom2])
+        elif con.geom2 == floor_gid:
+            other_bid = int(model.geom_bodyid[con.geom1])
+        else:
+            continue
+        if other_bid in base_bids:
+            base_contact = True
+        else:
+            non_base_contact = True
+    return base_contact, non_base_contact
+
+
+def _pose_reward(q: np.ndarray, q_target: np.ndarray, scale: float) -> float:
+    """Broad, non-vanishing posture reward with restoring gradient across the full joint range."""
+    if q.size != q_target.size:
+        return 0.0
+    diff = q - q_target
+    weighted_sq = float(np.sum(POSE_WEIGHTS * np.square(diff)))
+    weighted_dist = float(np.sqrt(weighted_sq + 1e-8))
+    return scale * (max(0.0, 1.0 - weighted_dist / 2.2) - 0.30 * weighted_sq)
+
+
+def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
+    """Reward buoyant 1 Hz Luxo Jr. hopping strictly inside ST3215-HS (12V) servo limits."""
+    base_bid, base_bids, shade_bid, floor_gid = _get_body_ids(ctx.model, ctx.obj_slice.prefix)
+    base_z = float(ctx.data.xpos[base_bid, 2])
+    shade_z = float(ctx.data.xpos[shade_bid, 2])
+    shade_rot = ctx.data.xmat[shade_bid].reshape(3, 3)
+    bulb_dir = shade_rot @ BULB_AXIS_LOCAL
+    bulb_fwd_cos = float(bulb_dir[0])
+    clearance = max(0.0, base_z - BASE_REST_Z)
+    base_in_contact, non_base_contact = _inspect_floor_contacts(
+        ctx.model, ctx.data, base_bids, floor_gid
+    )
+    base_in_air = (not base_in_contact) and (not non_base_contact)
+
+    upright = float(ctx.upright)
+    roll_sin = abs(float(ctx.root_rot[2, 1]))
+    pitch_sin = abs(float(ctx.root_rot[2, 0]))
+    fwd_xy = ctx.root_rot[:2, 0]
+    fwd_norm = float(np.linalg.norm(fwd_xy))
+    yaw_cos = float(fwd_xy[0] / fwd_norm) if fwd_norm > 1e-6 else float(ctx.heading_cos)
+
+    fallen = bool(
+        non_base_contact
+        or upright < MIN_UPRIGHT
+        or roll_sin > MAX_ROLL_SIN
+        or yaw_cos < MIN_YAW_COS
+    )
+
+    phase = (float(ctx.data.time) % GAIT_PERIOD_SEC) / GAIT_PERIOD_SEC
+
+    fwd_vel = float(ctx.forward_vel)
+    root_qvel_adr = ctx.obj_slice.root_qvel_adr
+    base_vx = float(ctx.data.qvel[root_qvel_adr + 0])
+    base_vz = float(ctx.data.qvel[root_qvel_adr + 2])
+    roll_rate = float(ctx.data.qvel[root_qvel_adr + 3])
+    pitch_rate = float(ctx.data.qvel[root_qvel_adr + 4])
+    yaw_rate = float(ctx.data.qvel[root_qvel_adr + 5])
+
+    action_rate_sq = (
+        float(np.mean(np.square(ctx.action - ctx.prev_action)))
+        if ctx.action.size > 0
+        else 0.0
+    )
+    abs_jvel = np.abs(ctx.joint_vel)
+    joint_vel_sq = float(np.mean(np.square(ctx.joint_vel))) if ctx.joint_vel.size > 0 else 0.0
+
+    torques = ctx.data.qfrc_actuator[ctx.obj_slice.joint_qvel_adrs]
+    abs_torques = np.abs(torques)
+    torque_sq = float(np.mean(np.square(torques))) if torques.size > 0 else 0.0
+
+    curr = float(np.clip((ctx.train_progress - 0.14) / 0.20, 0.0, 1.0))
+    strict_uncap = float(np.clip((ctx.train_progress - 0.30) / 0.14, 0.0, 1.0))
+
+    if abs_torques.size > 0 and abs_jvel.size == abs_torques.size:
+        env_util = abs_torques / ST3215_STALL_TORQUE + abs_jvel / ST3215_NOLOAD_RAD_S
+        max_env_util = float(np.max(env_util))
+        env_soft = np.maximum(0.0, env_util - 0.82)
+        env_hard = np.maximum(0.0, env_util - 0.88)
+        speed_excess = np.maximum(0.0, abs_jvel - 9.4)
+
+        early_cost = min(2.2, float(8.0 * np.sum(env_hard) + 2.0 * np.sum(speed_excess)))
+        raw_strict = float(
+            14.0 * np.sum(np.square(np.minimum(env_soft, 0.4)))
+            + 120.0 * np.sum(env_hard)
+            + 16.0 * np.sum(speed_excess)
+        )
+        mid_strict = (
+            raw_strict
+            if raw_strict <= 28.0
+            else 28.0 + 8.0 * math.log1p((raw_strict - 28.0) / 8.0)
+        )
+        strict_cost = (1.0 - strict_uncap) * mid_strict + strict_uncap * raw_strict
+        servo_env_cost = (1.0 - curr) * early_cost + curr * strict_cost
+
+        thermal_excess = np.maximum(0.0, abs_torques - 0.47)
+        early_therm = min(0.8, 0.35 * float(np.sum(np.square(np.minimum(thermal_excess, 1.5)))))
+        strict_therm = 3.20 * float(np.sum(np.square(np.minimum(thermal_excess, 1.8))))
+        thermal_cost = (1.0 - curr) * early_therm + curr * strict_therm
+    else:
+        max_env_util = 0.0
+        servo_env_cost = 0.0
+        thermal_cost = 0.0
+
+    q = ctx.joint_pos
+
+    if phase < CROUCH_PHASE_END:
+        u = min(1.0, phase / (CROUCH_PHASE_END * 0.85))
+        q_target = (1.0 - u) * Q_STAND + u * Q_CROUCH
+        crouch_pose_bonus = _pose_reward(q, q_target, scale=1.15)
+        if base_in_contact and clearance < 0.012:
+            grounded_term = 0.80
+        else:
+            grounded_term = -2.20 * min(1.0, max(0.25, clearance / 0.025))
+        flat_bonus = 0.70 * max(0.0, upright)
+        slide_cost = 0.65 * abs(base_vx) + 0.50 * max(0.0, base_vz)
+        phase_reward = crouch_pose_bonus + grounded_term + flat_bonus - slide_cost
+
+    elif phase < HOP_PHASE_END:
+        u = (phase - CROUCH_PHASE_END) / (HOP_PHASE_END - CROUCH_PHASE_END)
+        target_clear = TARGET_HOP_CLEARANCE * 4.0 * u * (1.0 - u)
+
+        takeoff_bonus = 2.20 * min(max(0.0, base_vz), 1.45) if u < 0.36 else 0.0
+        arc_track = 2.40 * max(0.0, 1.0 - abs(clearance - target_clear) / 0.120)
+        lift_grad = 3.00 * min(clearance, TARGET_HOP_CLEARANCE) / TARGET_HOP_CLEARANCE
+
+        in_core_flight = 0.14 <= u <= 0.86
+        air_bonus = (
+            2.20
+            if (in_core_flight and base_in_air and clearance > 0.016 and base_vx > 0.15)
+            else 0.0
+        )
+
+        capped_vx = min(base_vx, TARGET_HOP_VEL)
+        overspeed = max(0.0, base_vx - TARGET_HOP_VEL)
+        air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.022)
+        if capped_vx >= 0.0:
+            vel_reward = 7.0 * capped_vx * (0.28 + 0.72 * air_gate) - 1.5 * overspeed
+        else:
+            vel_reward = 2.0 * capped_vx
+
+        stretch_bonus = _pose_reward(q, Q_HOP, scale=2.20) if (0.10 <= u <= 0.80) else 0.0
+        excess_pitch_cost = (1.60 + curr * 2.00) * max(0.0, pitch_sin - 0.17)
+        phase_reward = (
+            takeoff_bonus
+            + arc_track
+            + lift_grad
+            + air_bonus
+            + stretch_bonus
+            + vel_reward
+            - excess_pitch_cost
+        )
+
+    elif phase < LAND_PHASE_END:
+        if base_in_contact and clearance < 0.012:
+            land_ground = 1.25
+        else:
+            land_ground = -2.20 * min(1.0, max(0.25, clearance / 0.025))
+        flat_bonus = 1.15 * max(0.0, upright)
+        cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.65)
+        absorb_cost = (
+            0.70 * abs(base_vx)
+            + 0.65 * max(0.0, base_vz)
+            + 0.35 * abs(pitch_rate)
+            + 0.40 * abs(roll_rate)
+            + 0.40 * abs(yaw_rate)
+        )
+        phase_reward = land_ground + flat_bonus + cushion_pose_bonus - absorb_cost
+
+    else:
+        if base_in_contact and clearance < 0.010:
+            grounded_bonus = 1.00
+        else:
+            grounded_bonus = -2.00 * min(1.0, max(0.25, clearance / 0.025))
+        flat_bonus = 1.25 * max(0.0, upright)
+        stand_pose_bonus = _pose_reward(q, Q_STAND, scale=1.40)
+        gaze_forward_bonus = 1.95 * max(0.0, bulb_fwd_cos) - 0.45 * abs(float(bulb_dir[2]))
+        stillness_cost = (
+            0.75 * abs(base_vx)
+            + 0.30 * abs(fwd_vel)
+            + 0.45 * abs(pitch_rate)
+            + 0.45 * abs(roll_rate)
+            + 0.45 * abs(yaw_rate)
+            + 0.12 * min(joint_vel_sq, 20.0)
+            + 0.90 * action_rate_sq
+        )
+        phase_reward = (
+            grounded_bonus + flat_bonus + stand_pose_bonus + gaze_forward_bonus - stillness_cost
+        )
+
+    fall_pen = -18.0 - 82.0 * curr
+    alive_reward = fall_pen if fallen else (1.50 + 0.90 * curr)
+    upright_reward = 0.45 * max(0.0, upright) - curr * min(3.5, 16.0 * max(0.0, 0.905 - upright))
+    heading_reward = 0.25 * max(0.0, yaw_cos)
+    roll_cost = 1.40 * roll_sin + 0.20 * abs(roll_rate)
+    yaw_cost = 0.25 * abs(yaw_rate)
+    lateral_cost = 0.20 * abs(float(ctx.pos[1])) + 0.25 * abs(float(ctx.lateral_vel))
+
+    ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
+    action_rate_cost = ctx.spec.action_rate_cost_weight * action_rate_sq
+    joint_vel_cost = 0.022 * min(joint_vel_sq, 40.0)
+    torque_cost = 0.14 * torque_sq
+
+    reward = float(
+        phase_reward
+        + alive_reward
+        + upright_reward
+        + heading_reward
+        - roll_cost
+        - yaw_cost
+        - lateral_cost
+        - ctrl_cost
+        - action_rate_cost
+        - joint_vel_cost
+        - torque_cost
+        - servo_env_cost
+        - thermal_cost
+    )
+    return (
+        reward,
+        fallen,
+        {
+            "upright": upright,
+            "yaw_cos": yaw_cos,
+            "roll_sin": roll_sin,
+            "base_z": base_z,
+            "shade_z": shade_z,
+            "bulb_fwd_cos": bulb_fwd_cos,
+            "base_in_air": float(base_in_air),
+            "non_base_contact": float(non_base_contact),
+            "st3215_env_max": max_env_util,
+        },
+    )

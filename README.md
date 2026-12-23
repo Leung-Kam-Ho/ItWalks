@@ -36,6 +36,7 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
   - `laptop` — flaps its hinged display like a clam
   - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a balanced Z-stance URDF and custom 4-phase 1 Hz crouch → single-arc hop → cushion → forward-scan settle reward — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
   - `desk_lamp_st3215` — real-build `0.735 kg` bolted carbon/PLA desk lamp (`450 g` rear-CoM electronics base + `25 cm` / `21 cm` arms, see [`objects/desk_lamp_st3215/BUILD.md`](objects/desk_lamp_st3215/BUILD.md)) sized and curriculum-shaped to converge in a single run and hop upright within real **Feetech ST3215-HS (12 V)** torque, speed, linear envelope, and thermal limits (`OK` on all 3 joints)
+  - `real_desk_lamp` — full 16-part Fusion 360 STL mechanical assembly (`0.703 kg`, real ST3215-HS servos, black 3D-printed mounts, white silicone foot, twin carbon-fiber tubes, hollow cone shade, and rearward 3S 1300 mAh LiPo) running `desk_lamp_st3215`'s policy zero-shot
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
@@ -160,7 +161,7 @@ Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-sty
 | `--lr FLOAT` | `3e-4` | Initial Adam learning rate (linearly annealed to `0` over the run) |
 | `--gamma FLOAT` | `0.99` | Discount factor for future rewards (try `0.995` for longer multi-step rocking) |
 | `--ent-coef FLOAT` | `0.0` | Entropy bonus coefficient for exploration (`0.0` encourages deterministic hardware-ready gaits) |
-| `--hidden-dim INT` | object's `default_hidden_dim` (`64`) | Hidden layer width for the 2-layer Tanh actor & critic MLPs (`min=1`; ~20 KB FP32 at `64`, `poppy` defaults to `128` in `object.yaml`) |
+| `--hidden-dim INT` | object's `default_hidden_dim` (`64`) | Hidden layer width for the 2-layer Tanh actor & critic MLPs (`min=1`; ~20 KB FP32 at `64`, configurable per object via `default_hidden_dim` in `object.yaml`) |
 | `--seed INT` | `42` | Random seed for NumPy, PyTorch, and environments |
 | `--device TEXT` | `cpu` | PyTorch device: `cpu`, `mps`, or `cuda` (`cpu` is typically fastest for small MLPs) |
 | `--checkpoint-dir TEXT` | `checkpoints` | Directory where `best.pt` and `latest.pt` are saved |
@@ -307,7 +308,7 @@ Export a trained `.pt` checkpoint into a standalone deployment directory (`polic
 - `full`: `[z, gravity_local(3), lin_vel_local(3), ang_vel_local(3), joint_pos, joint_vel, prev_action, phase_clock(4)]` — sim-only privileged state
 
 **Virtual IMU placement (`imu_body`, optional in `object.yaml`):**
-By default, `gravity_local` and `ang_vel_local` are computed in the object's root body frame. When a URDF's kinematic root link is not where the physical 6-axis IMU is mounted, set `imu_body` in `object.yaml` to the target link name (e.g. `imu_body: chest_1` or `imu_body: pelvis_1`). The configured link is saved in checkpoints and exported to `policy.json`, `policy.h` (`ITWALKS_IMU_BODY`), and the export `README.md`.
+By default, `gravity_local` and `ang_vel_local` are computed in the object's root body frame. When a URDF's kinematic root link is not where the physical 6-axis IMU is mounted, set `imu_body` in `object.yaml` to the target link name (e.g. `imu_body: torso` or `imu_body: lower_arm`). The configured link is saved in checkpoints and exported to `policy.json`, `policy.h` (`ITWALKS_IMU_BODY`), and the export `README.md`.
 
 **Phase clock frequencies (`phase_clock_hz`, optional in `object.yaml`):**
 By default, the 4-dim `phase_clock` uses `[1.0, 2.5]` Hz (`sin`/`cos` of each frequency). Set `phase_clock_hz: [1.0, 2.0]` (or any 2 positive frequencies in Hz) in `object.yaml` for clean integer harmonics on periodic gaits. The configured frequencies are persisted in `.pt` checkpoints, validated on `--resume`, loaded automatically in `eval`/`render`/`race`/`bench`/`export`, and emitted to `policy.json`, `policy.h` (`ITWALKS_PHASE_CLOCK_HZ_0`/`1`), `policy.py`, `policy_torch.py`, and `policy.pt`.
@@ -368,7 +369,7 @@ uv run itwalks import-urdf ./path/to/toaster.urdf --name toaster
 uv run itwalks train toaster
 ```
 
-`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: chest_1` or `pelvis_1`) if the physical 6-axis IMU is mounted on a non-root link, per-object PPO defaults (`default_steps`, `default_envs`, `default_hidden_dim`), per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
+`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: torso` or `lower_arm`) if the physical 6-axis IMU is mounted on a non-root link, per-object PPO defaults (`default_steps`, `default_envs`, `default_hidden_dim`), per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
 
 ### URDF Design Tips (for 3D-Printed Hardware & Sim-to-Real)
 
@@ -402,6 +403,7 @@ ItWalks/
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
 │   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
 │   ├── desk_lamp_st3215/    # 0.735 kg ST3215-HS (12V) real-build hopping desk lamp URDF, curriculum reward.py, BUILD.md & PAPER.md
+│   ├── real_desk_lamp/      # 0.703 kg Fusion 360 multi-part STL CAD desk lamp (rear 3S LiPo, zero-shot transfer)
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO
@@ -474,7 +476,7 @@ def compute_reward(ctx: RewardContext):
     return reward, fallen  # or just `reward`, or `(reward, fallen, extra_info_dict)`
 ```
 
-- **Auto-discovered**: `ItWalksEnv` automatically loads `objects/<name>/reward.py` if present (or a custom filename via `reward: my_reward.py` in `object.yaml`); otherwise it uses `default_reward`. See [`objects/desk_lamp/reward.py`](objects/desk_lamp/reward.py) (and its step-by-step case study in [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)) or [`objects/poppy/reward.py`](objects/poppy/reward.py) for complete examples.
+- **Auto-discovered**: `ItWalksEnv` automatically loads `objects/<name>/reward.py` if present (or a custom filename via `reward: my_reward.py` in `object.yaml`); otherwise it uses `default_reward`. See [`objects/desk_lamp/reward.py`](objects/desk_lamp/reward.py) (and its step-by-step case study in [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)) or [`objects/desk_lamp_st3215/reward.py`](objects/desk_lamp_st3215/reward.py) for complete examples.
 - **Available on `ctx` (`RewardContext`)**: `pos`, `prev_pos`, `forward_vel`, `lateral_vel`, `action`, `prev_action`, `upright`, `heading_cos`, `root_rot`, `joint_pos`, `joint_vel`, `step_count`, `dt`, `start_x`, `train_progress` (`0.0 → 1.0` during fresh PPO training, `1.0` during eval/bench/`--resume`), plus raw `model`, `data`, `obj_slice`, and `spec`.
 - **Return formats**: `float` (reward only), `(reward, terminated)`, or `(reward, terminated, extra_info)`.
 

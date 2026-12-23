@@ -33,7 +33,7 @@ def test_registry_discovers_builtin_objects() -> None:
         "filing_cabinet",
         "laptop",
         "office_chair",
-        "poppy",
+        "real_desk_lamp",
         "stapler",
     }
     assert expected.issubset(names)
@@ -331,8 +331,8 @@ def test_import_yaml_float_rounding_and_tiny_inertia_precision(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("seed", [0, 7])
-def test_import_poppy_stays_stable_at_full_actuation(tmp_path: Path, seed: int) -> None:
-    source = Path("objects/poppy/model.urdf").resolve()
+def test_import_real_desk_lamp_stays_stable_at_full_actuation(tmp_path: Path, seed: int) -> None:
+    source = Path("objects/real_desk_lamp/model.urdf").resolve()
     scaffold_urdf_object(source, "imported", tmp_path)
     spec = get_object_spec("imported", objects_dir=tmp_path)
     # The importer copies the URDF only. Resolve the original relative mesh paths.
@@ -632,7 +632,8 @@ def test_import_lightweight_crawler_stability_guard_and_tiny_urdf_damping(tmp_pa
 
 
 @pytest.mark.parametrize(
-    "object_name", ["laptop", "stapler", "desk_lamp", "desk_lamp_st3215", "poppy", "filing_cabinet"]
+    "object_name",
+    ["laptop", "stapler", "desk_lamp", "desk_lamp_st3215", "real_desk_lamp", "filing_cabinet"],
 )
 def test_builtin_urdf_joint_damping_only_sets_linear_term(object_name: str) -> None:
     """spec.joint_damping sets only linear damping (never MuJoCo 4.x quadratic/cubic damping)."""
@@ -667,9 +668,9 @@ def test_object_yaml_ppo_defaults_parsing_and_validation(tmp_path: Path) -> None
     assert desk_lamp.default_envs == 16
     assert desk_lamp.default_hidden_dim is None
 
-    poppy = get_object_spec("poppy")
-    assert poppy.default_envs is None
-    assert poppy.default_hidden_dim == 128
+    real_lamp = get_object_spec("real_desk_lamp")
+    assert real_lamp.default_envs == 16
+    assert real_lamp.default_hidden_dim is None
 
     laptop = get_object_spec("laptop")
     assert laptop.default_envs is None
@@ -750,7 +751,7 @@ def test_gitignore_allows_objects_and_readme_documents_checkpoint_metric() -> No
 
 def test_domain_randomization_yaml_parsing_and_validation(tmp_path: Path) -> None:
     """object.yaml parses optional domain_randomization (default None) and rejects invalid configs."""
-    for builtin in ("laptop", "desk_lamp", "3d_printer", "poppy"):
+    for builtin in ("laptop", "desk_lamp", "3d_printer", "real_desk_lamp"):
         assert get_object_spec(builtin).domain_randomization is None
 
     laptop_urdf = Path("objects/laptop/model.urdf").resolve()

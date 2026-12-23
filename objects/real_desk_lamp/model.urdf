@@ -1,0 +1,523 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="real_desk_lamp">
+  <link name="servo_base_mount_1">
+    <inertial>
+      <origin xyz="0.008250411557300606 0.005586799941703591 -0.0037631142922981797" rpy="0 0 0" />
+      <mass value="0.008000" />
+      <inertia ixx="0.000001414" iyy="0.000000545" izz="0.000001828" ixy="0.000000000" iyz="-0.000000050" ixz="0.000000000" />
+    </inertial>
+    <visual name="servo_base_mount_1_visual">
+      <origin xyz="0.008250000000000002 0.00625 0" rpy="3.141592653589793 0 0" />
+      <geometry>
+        <mesh filename="meshes/servo_base_mount_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_servo_base_mount_1">
+        <color rgba="0.09 0.10 0.12 1.0" />
+      </material>
+    </visual>
+    <collision name="servo_base_mount_1_collision">
+      <origin xyz="0.008250000000000002 0.00625 0" rpy="3.141592653589793 0 0" />
+      <geometry>
+        <mesh filename="meshes/servo_base_mount_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0.005 0.0 0.005" rpy="0 0 0" />
+      <mass value="0.155000" />
+      <inertia ixx="0.000668172" iyy="0.000674819" izz="0.000777086" ixy="0.000000272" iyz="-0.000001713" ixz="-0.000004534" />
+    </inertial>
+    <visual name="base_link_visual">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/base_link.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_base_link">
+        <color rgba="0.97 0.77 0.16 1.0" />
+      </material>
+    </visual>
+    <collision name="base_link_collision">
+      <origin xyz="0 0 0.007" rpy="0 0 0" />
+      <geometry>
+        <cylinder radius="0.095" length="0.020" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="st3215_hs_1">
+    <inertial>
+      <origin xyz="0.010249978775822881 -0.016262640075815914 -0.016002509411855423" rpy="0 0 0" />
+      <mass value="0.055000" />
+      <inertia ixx="0.000014099" iyy="0.000007592" izz="0.000011782" ixy="-0.000000000" iyz="0.000000100" ixz="-0.000000000" />
+    </inertial>
+    <visual name="st3215_hs_1_visual">
+      <origin xyz="0.010249999999999999 -0.01650049999999999 -0.01615" rpy="1.5707963267948966 0 -1.5707963267948966" />
+      <geometry>
+        <mesh filename="meshes/st3215_hs_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_st3215_hs_1">
+        <color rgba="0.16 0.18 0.22 1.0" />
+      </material>
+    </visual>
+    <collision name="st3215_hs_1_collision">
+      <origin xyz="0.010249999999999999 -0.01650049999999999 -0.01615" rpy="1.5707963267948966 0 -1.5707963267948966" />
+      <geometry>
+        <mesh filename="meshes/st3215_hs_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="silicone_base_1">
+    <inertial>
+      <origin xyz="0.0000000000000011964199715012627 -0.00000000000000008065752616862445 0.0014999999999999942" rpy="0 0 0" />
+      <mass value="0.097000" />
+      <inertia ixx="0.000219072" iyy="0.000219072" izz="0.000437999" ixy="-0.000000000" iyz="0.000000000" ixz="-0.000000000" />
+    </inertial>
+    <visual name="silicone_base_1_visual">
+      <origin xyz="0 0 0.0029999999999999966" rpy="3.141592653589793 0 0" />
+      <geometry>
+        <mesh filename="meshes/silicone_base_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_silicone_base_1">
+        <color rgba="0.95 0.95 0.96 1.0" />
+      </material>
+    </visual>
+    <collision name="silicone_base_1_collision">
+      <origin xyz="0 0 0.0015" rpy="0 0 0" />
+      <geometry>
+        <cylinder radius="0.095" length="0.003" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="tube_servo_mount_2_1">
+    <inertial>
+      <origin xyz="-0.0020886441312462133 -0.023038020322112045 -0.018662779146459516" rpy="0 0 0" />
+      <mass value="0.014000" />
+      <inertia ixx="0.000005762" iyy="0.000004369" izz="0.000002141" ixy="-0.000000127" iyz="0.000000004" ixz="-0.000000001" />
+    </inertial>
+    <visual name="tube_servo_mount_2_1_visual">
+      <origin xyz="0.00000000000000009769962616701378 -0.02600000000001087 -0.018649999999999924" rpy="1.5707963267948983 0.000000000000003792504527290636 -3.1415926535897913" />
+      <geometry>
+        <mesh filename="meshes/tube_servo_mount_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_tube_servo_mount_2_1">
+        <color rgba="0.09 0.10 0.12 1.0" />
+      </material>
+    </visual>
+    <collision name="tube_servo_mount_2_1_collision">
+      <origin xyz="0.00000000000000009769962616701378 -0.02600000000001087 -0.018649999999999924" rpy="1.5707963267948983 0.000000000000003792504527290636 -3.1415926535897913" />
+      <geometry>
+        <mesh filename="meshes/tube_servo_mount_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="carbon_fibre_tube_183_2_1">
+    <inertial>
+      <origin xyz="0.0000000000001673949867608826 -0.00000000000000038635761256955447 -0.09150000000004814" rpy="0 0 0.00000000000000000000000000000000000000000000000000000000000015557538194652854" />
+      <mass value="0.004100" />
+      <inertia ixx="0.000011455" iyy="0.000011455" izz="0.000000027" ixy="-0.000000000" iyz="-0.000000000" ixz="-0.000000000" />
+    </inertial>
+    <visual name="carbon_fibre_tube_183_2_1_visual">
+      <origin xyz="0.00000000000000009769962616701378 -0.0000000000000000688338275267597 -0.000000000000012541079286165769" rpy="3.1415926535897896 -0.0000000000000024424906541743686 -0.000000000000003670039847375942" />
+      <geometry>
+        <mesh filename="meshes/carbon_fibre_tube_183_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_carbon_fibre_tube_183_2_1">
+        <color rgba="0.22 0.24 0.28 1.0" />
+      </material>
+    </visual>
+    <collision name="carbon_fibre_tube_183_2_1_collision">
+      <origin xyz="0.00000000000000009769962616701378 -0.0000000000000000688338275267597 -0.000000000000012541079286165769" rpy="3.1415926535897896 -0.0000000000000024424906541743686 -0.000000000000003670039847375942" />
+      <geometry>
+        <mesh filename="meshes/carbon_fibre_tube_183_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="carbon_fibre_tube_183_1">
+    <inertial>
+      <origin xyz="0.0000000000001674482774660646 -0.00000000000000027755575615628914 -0.09150000000004715" rpy="0 0 0.00000000000000000000000000000000000000000000000000000000000015557538194652854" />
+      <mass value="0.004100" />
+      <inertia ixx="0.000011455" iyy="0.000011455" izz="0.000000027" ixy="-0.000000000" iyz="-0.000000000" ixz="-0.000000000" />
+    </inertial>
+    <visual name="carbon_fibre_tube_183_1_visual">
+      <origin xyz="0.00000000000000013322676295501878 -0.00000000000000009325873406851315 -0.000000000000012470025012589759" rpy="3.1415926535897913 -0.0000000000000006106226635435967 -0.0000000000000036700398473759426" />
+      <geometry>
+        <mesh filename="meshes/carbon_fibre_tube_183_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_carbon_fibre_tube_183_1">
+        <color rgba="0.22 0.24 0.28 1.0" />
+      </material>
+    </visual>
+    <collision name="carbon_fibre_tube_183_1_collision">
+      <origin xyz="0.00000000000000013322676295501878 -0.00000000000000009325873406851315 -0.000000000000012470025012589759" rpy="3.1415926535897913 -0.0000000000000006106226635435967 -0.0000000000000036700398473759426" />
+      <geometry>
+        <mesh filename="meshes/carbon_fibre_tube_183_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="servo_tube_base_mount_1">
+    <inertial>
+      <origin xyz="0.000000578348572850551 -0.010527017780520708 -0.0008854013753432355" rpy="0 0 -0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001655663316602" />
+      <mass value="0.015000" />
+      <inertia ixx="0.000002436" iyy="0.000000845" izz="0.000002891" ixy="-0.000000000" iyz="-0.000000077" ixz="-0.000000000" />
+    </inertial>
+    <visual name="servo_tube_base_mount_1_visual">
+      <origin xyz="0.00000000000000013322676295501878 -0.010999999999999305 -0.0031999999999158036" rpy="-0.000000000000004389426269384577 0.0000000000000016098233857058362 0.000000000000003670039847375951" />
+      <geometry>
+        <mesh filename="meshes/servo_tube_base_mount_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_servo_tube_base_mount_1">
+        <color rgba="0.09 0.10 0.12 1.0" />
+      </material>
+    </visual>
+    <collision name="servo_tube_base_mount_1_collision">
+      <origin xyz="0.00000000000000013322676295501878 -0.010999999999999305 -0.0031999999999158036" rpy="-0.000000000000004389426269384577 0.0000000000000016098233857058362 0.000000000000003670039847375951" />
+      <geometry>
+        <mesh filename="meshes/servo_tube_base_mount_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="st3215_hs_2_1">
+    <inertial>
+      <origin xyz="0.010249978775823015 -0.016262640075911605 -0.01585250941185465" rpy="0 -0.000000000000000000000000000000000000000000000000000000000006252185661976116 -0.000000000000000000000000000000000000000000000021895288505075267" />
+      <mass value="0.055000" />
+      <inertia ixx="0.000014099" iyy="0.000007592" izz="0.000011782" ixy="-0.000000000" iyz="0.000000100" ixz="-0.000000000" />
+    </inertial>
+    <visual name="st3215_hs_2_1_visual">
+      <origin xyz="0.010250000000000137 -0.016500500000095782 -0.01599999999999923" rpy="1.5707963267949 -0.000000000000003734427861605387 -1.570796326794896" />
+      <geometry>
+        <mesh filename="meshes/st3215_hs_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_st3215_hs_2_1">
+        <color rgba="0.16 0.18 0.22 1.0" />
+      </material>
+    </visual>
+    <collision name="st3215_hs_2_1_collision">
+      <origin xyz="0.010250000000000137 -0.016500500000095782 -0.01599999999999923" rpy="1.5707963267949 -0.000000000000003734427861605387 -1.570796326794896" />
+      <geometry>
+        <mesh filename="meshes/st3215_hs_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="tube_servo_mount_1">
+    <inertial>
+      <origin xyz="-0.0020886441312457605 -0.02303802032220869 -0.018662779146458648" rpy="0 0 0" />
+      <mass value="0.014000" />
+      <inertia ixx="0.000005762" iyy="0.000004369" izz="0.000002141" ixy="-0.000000127" iyz="0.000000004" ixz="-0.000000001" />
+    </inertial>
+    <visual name="tube_servo_mount_1_visual">
+      <origin xyz="0.0000000000000002220446049250313 -0.02600000000010702 -0.01864999999999905" rpy="1.5707963267949006 0.000000000000003987519770114419 3.141592653589787" />
+      <geometry>
+        <mesh filename="meshes/tube_servo_mount_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_tube_servo_mount_1">
+        <color rgba="0.09 0.10 0.12 1.0" />
+      </material>
+    </visual>
+    <collision name="tube_servo_mount_1_collision">
+      <origin xyz="0.0000000000000002220446049250313 -0.02600000000010702 -0.01864999999999905" rpy="1.5707963267949006 0.000000000000003987519770114419 3.141592653589787" />
+      <geometry>
+        <mesh filename="meshes/tube_servo_mount_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="carbon_fibre_tube_144_2_1">
+    <inertial>
+      <origin xyz="0.00000000000016770140831567914 0.0000000000000009681144774731366 0.07200000000012324" rpy="0 0 0" />
+      <mass value="0.003200" />
+      <inertia ixx="0.000005540" iyy="0.000005540" izz="0.000000021" ixy="0.000000000" iyz="0.000000000" ixz="0.000000000" />
+    </inertial>
+    <visual name="carbon_fibre_tube_144_2_1_visual">
+      <origin xyz="0.00000000000000032862601528904633 0.000000000000000964783808399261 0.00000000000010800249583553524" rpy="0.0000000000000000220600355649163 -0.000000000000026839641620307612 0.000000000000004109984450029215" />
+      <geometry>
+        <mesh filename="meshes/carbon_fibre_tube_144_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_carbon_fibre_tube_144_2_1">
+        <color rgba="0.22 0.24 0.28 1.0" />
+      </material>
+    </visual>
+    <collision name="carbon_fibre_tube_144_2_1_collision">
+      <origin xyz="0.00000000000000032862601528904633 0.000000000000000964783808399261 0.00000000000010800249583553524" rpy="0.0000000000000000220600355649163 -0.000000000000026839641620307612 0.000000000000004109984450029215" />
+      <geometry>
+        <mesh filename="meshes/carbon_fibre_tube_144_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="carbon_fibre_tube_144_1">
+    <inertial>
+      <origin xyz="0.00000000000016759482690531512 0.00000000000000127675647831893 0.07200000000012693" rpy="0 0 0" />
+      <mass value="0.003200" />
+      <inertia ixx="0.000005540" iyy="0.000005540" izz="0.000000021" ixy="0.000000000" iyz="-0.000000000" ixz="0.000000000" />
+    </inertial>
+    <visual name="carbon_fibre_tube_144_1_visual">
+      <origin xyz="0.0000000000000002220446049250313 0.0000000000000009614531393253856 0.00000000000010793144156195921" rpy="-0.000000000000004077223964173591 0.0000000000000022759572004809544 0.000000000000004109984450029086" />
+      <geometry>
+        <mesh filename="meshes/carbon_fibre_tube_144_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_carbon_fibre_tube_144_1">
+        <color rgba="0.22 0.24 0.28 1.0" />
+      </material>
+    </visual>
+    <collision name="carbon_fibre_tube_144_1_collision">
+      <origin xyz="0.0000000000000002220446049250313 0.0000000000000009614531393253856 0.00000000000010793144156195921" rpy="-0.000000000000004077223964173591 0.0000000000000022759572004809544 0.000000000000004109984450029086" />
+      <geometry>
+        <mesh filename="meshes/carbon_fibre_tube_144_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="servo_tube_base_mount_2_1">
+    <inertial>
+      <origin xyz="0.0000005783485730814775 -0.010527017780519685 -0.0008854013752814183" rpy="0 0 0" />
+      <mass value="0.015000" />
+      <inertia ixx="0.000002436" iyy="0.000000845" izz="0.000002891" ixy="-0.000000000" iyz="-0.000000077" ixz="-0.000000000" />
+    </inertial>
+    <visual name="servo_tube_base_mount_2_1_visual">
+      <origin xyz="0.00000000000000036415315207705137 -0.01099999999999828 -0.00319999999985356" rpy="-0.000000000000002456095515061933 0.000000000000005245803791352535 0.0000000000000041099844500290685" />
+      <geometry>
+        <mesh filename="meshes/servo_tube_base_mount_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_servo_tube_base_mount_2_1">
+        <color rgba="0.09 0.10 0.12 1.0" />
+      </material>
+    </visual>
+    <collision name="servo_tube_base_mount_2_1_collision">
+      <origin xyz="0.00000000000000036415315207705137 -0.01099999999999828 -0.00319999999985356" rpy="-0.000000000000002456095515061933 0.000000000000005245803791352535 0.0000000000000041099844500290685" />
+      <geometry>
+        <mesh filename="meshes/servo_tube_base_mount_2_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="st3215_hs_3_1">
+    <inertial>
+      <origin xyz="0.0102499787758232 -0.016262640075969656 -0.01585250941185363" rpy="0 -0.000000000000000000000000000000000000000000000000000000000024697591884011406 -0.00000000000000000000000000000000000000000000008758115402030107" />
+      <mass value="0.055000" />
+      <inertia ixx="0.000014099" iyy="0.000007592" izz="0.000011782" ixy="-0.000000000" iyz="0.000000100" ixz="-0.000000000" />
+    </inertial>
+    <visual name="st3215_hs_3_1_visual">
+      <origin xyz="0.010250000000000323 -0.016500500000153694 -0.015999999999998203" rpy="1.570796326794901 -0.000000000000002356232969288415 -1.5707963267948926" />
+      <geometry>
+        <mesh filename="meshes/st3215_hs_3_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_st3215_hs_3_1">
+        <color rgba="0.16 0.18 0.22 1.0" />
+      </material>
+    </visual>
+    <collision name="st3215_hs_3_1_collision">
+      <origin xyz="0.010250000000000323 -0.016500500000153694 -0.015999999999998203" rpy="1.570796326794901 -0.000000000000002356232969288415 -1.5707963267948926" />
+      <geometry>
+        <mesh filename="meshes/st3215_hs_3_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="shade_head">
+    <inertial>
+      <origin xyz="0.0000000062726739358254235 -0.025759315787558138 0.018752298022795554" rpy="0 0 0" />
+      <mass value="0.014000" />
+      <inertia ixx="0.000004943" iyy="0.000003692" izz="0.000002184" ixy="-0.000000000" iyz="0.000000003" ixz="0.000000000" />
+    </inertial>
+    <visual name="servo_head_mount_1_visual">
+      <origin xyz="0.0000000000000006439293542825908 -0.026000000000157186 0.018650000000002057" rpy="1.5707963267948981 0.0000000000000031438001089950124 -3.141592653589789" />
+      <geometry>
+        <mesh filename="meshes/servo_head_mount_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_shade_head">
+        <color rgba="0.09 0.10 0.12 1.0" />
+      </material>
+    </visual>
+    <collision name="servo_head_mount_1_collision">
+      <origin xyz="0.0000000000000006439293542825908 -0.026000000000157186 0.018650000000002057" rpy="1.5707963267948981 0.0000000000000031438001089950124 -3.141592653589789" />
+      <geometry>
+        <mesh filename="meshes/servo_head_mount_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="cone_shade_1">
+    <inertial>
+      <origin xyz="0.006000000000083312 0.00600000000000211 0.04447897546027512" rpy="0 0 0" />
+      <mass value="0.042000" />
+      <inertia ixx="0.000053344" iyy="0.000053344" izz="0.000061126" ixy="0.000000000" iyz="0.000000000" ixz="0.000000000" />
+    </inertial>
+    <visual name="cone_shade_1_visual">
+      <origin xyz="0.006000000000000552 0.006000000000002059 0.0000000000001574562702444382" rpy="0.00000000000000392521152824114 0.000000000000004690692279041297 0.0000000000000030213354290802804" />
+      <geometry>
+        <mesh filename="meshes/cone_shade_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_cone_shade_1">
+        <color rgba="0.97 0.77 0.16 1.0" />
+      </material>
+    </visual>
+    <collision name="cone_shade_1_collision">
+      <origin xyz="0.006000000000000552 0.006000000000002059 0.0000000000001574562702444382" rpy="0.00000000000000392521152824114 0.000000000000004690692279041297 0.0000000000000030213354290802804" />
+      <geometry>
+        <mesh filename="meshes/cone_shade_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="bulb_1">
+    <inertial>
+      <origin xyz="0.0060000000000019725 0.005999999999997998 -0.011311526553163276" rpy="0 0 0.0000000000000000000000000000000000000000000000000000000000006223015277861142" />
+      <mass value="0.015000" />
+      <inertia ixx="0.000001690" iyy="0.000001690" izz="0.000002075" ixy="-0.000000000" iyz="-0.000000000" ixz="-0.000000000" />
+    </inertial>
+    <visual name="bulb_1_visual">
+      <origin xyz="0.006000000000000667 0.005999999999997985 -0.009000000134267765" rpy="3.141592653589789 0.000000000000004524158825347522 3.14159265358979" />
+      <geometry>
+        <mesh filename="meshes/bulb_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="mat_bulb_1">
+        <color rgba="1.00 0.97 0.82 1.0" />
+      </material>
+    </visual>
+    <collision name="bulb_1_collision">
+      <origin xyz="0.006000000000000667 0.005999999999997985 -0.009000000134267765" rpy="3.141592653589789 0.000000000000004524158825347522 3.14159265358979" />
+      <geometry>
+        <mesh filename="meshes/bulb_1.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="Rigid_2" type="fixed">
+    <origin xyz="-0.03625 0.00625 0" rpy="3.141592653589793 0 0" />
+    <parent link="base_link" />
+    <child link="servo_base_mount_1" />
+  </joint>
+  <joint name="Rigid_3" type="fixed">
+    <origin xyz="-0.0020000000000000018 -0.0099 -0.01325" rpy="1.5707963267948963 0 0" />
+    <parent link="servo_base_mount_1" />
+    <child link="st3215_hs_1" />
+  </joint>
+  <joint name="Rigid_4" type="fixed">
+    <origin xyz="0 0 -0.003" rpy="3.141592653589793 0 0" />
+    <parent link="base_link" />
+    <child link="silicone_base_1" />
+  </joint>
+  <joint name="lower_arm_hinge" type="revolute">
+    <origin xyz="0.010250000000000004 -0.028999999999999995 0.003049999999999993" rpy="0.00000000 0.00000000 -0.20000000" />
+    <parent link="st3215_hs_1" />
+    <child link="tube_servo_mount_2_1" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.1" upper="1.1" effort="1.96" velocity="11.10" />
+    <dynamics damping="0.06" />
+  </joint>
+  <joint name="Rigid_11" type="fixed">
+    <origin xyz="0 -0.03 -0.007649999999999999" rpy="-1.5707963267948966 -0.00000000000000000000000000000048070439809933984 -0.0000000000000000000000000000003944304526105059" />
+    <parent link="tube_servo_mount_2_1" />
+    <child link="carbon_fibre_tube_183_2_1" />
+  </joint>
+  <joint name="Rigid_12" type="fixed">
+    <origin xyz="0 -0.03 -0.02965" rpy="-1.5707963267948966 -0.00000000000000000000000000000048070439809933984 -0.0000000000000000000000000000003944304526105059" />
+    <parent link="tube_servo_mount_2_1" />
+    <child link="carbon_fibre_tube_183_1" />
+  </joint>
+  <joint name="Rigid_13" type="fixed">
+    <origin xyz="0 0 -0.18299999999999997" rpy="-3.141592653589793 0.0000000000000000000000000000003944304526105059 0.0000000000000000000000000000006509794939029732" />
+    <parent link="carbon_fibre_tube_183_2_1" />
+    <child link="servo_tube_base_mount_1" />
+  </joint>
+  <joint name="Rigid_14" type="fixed">
+    <origin xyz="-0.010250000000000004 0.005149999999999999 0.010050000000000026" rpy="-1.5707963267948968 0.00000000000000000000000000000059164567891575885 0.00000000000000000000000000000025526355442012316" />
+    <parent link="servo_tube_base_mount_1" />
+    <child link="st3215_hs_2_1" />
+  </joint>
+  <joint name="upper_arm_hinge" type="revolute">
+    <origin xyz="0.010250000000000004 -0.028999999999999988 0.0031999999999999963" rpy="-0.00000000 -0.00000000 1.77079633" />
+    <parent link="st3215_hs_2_1" />
+    <child link="tube_servo_mount_1" />
+    <axis xyz="0 0.00000000000000000000000000000005833465975629272 1" />
+    <limit lower="-1.25" upper="0.78" effort="1.96" velocity="11.10" />
+    <dynamics damping="0.06" />
+  </joint>
+  <joint name="Rigid_16" type="fixed">
+    <origin xyz="0 -0.03 -0.02965" rpy="1.5707963267948966 -0.00000000000000000000000000000031203574192064995 -0.00000000000000000000000000000000000000000000000000000000000005421295072527906" />
+    <parent link="tube_servo_mount_1" />
+    <child link="carbon_fibre_tube_144_2_1" />
+  </joint>
+  <joint name="Rigid_17" type="fixed">
+    <origin xyz="0 -0.03 -0.007649999999999999" rpy="1.5707963267948966 -0.00000000000000000000000000000031203574192064995 -0.00000000000000000000000000000000000000000000000000000000000005421295072527906" />
+    <parent link="tube_servo_mount_1" />
+    <child link="carbon_fibre_tube_144_1" />
+  </joint>
+  <joint name="Rigid_18" type="fixed">
+    <origin xyz="0 0 0.144" rpy="-0.0000000000000000000000000000007888609052210118 0.0000000000000000000000000000003944304526105059 0.0000000000000000000000000000002545821391152344" />
+    <parent link="carbon_fibre_tube_144_1" />
+    <child link="servo_tube_base_mount_2_1" />
+  </joint>
+  <joint name="Rigid_19" type="fixed">
+    <origin xyz="-0.010250000000000004 0.005149999999999999 0.010050000000000026" rpy="-1.5707963267948968 -0.0000000000000000000000000000011832913578315177 -0.0000000000000000000000000000002309423570263864" />
+    <parent link="servo_tube_base_mount_2_1" />
+    <child link="st3215_hs_3_1" />
+  </joint>
+  <joint name="shade_hinge" type="revolute">
+    <origin xyz="0.010250000000000004 -0.028999999999999988 -0.03405000000000001" rpy="0.00000000 -0.00000000 1.12079633" />
+    <parent link="st3215_hs_3_1" />
+    <child link="shade_head" />
+    <axis xyz="0 -0.00000000000000000000000000000024498855099183437 1" />
+    <limit lower="-1.5" upper="0.85" effort="1.96" velocity="11.10" />
+    <dynamics damping="0.06" />
+  </joint>
+  <joint name="Rigid_22" type="fixed">
+    <origin xyz="-0.006000000000000001 -0.03799999999999997 0.012650000000000002" rpy="1.5707963267948966 -0.00000000000000000000000000000011873960053827336 0.000000000000000000000000000000000000000000000000000000000000004787537621323422" />
+    <parent link="shade_head" />
+    <child link="cone_shade_1" />
+  </joint>
+  <joint name="Rigid_23" type="fixed">
+    <origin xyz="0 0.012000000000000002 0.0030000000000000426" rpy="3.141592653589793 -0.0000000000000000000000000000007888609052210118 -0.0000000000000000000000000000005073838352286825" />
+    <parent link="cone_shade_1" />
+    <child link="bulb_1" />
+  </joint>
+  <link name="lipo_3s_1300">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <mass value="0.135000" />
+      <inertia ixx="0.000063765" iyy="0.000019226" izz="0.000072101" ixy="0" ixz="0" iyz="0" />
+    </inertial>
+    <visual name="lipo_pack_body">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <box size="0.035 0.072 0.022" />
+      </geometry>
+      <material name="lipo_wrap_blue">
+        <color rgba="0.10 0.36 0.78 1.0" />
+      </material>
+    </visual>
+    <visual name="lipo_velcro_strap">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <box size="0.037000000000000005 0.016 0.024" />
+      </geometry>
+      <material name="lipo_strap_black">
+        <color rgba="0.08 0.08 0.09 1.0" />
+      </material>
+    </visual>
+    <visual name="lipo_xt60_plug">
+      <origin xyz="0.004 0.043 -0.003" rpy="0 0 0" />
+      <geometry>
+        <box size="0.015 0.014 0.008" />
+      </geometry>
+      <material name="xt60_yellow">
+        <color rgba="0.96 0.74 0.05 1.0" />
+      </material>
+    </visual>
+    <visual name="lipo_lead_red">
+      <origin xyz="0.008 0.036 -0.003" rpy="1.5707963 0 0" />
+      <geometry>
+        <cylinder radius="0.0018" length="0.010" />
+      </geometry>
+      <material name="lipo_lead_red">
+        <color rgba="0.85 0.14 0.14 1.0" />
+      </material>
+    </visual>
+    <visual name="lipo_lead_black">
+      <origin xyz="0.0 0.036 -0.003" rpy="1.5707963 0 0" />
+      <geometry>
+        <cylinder radius="0.0018" length="0.010" />
+      </geometry>
+      <material name="lipo_lead_black">
+        <color rgba="0.10 0.10 0.12 1.0" />
+      </material>
+    </visual>
+  </link>
+  <joint name="Rigid_lipo" type="fixed">
+    <origin xyz="-0.062 0 0.012" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="lipo_3s_1300" />
+  </joint>
+</robot>

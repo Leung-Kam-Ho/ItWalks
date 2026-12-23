@@ -199,9 +199,9 @@ def test_export_error_cases_and_missing_dependency(
     with pytest.raises(ValueError, match="URDF"):
         export_urdf_to_step("3d_printer", output_dir=tmp_path / "mjcf")
 
-    # Mesh-based URDF (poppy) is rejected with an actionable message.
+    # Mesh-based URDF (real_desk_lamp) is rejected with an actionable message.
     with pytest.raises(ValueError, match="<mesh"):
-        export_urdf_to_step("poppy", output_dir=tmp_path / "mesh")
+        export_urdf_to_step("real_desk_lamp", output_dir=tmp_path / "mesh")
 
     # Unknown joint name fails clearly.
     with pytest.raises(ValueError, match="Unknown joint"):
