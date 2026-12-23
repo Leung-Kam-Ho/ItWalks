@@ -12,7 +12,7 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
 
 ### Featured: Tuned Desk Lamps (1 Hz Upright Hop — Sim vs. Real ST3215-HS Hardware)
 
-Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop → cushion → forward-scan settle reward (see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)). Side-by-side comparison of the full-size `desk_lamp` and the 3D-printable **`desk_lamp_st3215`** (see [`objects/desk_lamp_st3215/BUILD.md`](objects/desk_lamp_st3215/BUILD.md)) verified against real **Feetech ST3215-HS (12 V)** servos (`--servo st3215-hs`, **`OK`** on all 3 joints):
+Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop → cushion → forward-scan settle reward (see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)). Side-by-side comparison of the full-size `desk_lamp` and the 3D-printable **`desk_lamp_st3215`** (see [`BUILD.md`](objects/desk_lamp_st3215/BUILD.md) and [`PAPER.md`](objects/desk_lamp_st3215/PAPER.md)) verified against real **Feetech ST3215-HS (12 V)** servos (`--servo st3215-hs`, **`OK`** on all 3 joints):
 
 | Default `desk_lamp` (`2.62 kg`) | `desk_lamp_st3215` (`0.735 kg`, `450 g` base, real **ST3215-HS 12 V**) |
 | :---: | :---: |
@@ -379,7 +379,7 @@ ItWalks/
 │   ├── filing_cabinet/      # URDF + object.yaml (3 sliding drawers)
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
 │   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
-│   ├── desk_lamp_st3215/    # 0.735 kg ST3215-HS (12V) real-build hopping desk lamp URDF, curriculum reward.py & BUILD.md
+│   ├── desk_lamp_st3215/    # 0.735 kg ST3215-HS (12V) real-build hopping desk lamp URDF, curriculum reward.py, BUILD.md & PAPER.md
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO
