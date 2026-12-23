@@ -12,12 +12,12 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
 
 ### Featured: Tuned Desk Lamps (1 Hz Upright Hop — Sim vs. Real ST3215-HS Hardware)
 
-Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop → cushion → forward-scan settle reward (see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)). Side-by-side comparison of the full-size `desk_lamp` and the 3D-printable **`desk_lamp_st3215`** verified against real **Feetech ST3215-HS (12 V)** servos (`--servo st3215-hs`, **`OK`** on all 3 joints):
+Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop → cushion → forward-scan settle reward (see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)). Side-by-side comparison of the full-size `desk_lamp` and the 3D-printable **`desk_lamp_st3215`** (see [`objects/desk_lamp_st3215/BUILD.md`](objects/desk_lamp_st3215/BUILD.md)) verified against real **Feetech ST3215-HS (12 V)** servos (`--servo st3215-hs`, **`OK`** on all 3 joints):
 
-| Default `desk_lamp` (`2.62 kg`) | `desk_lamp_st3215` (`0.46 kg`, real **ST3215-HS 12 V**) |
+| Default `desk_lamp` (`2.62 kg`) | `desk_lamp_st3215` (`0.735 kg`, `450 g` base, real **ST3215-HS 12 V**) |
 | :---: | :---: |
 | ![Desk Lamp hopping upright at 1 Hz](assets/desk_lamp.gif) | ![Desk Lamp ST3215-HS hopping upright at 1 Hz with live torque HUD](assets/desk_lamp_st3215_hs.gif) |
-| Peak `17.0 N·m` · RMS `3.80 N·m` · `115.6 W`<br>`+14.0 cm` lift · `+2.57 m` / 8 s *(needs QDD BLDC)* | Peak `1.50 N·m` · RMS `0.47 N·m` · `4.43 W`<br>`+9.0 cm` lift · `+1.68 m` / 8 s · **`OK` on all 3 joints** |
+| Peak `17.0 N·m` · RMS `3.80 N·m` · `115.6 W`<br>`+14.0 cm` lift · `+2.57 m` / 8 s *(needs QDD BLDC)* | Peak `1.85 N·m` · RMS `0.51 N·m` · `4.47 W`<br>`+9.6 cm` lift · `25.7%` airtime · `+1.53 m` / 8 s · **`OK` on all 3 joints** |
 
 ---
 
@@ -31,7 +31,7 @@ Trained with a balanced Z-stance URDF and a custom 4-phase 1 Hz crouch → hop �
   - `filing_cabinet` — slams 3 sliding drawers in and out to scoot forward
   - `laptop` — flaps its hinged display like a clam
   - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a balanced Z-stance URDF and custom 4-phase 1 Hz crouch → single-arc hop → cushion → forward-scan settle reward — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
-  - `desk_lamp_st3215` — lightweight `0.46 kg` 3D-printed carbon/PLA desk lamp (`25 cm + 21 cm` arms) specifically sized and reward-shaped to hop upright within real **Feetech ST3215-HS (12 V)** high-speed servo torque, speed, linear envelope, and thermal limits (`OK` on all 3 joints)
+  - `desk_lamp_st3215` — real-build `0.735 kg` bolted carbon/PLA desk lamp (`450 g` rear-CoM electronics base + `25 cm` / `21 cm` arms, see [`objects/desk_lamp_st3215/BUILD.md`](objects/desk_lamp_st3215/BUILD.md)) sized and curriculum-shaped to converge in a single run and hop upright within real **Feetech ST3215-HS (12 V)** torque, speed, linear envelope, and thermal limits (`OK` on all 3 joints)
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
@@ -379,7 +379,7 @@ ItWalks/
 │   ├── filing_cabinet/      # URDF + object.yaml (3 sliding drawers)
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
 │   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
-│   ├── desk_lamp_st3215/    # 0.46 kg ST3215-HS (12V) hardware-feasible hopping desk lamp URDF + envelope-shaped reward.py
+│   ├── desk_lamp_st3215/    # 0.735 kg ST3215-HS (12V) real-build hopping desk lamp URDF, curriculum reward.py & BUILD.md
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO
@@ -452,7 +452,7 @@ def compute_reward(ctx: RewardContext):
 ```
 
 - **Auto-discovered**: `ItWalksEnv` automatically loads `objects/<name>/reward.py` if present (or a custom filename via `reward: my_reward.py` in `object.yaml`); otherwise it uses `default_reward`. See [`objects/desk_lamp/reward.py`](objects/desk_lamp/reward.py) (and its step-by-step case study in [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)) or [`objects/poppy/reward.py`](objects/poppy/reward.py) for complete examples.
-- **Available on `ctx` (`RewardContext`)**: `pos`, `prev_pos`, `forward_vel`, `lateral_vel`, `action`, `prev_action`, `upright`, `heading_cos`, `root_rot`, `joint_pos`, `joint_vel`, `step_count`, `dt`, `start_x`, plus raw `model`, `data`, `obj_slice`, and `spec`.
+- **Available on `ctx` (`RewardContext`)**: `pos`, `prev_pos`, `forward_vel`, `lateral_vel`, `action`, `prev_action`, `upright`, `heading_cos`, `root_rot`, `joint_pos`, `joint_vel`, `step_count`, `dt`, `start_x`, `train_progress` (`0.0 → 1.0` during fresh PPO training, `1.0` during eval/bench/`--resume`), plus raw `model`, `data`, `obj_slice`, and `spec`.
 - **Return formats**: `float` (reward only), `(reward, terminated)`, or `(reward, terminated, extra_info)`.
 
 ---

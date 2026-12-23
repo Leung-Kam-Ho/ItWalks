@@ -446,3 +446,40 @@ def test_desk_lamp_custom_reward_separates_hop_pitch_from_roll_and_yaw() -> None
             mujoco.mj_forward(env.model, env.data)
     finally:
         env.close()
+
+
+def test_env_train_progress_defaults_to_one_and_clamps_for_curriculum(tmp_path: Path) -> None:
+    """ItWalksEnv passes train_progress into RewardContext (default 1.0, clamped to [0, 1])."""
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="curr_laptop", objects_dir=tmp_path)
+    (dest / "reward.py").write_text(
+        """from __future__ import annotations
+
+def compute_reward(ctx):
+    return float(ctx.train_progress), False, {"prog": float(ctx.train_progress)}
+""",
+        encoding="utf-8",
+    )
+    spec = get_object_spec("curr_laptop", objects_dir=tmp_path)
+    env = ItWalksEnv(spec)
+    try:
+        env.reset(seed=0)
+        zero_act = np.zeros(env.act_dim, dtype=np.float32)
+
+        _, rew_default, _, _, info_default = env.step(zero_act)
+        assert rew_default == pytest.approx(1.0)
+        assert info_default["prog"] == pytest.approx(1.0)
+
+        env.set_train_progress(0.25)
+        _, rew_mid, _, _, _ = env.step(zero_act)
+        assert rew_mid == pytest.approx(0.25)
+
+        env.set_train_progress(-0.5)
+        _, rew_lo, _, _, _ = env.step(zero_act)
+        assert rew_lo == pytest.approx(0.0)
+
+        env.set_train_progress(2.5)
+        _, rew_hi, _, _, _ = env.step(zero_act)
+        assert rew_hi == pytest.approx(1.0)
+    finally:
+        env.close()

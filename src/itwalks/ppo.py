@@ -613,6 +613,12 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                     else baseline_eval.mean_distance
                 )
         for iteration in range(1, num_iterations + 1):
+            progress = (
+                1.0
+                if cfg.resume
+                else (iteration - 1.0) / max(1, num_iterations - 1)
+            )
+            envs.call("set_train_progress", progress)
             if cfg.anneal_lr:
                 frac = 1.0 - (iteration - 1.0) / num_iterations
                 optimizer.param_groups[0]["lr"] = frac * cfg.learning_rate

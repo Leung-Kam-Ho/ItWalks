@@ -45,6 +45,7 @@ class RewardContext:
     heading_cos: float
     joint_pos: np.ndarray
     joint_vel: np.ndarray
+    train_progress: float = 1.0
 
 
 RewardResult = float | tuple[float, bool] | tuple[float, bool, dict[str, Any]]
