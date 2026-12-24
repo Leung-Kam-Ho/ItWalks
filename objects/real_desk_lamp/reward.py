@@ -19,11 +19,11 @@ from itwalks.rewards import RewardContext
 
 GAIT_PERIOD_SEC = 1.0         # Matches 1.0 Hz primary phase clock ([1.0, 2.0] Hz)
 CROUCH_PHASE_END = 0.21       # Grounded anticipation crouch [0.00, 0.21)
-HOP_PHASE_END = 0.54          # Single buoyant parabolic launch + flight [0.21, 0.54)
-LAND_PHASE_END = 0.68         # Cushioned follow-through touchdown [0.54, 0.68)
+HOP_PHASE_END = 0.58          # Extended buoyant parabolic launch + flight [0.21, 0.58)
+LAND_PHASE_END = 0.70         # Cushioned follow-through touchdown [0.58, 0.70)
 
 TARGET_HOP_CLEARANCE = 0.140  # meters: full Pixar apex matching desk_lamp_st3215
-TARGET_HOP_VEL = 1.12         # m/s: lively forward hop speed
+TARGET_HOP_VEL = 1.40         # m/s: brisk forward hop speed target
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
@@ -166,8 +166,8 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     if abs_torques.size > 0 and abs_jvel.size == abs_torques.size:
         env_util = abs_torques / ST3215_STALL_TORQUE + abs_jvel / ST3215_NOLOAD_RAD_S
         max_env_util = float(np.max(env_util))
-        env_soft = np.maximum(0.0, env_util - 0.82)
-        env_hard = np.maximum(0.0, env_util - 0.88)
+        env_soft = np.maximum(0.0, env_util - 0.86)
+        env_hard = np.maximum(0.0, env_util - 0.92)
         speed_excess = np.maximum(0.0, abs_jvel - 9.4)
 
         early_cost = min(2.2, float(8.0 * np.sum(env_hard) + 2.0 * np.sum(speed_excess)))
@@ -226,12 +226,12 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         overspeed = max(0.0, base_vx - TARGET_HOP_VEL)
         air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.022)
         if capped_vx >= 0.0:
-            vel_reward = 7.0 * capped_vx * (0.28 + 0.72 * air_gate) - 1.5 * overspeed
+            vel_reward = 11.0 * capped_vx * (0.28 + 0.72 * air_gate) - 1.5 * overspeed
         else:
             vel_reward = 2.0 * capped_vx
 
         stretch_bonus = _pose_reward(q, Q_HOP, scale=2.20) if (0.10 <= u <= 0.80) else 0.0
-        excess_pitch_cost = (1.60 + curr * 2.00) * max(0.0, pitch_sin - 0.17)
+        excess_pitch_cost = (1.60 + curr * 2.00) * max(0.0, pitch_sin - 0.26)
         phase_reward = (
             takeoff_bonus
             + arc_track

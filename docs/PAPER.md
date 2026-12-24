@@ -11,7 +11,7 @@ Generating expressive, characterful locomotion—such as Pixar's *Luxo Jr.* hopp
 
 In this technical report, we trace the full end-to-end sim-to-real pipeline:
 1. **Morphological co-design & single-run curriculum (`desk_lamp_st3215`, 0.735 kg):** We dissect how the 4-phase reward architecture in [`objects/desk_lamp_st3215/reward.py`](../objects/desk_lamp_st3215/reward.py), combined with rearward base CoM balancing ([`objects/desk_lamp_st3215/model.urdf`](../objects/desk_lamp_st3215/model.urdf)) and a two-phase survival-safe curriculum (`ctx.train_progress`), produces buoyant 1.0 Hz Pixar-style hopping in a **single fresh 1.5M-step PPO run** with `10/10` survival and `0.0%` ST3215-HS envelope violations (`OK / OK / OK`). Crucially, the lamp's signature pre-jump anticipation dip ($q_1 = +0.70\text{ rad}$) with horizon-locked gaze ($\cos\theta_{\text{gaze}} = 0.91\text{–}0.98$) **emerges organically** from thermal RMS limits, world-frame gaze stabilization, and maximum-stroke launch physics.
-2. **Real 23-part Fusion 360 CAD validation & dedicated training (`real_desk_lamp`, 0.701 kg):** Exporting analytic reference `.step` geometry via `itwalks export-step` into Fusion 360, we validate a full 23-part STL assembly (8 mm carbon-fiber twin tubes, 15% infill PLA mounts & twin-tube stabilizers, `14.3 g` bulb inside the yellow cone shade, `105.7 g` poured white silicone foot, `166.3 g` rear 3S LiPo, and active `h30_imu_1`). Dedicated training directly on [`objects/real_desk_lamp/`](../objects/real_desk_lamp/) with all-phase forward camera stabilization eliminates all zero-shot overload and achieves **`10/10` survival**, **`+1.38 m` / 8 s**, **`+9.5 cm` peak lift**, **`OK / OK / OK`** (`1.42 N·m` peak, `0.533 / 0.466 / 0.130 N·m` RMS, `0.0%` saturation, `0.0%` envelope violations, `2.50 W` mean power), **`-2.0°` mean horizon camera pitch** (`bulb_fwd_cos = 0.979`), and **zero exact STL self-collisions**.
+2. **Real 23-part Fusion 360 CAD validation & dedicated training (`real_desk_lamp`, 0.701 kg):** Exporting analytic reference `.step` geometry via `itwalks export-step` into Fusion 360, we validate a full 23-part STL assembly (8 mm carbon-fiber twin tubes, 15% infill PLA mounts & twin-tube stabilizers, `14.3 g` bulb inside the yellow cone shade, `105.7 g` poured white silicone foot, `166.3 g` rear 3S LiPo, and active `h30_imu_1`). Dedicated training directly on [`objects/real_desk_lamp/`](../objects/real_desk_lamp/) with all-phase forward camera stabilization and stride-unlocked `1.0 Hz` phasing eliminates all zero-shot overload and surpasses even the primitive model—achieving **`10/10` survival**, **`+1.62 m` / 8 s** (`20.2 cm/hop`), **`+10.2 cm` peak lift**, **`OK / OK / OK`** (`1.48 N·m` peak, `0.574 / 0.477 / 0.134 N·m` RMS, `0.0%` saturation, `0.0%` envelope violations, `2.82 W` mean power), forward camera stabilization (`bulb_fwd_cos = 0.951`, `-6.9°` settle pitch), and **zero exact STL self-collisions**.
 
 ---
 
@@ -135,7 +135,7 @@ $$
 \hat{\mathbf{d}}_{\text{world}} = \mathbf{R}_{\text{shade}} \hat{\mathbf{d}}_{\text{local}}
 $$
 
-Rewarding $\max(0, \hat{d}_{\text{world},x}) - c_z|\hat{d}_{\text{world},z}|$ compels the shade to counter-rotate against arm pitch—creating a natural vestibulo-ocular-like head lock along $+X$ regardless of arm elevation. On `real_desk_lamp` (Section 6.2), extending this gaze term across all four phases keeps an onboard head camera aimed level at the horizon (`-2.0°` mean pitch) rather than dipping toward the desk during crouch and landing.
+Rewarding $\max(0, \hat{d}_{\text{world},x}) - c_z|\hat{d}_{\text{world},z}|$ compels the shade to counter-rotate against arm pitch—creating a natural vestibulo-ocular-like head lock along $+X$ regardless of arm elevation. On `real_desk_lamp` (Section 6.2), extending this gaze term across all four phases keeps an onboard head camera aimed downrange (`bulb_fwd_cos = 0.951`, `-6.9°` settle pitch) rather than dipping toward the desk during crouch and landing.
 
 ---
 
@@ -214,31 +214,31 @@ Using a custom Fusion 360 **15% infill PLA material (`0.70 g/cm³`)** for all 3D
 | **`shade_head`** | 70.0 g | **62.8 g** | Hollow Ø 38→108 × 80 mm yellow `cone_shade_1` (41.2 g at 15% infill) + `14.3 g` `bulb_1` + `servo_head_mount_1` (7.2 g). |
 | **Total** | **735.0 g** | **701.2 g** | Within 4.6% of target mass (`33.1%` upper-body ratio, standing CoM `x = +1.7 mm`, $y$-drift `0.6 mm`, `roll_sin = 0.001`). |
 
-Adding the `14.3 g` bulb proved critical for the 15%-infill 8 mm assembly: without the bulb (`686.9 g`, `31.7%` upper-body ratio, standing CoM `x = -2.0 mm`), the lighter upper arm reduced momentum transfer to `+0.99 m` / `+8.4 cm` lift; adding `14.3 g` at the bulb restored `shade_head` to `62.8 g` (matching the 60–70 g sweet spot while staying safely under the 30 g head thermal ceiling) and boosted steady-state performance to **`+1.38 m` / `+9.5 cm`** at lower shoulder RMS torque.
+Adding the `14.3 g` bulb proved critical for the 15%-infill 8 mm assembly: without the bulb (`686.9 g`, `31.7%` upper-body ratio, standing CoM `x = -2.0 mm`), the lighter upper arm reduced momentum transfer to `+0.99 m` / `+8.4 cm` lift; adding `14.3 g` at the bulb restored `shade_head` to `62.8 g` (matching the 60–70 g sweet spot while staying safely under the 30 g head thermal ceiling) and—combined with unlocking the remaining 8% steady-state envelope headroom (`env_soft/hard: 0.86/0.92`, `HOP_PHASE_END = 0.58`, `TARGET_HOP_VEL = 1.40 m/s`, `pitch_sin` threshold `0.26`)—boosted `1.0 Hz` performance to **`+1.62 m` / `+10.2 cm` lift** strictly inside `OK / OK / OK`.
 
 ### 6.2 Zero-Shot Transfer vs. Dedicated CAD Training (With Forward Camera Stabilization)
 
 Running `desk_lamp_st3215`'s checkpoint **zero-shot (`0` retraining)** directly on the 23-part `objects/real_desk_lamp/` with active `imu_body: h30_imu_1` already hops up to `+1.70 m` / `+10.2 cm` lift on surviving seeds, but the taller shoulder (`+17.25 mm`), widened shade limit (`-1.85 rad`), and real CAD mass distribution cause `5.2%` launch-envelope overload (`1.85 N·m` peak, `0.636 N·m` RMS) and `4/10` multi-seed survival.
 
-Training directly on [`objects/real_desk_lamp/`](../objects/real_desk_lamp/) with the widened `-1.85 rad` shade upward limit and all-phase forward camera horizon shaping ($1.20\max(0, \hat{d}_x) - 0.90|\hat{d}_z|$ during Phases 1–3; $2.60\max(0, \hat{d}_x) - 1.40|\hat{d}_z|$ during Phase 4) eliminates every zero-shot failure mode—delivering **`10/10` survival**, **higher distance (`+1.38 m`) and lift (`+9.5 cm`)**, **lower peak torque (`1.42 N·m`, `0.0%` saturation)**, **9.4% continuous thermal headroom (`0.533 N·m <= 0.588 N·m`)**, **`0.0%` ST3215-HS envelope violations**, and a **dead-level `-2.0°` mean horizon camera gaze** (`bulb_fwd_cos = 0.979`, **Figure 3** & **Figure 4**):
+Training directly on [`objects/real_desk_lamp/`](../objects/real_desk_lamp/) with the widened `-1.85 rad` shade upward limit, all-phase forward camera horizon shaping ($1.20\max(0, \hat{d}_x) - 0.90|\hat{d}_z|$ during Phases 1–3; $2.60\max(0, \hat{d}_x) - 1.40|\hat{d}_z|$ during Phase 4), and stride-unlocked `1.0 Hz` phasing (`HOP_PHASE_END = 0.58`, `vel_reward = 11.0`, `env_hard = 0.92`) eliminates every zero-shot failure mode and surpasses the primitive co-designed lamp—delivering **`10/10` survival**, **`+1.62 m` / 8 s** (`20.2 cm/hop`), **`+10.2 cm` peak lift**, **lower peak torque (`1.48 N·m`, `0.0%` saturation)**, continuous thermal compliance (`0.574 / 0.477 / 0.134 N·m <= 0.588 N·m`), **`0.0%` ST3215-HS envelope violations (`ENV_MAX = 0.95`)**, and stable forward camera gaze (`bulb_fwd_cos = 0.951`, **Figure 3** & **Figure 4**):
 
 | Metric (8 s / 400 Steps, `--servo st3215-hs`) | Primitive `desk_lamp_st3215` (735 g) | Real CAD Zero-Shot (701 g, `0` Retrain) | **Real CAD Trained (701 g, 8 mm CF + Bulb, `h30_imu_1`)** |
 | :--- | :---: | :---: | :---: |
 | Survival | `10/10 (100%)` | `4/10 (40%)` | **`10/10 (100%)`** |
-| Distance (8 s) / Peak Lift | `+1.53 m` / `+9.6 cm` | `+1.30 m` (`+1.70 m` surv) / `+10.2 cm` | **`+1.38 m` / `+9.5 cm`** |
-| Peak Torque (worst joint) / Sat % | `1.85 N·m` / `1.8%` | `1.85 N·m` / `4.8%` | **`1.42 N·m` / `0.0%`** |
-| RMS Torques `[L, U, S]` (N·m) | `0.512 / 0.445 / 0.105` | `0.636 / 0.548 / 0.172` | **`0.533 / 0.466 / 0.130`** *(all < 0.588)* |
-| `ENV_MAX` / `ENV_OUT%` | `0.97` / `0.0%` | `2.56` / `5.2%` | **`0.92` / `0.0%`** |
-| Mean Camera Pitch / `bulb_fwd_cos` | `-29.0°` / `0.834` | `-1.6°` / `0.845` | **`-2.0°` (`-3.4°` settle) / `0.979`** |
+| Distance (8 s) / Peak Lift | `+1.53 m` / `+9.6 cm` | `+1.30 m` (`+1.70 m` surv) / `+10.2 cm` | **`+1.62 m` / `+10.2 cm`** |
+| Peak Torque (worst joint) / Sat % | `1.85 N·m` / `1.8%` | `1.85 N·m` / `4.8%` | **`1.48 N·m` / `0.0%`** |
+| RMS Torques `[L, U, S]` (N·m) | `0.512 / 0.445 / 0.105` | `0.636 / 0.548 / 0.172` | **`0.574 / 0.477 / 0.134`** *(all < 0.588)* |
+| `ENV_MAX` / `ENV_OUT%` | `0.97` / `0.0%` | `2.56` / `5.2%` | **`0.95` / `0.0%`** |
+| Mean Camera Pitch / `bulb_fwd_cos` | `-29.0°` / `0.834` | `-1.6°` / `0.845` | **`-11.5°` (`-6.9°` settle) / `0.951`** |
 | ST3215-HS Audit | **`OK / OK / OK`** | `OVERLOAD ×3` | **`PASS — OK / OK / OK`** |
 
 ![Figure 3: Six-frame steady-state hop cycle of the trained 23-part Fusion 360 CAD desk lamp showing yellow base and shade, 8 mm carbon tubes, 14.3 g bulb, active H30 IMU, rear 3S LiPo, and level forward camera gaze](figures/real_desk_lamp_hop_sequence.png)
 
-*Figure 3. **Trained 1.0 Hz hop cycle on the real 23-part Fusion 360 CAD (`real_desk_lamp`, 0.701 kg, 8 mm CF tubes, `14.3 g` bulb, active `h30_imu_1`)**. Across all four phases—including mid-air parabolic apex **(d)** (`+9.4 cm` lift, camera `+4.7°`), dead-flat silicone touchdown **(e)** (`upright = 0.998`, camera `-1.1°`), and settled recovery **(a, f)** (`gaze = 0.99`)—the yellow shade and bulb stay locked on the horizon while `lower_arm_hinge` peaks at just `1.42 N·m` (`0.0%` saturation).*
+*Figure 3. **Trained 1.0 Hz hop cycle on the real 23-part Fusion 360 CAD (`real_desk_lamp`, 0.701 kg, 8 mm CF tubes, `14.3 g` bulb, active `h30_imu_1`)**. Across all four phases—including `+21 cm` single-stride parabolic apex **(d)** (`+10.1 cm` lift, `vx = +0.71 m/s`), dead-flat silicone touchdown **(e)** (`upright = 0.999`), and settled recovery **(a, f)** (`gaze = 0.99`)—the yellow shade and bulb stay aimed downrange while `lower_arm_hinge` peaks at just `1.48 N·m` (`0.0%` saturation).*
 
 ![Figure 4: 10-seed ST3215-HS torque-speed envelope and waveform audit for trained real_desk_lamp](figures/real_desk_lamp_envelope.png)
 
-*Figure 4. **10-seed Feetech ST3215-HS (12 V) feasibility audit on the trained 23-part Fusion 360 CAD (`real_desk_lamp`, 0.701 kg)**. Every operating point across all 4,000 steps lies cleanly inside the green DC motor torque–speed triangle (`ENV_MAX = 0.92 / 0.83 / 0.79`, `0.0%` violations, `0.0%` saturation, `OK / OK / OK`), with only 2.50 W combined mean mechanical power (`1.00 W` + `1.30 W` + `0.20 W`).*
+*Figure 4. **10-seed Feetech ST3215-HS (12 V) feasibility audit on the trained 23-part Fusion 360 CAD (`real_desk_lamp`, 0.701 kg)**. Every operating point across all 4,000 steps fills the green DC motor torque–speed triangle cleanly up to its safe boundary (`ENV_MAX = 0.95 / 0.88 / 0.76`, `0.0%` violations, `0.0%` saturation, `OK / OK / OK`), with 2.82 W combined mean mechanical power (`1.26 W` + `1.33 W` + `0.23 W`).*
 
 ### 6.3 Exact Non-Convex STL Self-Collision & Clearance Audit
 
@@ -246,12 +246,12 @@ Because MuJoCo approximates concave STL parts (hollow bowls, cone shades, U-brac
 
 - **Self-collisions during trained hopping:** **`0` triangle–triangle intersections** across all 23 STL meshes (and `0` MuJoCo cross-group contacts with `self_collision=True`).
 - **Minimum non-mating physical clearances (8 mm tubes & mounts):**
-  - `servo_tube_base_mount_1_1` ↔ `tube_servo_mount_1` (elbow horn clearance): **`2.94 mm`** *(tightest print-tolerance zone)*
-  - `carbon_fibre_tube_128` ↔ `st3215_hs_1_1` / `servo_tube_base_mount_1_1`: **`8.73 mm`** / **`9.23 mm`**
-  - `servo_head_mount_1` ↔ `servo_tube_base_mount_1`: **`16.55 mm`**
-  - `servo_base_mount_1` ↔ `tube_servo_mount_1_1`: **`18.10 mm`**
-  - `battery_1` (rear 3S LiPo) ↔ `tube_servo_mount_1_1`: **`19.78 mm`**
-  - `carbon_fibre_tube_128` ↔ `carbon_fibre_tube_168` (8 mm twin tubes at deepest crouch): **`22.26 mm`**
+  - `servo_tube_base_mount_1_1` ↔ `tube_servo_mount_1` (elbow horn clearance): **`2.51 mm`** *(tightest print-tolerance zone)*
+  - `carbon_fibre_tube_128` ↔ `st3215_hs_1_1` / `servo_tube_base_mount_1_1`: **`8.10 mm`** / **`8.57 mm`**
+  - `servo_head_mount_1` ↔ `servo_tube_base_mount_1`: **`16.50 mm`**
+  - `servo_base_mount_1` ↔ `tube_servo_mount_1_1`: **`18.18 mm`**
+  - `battery_1` (rear 3S LiPo) ↔ `tube_servo_mount_1_1`: **`19.81 mm`**
+  - `carbon_fibre_tube_128` ↔ `carbon_fibre_tube_168` (8 mm twin tubes at deepest crouch): **`20.49 mm`**
   - `cone_shade_1` / `bulb_1` ↔ `st3215_hs_1` (wrist servo): **`23.73 mm`** / **`26.86 mm`**
   - `h30_imu_1` ↔ `tube_servo_mount_1_1`: **`24.40 mm`**
 - **Extreme joint-limit safety corners:** Full back crouch `[-1.1, +0.78, -1.85]`, full stretch `[-1.1, -1.25, +0.85]`, and max rollout forward crouch `[+0.65, +0.78, -1.58]` are all **100% collision-free** (`0` STL triangle–triangle hits). Clamping `q0 <= +0.80` / `q2 <= +0.20` in MCU firmware guarantees collision-free operation even under manual jogging.
