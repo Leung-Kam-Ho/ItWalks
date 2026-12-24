@@ -1,8 +1,8 @@
 """ST3215-HS (12V) servo-feasible 1 Hz Pixar hopping reward for the real Fusion 360 CAD Desk Lamp.
 
-Mirrors ``objects/desk_lamp_st3215/reward.py`` for the 16-part STL assembly
+Mirrors ``objects/desk_lamp_st3215/reward.py`` for the 22-part 8 mm CF tube STL assembly
 (``objects/real_desk_lamp/model.urdf``), accounting for:
-- ``BASE_REST_Z = 0.006`` (3 mm silicone foot bottom at ``z = -0.006 m`` in ``base_link``),
+- ``BASE_REST_Z = 0.014`` (3 mm silicone foot bottom at ``z = -0.014 m`` in ``base_link``),
 - fixed-joint base sub-bodies (``silicone_base_1``, ``servo_base_mount_1``, ``st3215_hs_1``,
   ``lipo_3s_1300``) treated as valid base floor contacts, and
 - bulb optical axis aligned with ``cone_shade_1``'s local ``+Z`` opening.
@@ -27,7 +27,7 @@ TARGET_HOP_VEL = 1.12         # m/s: lively forward hop speed
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
-BASE_REST_Z = 0.006           # meters: base_link origin z when silicone foot sits flat on floor
+BASE_REST_Z = 0.014           # meters: base_link origin z when silicone foot sits flat on floor
 
 # Feetech ST3215-HS (12 V) physical envelope limits used for smooth barrier shaping.
 ST3215_STALL_TORQUE = 1.96
