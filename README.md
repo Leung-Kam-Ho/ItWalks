@@ -15,7 +15,7 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
 ItWalks covers the full hardware workflow from an initial RL proof-of-concept to a real 3D-printable Fusion 360 CAD robot verified for servo feasibility, zero self-collisions, and forward camera gaze:
 
 1. **Sim POC (`desk_lamp`)** — Prove the 4-phase 1 Hz crouch → hop → cushion → forward-scan gait on an idealized primitive URDF ([`TUNING.md`](objects/desk_lamp/TUNING.md)).
-2. **Servo Load Audit & Co-Design (`desk_lamp_st3215`)** — Audit peak torque, speed, linear envelope, and thermal RMS against real **Feetech ST3215-HS (12 V)** servos (`itwalks bench --servo st3215-hs`), co-design link masses, arm lengths, and rearward base CoM to a buildable `0.735 kg` spec ([`BUILD.md`](objects/desk_lamp_st3215/BUILD.md), [`PAPER.md`](objects/desk_lamp_st3215/PAPER.md)) until all 3 joints pass **`OK`**, and export CAD reference `.step` parts (`itwalks export-step desk_lamp_st3215`).
+2. **Servo Load Audit & Co-Design (`desk_lamp_st3215`)** — Audit peak torque, speed, linear envelope, and thermal RMS against real **Feetech ST3215-HS (12 V)** servos (`itwalks bench --servo st3215-hs`), co-design link masses, arm lengths, and rearward base CoM to a buildable `0.735 kg` spec ([`BUILD.md`](objects/desk_lamp_st3215/BUILD.md), [`docs/PAPER.md`](docs/PAPER.md)) until all 3 joints pass **`OK`**, and export CAD reference `.step` parts (`itwalks export-step desk_lamp_st3215`).
 3. **Real CAD Design — Zero-Shot Transfer (`real_desk_lamp`)** — Design the full 22-part mechanical assembly in Fusion 360 (real ST3215-HS servos, black 15%-infill 3D-printed mounts & twin-tube stabilizers, carbon-fiber tubes, `106 g` poured white silicone foot, `166 g` rear 3S LiPo, and active `h30_imu_1`) and run `desk_lamp_st3215`'s policy **zero-shot (`0` retraining)** with `100%` survival and matched hop dynamics.
 4. **Real CAD — Dedicated Training (`real_desk_lamp`)** — Train directly on [`objects/real_desk_lamp/`](objects/real_desk_lamp/) with an all-phase forward camera horizon reward to eliminate the remaining `3.7%` zero-shot torque-envelope spikes, achieving **`OK / OK / OK`** (`0.0%` saturation, `0.0%` envelope violations, `0` self-collisions with `>= 17.7 mm` clearance) and a level forward camera gaze (`-3.2°` mean pitch, `bulb_fwd_cos = 0.96`).
 
@@ -400,13 +400,16 @@ uv run itwalks train toaster
 
 ```text
 ItWalks/
+├── docs/
+│   ├── PAPER.md             # Technical report: reward design, ST3215-HS co-design & 22-part CAD validation
+│   └── figures/             # Hop-cycle keyframe sequences & ST3215-HS torque-speed envelope plots
 ├── objects/                 # Community-extensible URDF & MJCF object library
 │   ├── 3d_printer/          # MJCF (3-axis gantry)
 │   ├── office_chair/        # MJCF (5 passive casters + lift/swivel/recline)
 │   ├── filing_cabinet/      # URDF + object.yaml (3 sliding drawers)
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
 │   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
-│   ├── desk_lamp_st3215/    # 0.735 kg ST3215-HS (12V) real-build hopping desk lamp URDF, curriculum reward.py, BUILD.md & PAPER.md
+│   ├── desk_lamp_st3215/    # 0.735 kg ST3215-HS (12V) real-build hopping desk lamp URDF, STEP parts, curriculum reward.py & BUILD.md
 │   ├── real_desk_lamp/      # 0.714 kg Fusion 360 22-part STL CAD desk lamp (rear 3S LiPo, active H30 IMU, OK x3 trained)
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
