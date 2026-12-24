@@ -10,18 +10,22 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
 | :---: | :---: | :---: |
 | ![3D Printer](assets/3d_printer.png) | ![Laptop](assets/laptop.png) | ![Office Chair](assets/office_chair.png) |
 
-### Featured Showcase: End-to-End Sim-to-Real Pipeline (POC → Servo Audit & Co-Design → Real CAD Zero-Shot)
+### Featured Showcase: End-to-End Sim-to-Real Pipeline (POC → Servo Audit & Co-Design → Real CAD Zero-Shot → Trained `OK`)
 
-ItWalks covers the full hardware workflow from an initial RL proof-of-concept to a real 3D-printable CAD robot running the trained policy **zero-shot (0 retraining steps)**:
+ItWalks covers the full hardware workflow from an initial RL proof-of-concept to a real 3D-printable Fusion 360 CAD robot verified for servo feasibility, zero self-collisions, and forward camera gaze:
 
 1. **Sim POC (`desk_lamp`)** — Prove the 4-phase 1 Hz crouch → hop → cushion → forward-scan gait on an idealized primitive URDF ([`TUNING.md`](objects/desk_lamp/TUNING.md)).
 2. **Servo Load Audit & Co-Design (`desk_lamp_st3215`)** — Audit peak torque, speed, linear envelope, and thermal RMS against real **Feetech ST3215-HS (12 V)** servos (`itwalks bench --servo st3215-hs`), co-design link masses, arm lengths, and rearward base CoM to a buildable `0.735 kg` spec ([`BUILD.md`](objects/desk_lamp_st3215/BUILD.md), [`PAPER.md`](objects/desk_lamp_st3215/PAPER.md)) until all 3 joints pass **`OK`**, and export CAD reference `.step` parts (`itwalks export-step desk_lamp_st3215`).
-3. **Real CAD Design + Zero-Shot Transfer** — Design the full 16-part mechanical assembly in Fusion 360 (real ST3215-HS servos, 3D-printed mounts, twin carbon-fiber tubes, white silicone foot, hollow cone shade, and rearward 3S 1300 mAh LiPo), load the STL URDF back into MuJoCo, and run the `desk_lamp_st3215` policy **zero-shot** with `100%` survival and matched torque & hop dynamics.
+3. **Real CAD Design — Zero-Shot Transfer (`real_desk_lamp`)** — Design the full 22-part mechanical assembly in Fusion 360 (real ST3215-HS servos, black 15%-infill 3D-printed mounts & twin-tube stabilizers, carbon-fiber tubes, `106 g` poured white silicone foot, `166 g` rear 3S LiPo, and active `h30_imu_1`) and run `desk_lamp_st3215`'s policy **zero-shot (`0` retraining)** with `100%` survival and matched hop dynamics.
+4. **Real CAD — Dedicated Training (`real_desk_lamp`)** — Train directly on [`objects/real_desk_lamp/`](objects/real_desk_lamp/) with an all-phase forward camera horizon reward to eliminate the remaining `3.7%` zero-shot torque-envelope spikes, achieving **`OK / OK / OK`** (`0.0%` saturation, `0.0%` envelope violations, `0` self-collisions with `>= 17.7 mm` clearance) and a level forward camera gaze (`-3.2°` mean pitch, `bulb_fwd_cos = 0.96`).
 
-| 1. Sim POC (`desk_lamp`, `2.62 kg`) | 2. Servo Audit & Co-Design (`desk_lamp_st3215`, `0.735 kg`) | 3. Real Fusion 360 CAD + Zero-Shot (`0.703 kg`) |
-| :---: | :---: | :---: |
-| ![Stage 1: Sim POC desk_lamp hopping at 1 Hz](assets/desk_lamp.gif) | ![Stage 2: ST3215-HS co-designed desk_lamp with live torque HUD](assets/desk_lamp_st3215_hs.gif) | ![Stage 3: Real Fusion 360 CAD desk lamp running zero-shot policy with live torque HUD](assets/real_desk_lamp_cad.gif) |
-| Peak `17.0 N·m` · RMS `3.80 N·m` · `115.6 W`<br>`+14.0 cm` lift · `+2.57 m` / 8 s<br>*(proves gait; needs QDD BLDC)* | Peak `1.85 N·m` · RMS `0.51 N·m` · `4.47 W`<br>`+9.6 cm` lift · `25.7%` airtime · `+1.53 m` / 8 s<br>**`OK` on all 3 ST3215-HS joints** → `.step` | Peak `1.85 N·m` · RMS `0.51 / 0.44 N·m`<br>`+9.0 cm` lift · `22.0%` airtime · `+1.45 m` / 8 s<br>**Zero-shot (`0` retraining) · `3/3` survival** |
+| 1. Sim POC (`desk_lamp`, `2.62 kg`) | 2. Servo Audit & Co-Design (`desk_lamp_st3215`, `0.735 kg`) |
+| :---: | :---: |
+| ![Stage 1: Sim POC desk_lamp hopping at 1 Hz](assets/desk_lamp.gif) | ![Stage 2: ST3215-HS co-designed desk_lamp with live torque HUD](assets/desk_lamp_st3215_hs.gif) |
+| Peak `17.0 N·m` · RMS `3.80 N·m` · `115.6 W`<br>`+14.0 cm` lift · `+2.57 m` / 8 s *(proves gait; needs QDD BLDC)* | Peak `1.85 N·m` · RMS `0.51 N·m` · `4.47 W`<br>`+9.6 cm` lift · `25.7%` airtime · `+1.53 m` / 8 s · **`OK ×3`** → `.step` |
+| **3. Real Fusion 360 CAD — Zero-Shot (`real_desk_lamp`, `0.714 kg`)** | **4. Real Fusion 360 CAD — Trained (`real_desk_lamp`, `0.714 kg`)** |
+| ![Stage 3: 22-part Fusion 360 CAD desk lamp running desk_lamp_st3215 policy zero-shot with live ST3215-HS torque HUD](assets/real_desk_lamp_zeroshot.gif) | ![Stage 4: Trained 22-part Fusion 360 CAD desk lamp with active H30 IMU, level forward camera, and live ST3215-HS torque HUD](assets/real_desk_lamp_cad.gif) |
+| Peak `1.85 N·m` · RMS `0.56 / 0.43 N·m` · `3.7%` env out<br>`+9.4 cm` lift · `25.3%` airtime · `+1.51 m` / 8 s · **Zero-shot (`0` retraining)** | Peak **`1.36 N·m`** (`0%` sat) · RMS `0.56 / 0.46 N·m` · `-3.2°` camera<br>`+9.4 cm` lift · `+1.28 m` / 8 s · **`OK ×3` (`0%` env out) · `0` self-collisions** |
 
 ---
 
@@ -36,7 +40,7 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
   - `laptop` — flaps its hinged display like a clam
   - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a balanced Z-stance URDF and custom 4-phase 1 Hz crouch → single-arc hop → cushion → forward-scan settle reward — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
   - `desk_lamp_st3215` — real-build `0.735 kg` bolted carbon/PLA desk lamp (`450 g` rear-CoM electronics base + `25 cm` / `21 cm` arms, see [`objects/desk_lamp_st3215/BUILD.md`](objects/desk_lamp_st3215/BUILD.md)) sized and curriculum-shaped to converge in a single run and hop upright within real **Feetech ST3215-HS (12 V)** torque, speed, linear envelope, and thermal limits (`OK` on all 3 joints)
-  - `real_desk_lamp` — full 16-part Fusion 360 STL mechanical assembly (`0.703 kg`, real ST3215-HS servos, black 3D-printed mounts, white silicone foot, twin carbon-fiber tubes, hollow cone shade, and rearward 3S 1300 mAh LiPo) running `desk_lamp_st3215`'s policy zero-shot
+  - `real_desk_lamp` — full 22-part Fusion 360 STL mechanical assembly (`0.714 kg`, 15% infill + `106 g` poured white silicone foot, `166 g` rear 3S LiPo, active `h30_imu_1`, black 3D-printed mounts & twin-tube stabilizers, real ST3215-HS servos) trained to **`OK ×3`** (`0%` saturation, `0` self-collisions, level forward camera)
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
@@ -403,7 +407,7 @@ ItWalks/
 │   ├── laptop/              # URDF + object.yaml (1 screen hinge)
 │   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
 │   ├── desk_lamp_st3215/    # 0.735 kg ST3215-HS (12V) real-build hopping desk lamp URDF, curriculum reward.py, BUILD.md & PAPER.md
-│   ├── real_desk_lamp/      # 0.703 kg Fusion 360 multi-part STL CAD desk lamp (rear 3S LiPo, zero-shot transfer)
+│   ├── real_desk_lamp/      # 0.714 kg Fusion 360 22-part STL CAD desk lamp (rear 3S LiPo, active H30 IMU, OK x3 trained)
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO

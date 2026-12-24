@@ -246,7 +246,7 @@ def test_obs_modes_dimensions_and_sensor_invariance(tmp_path: Path) -> None:
 def test_imu_body_yaml_parsing_and_validation(tmp_path: Path) -> None:
     """object.yaml parses optional imu_body (default None) and rejects unknown body names."""
     assert get_object_spec("laptop").imu_body is None
-    assert get_object_spec("real_desk_lamp").imu_body is None
+    assert get_object_spec("real_desk_lamp").imu_body == "h30_imu_1"
 
     laptop_urdf = Path("objects/laptop/model.urdf").resolve()
     dest = scaffold_urdf_object(laptop_urdf, name="imu_cfg_laptop", objects_dir=tmp_path)
@@ -394,7 +394,7 @@ def test_imu_body_observation_tracks_mounted_link_frame() -> None:
     assert race_slices[1].imu_body_id == racer1_screen_bid
 
 
-@pytest.mark.parametrize("imu_body", ["tube_servo_mount_2_1", "shade_head"])
+@pytest.mark.parametrize("imu_body", ["h30_imu_1", "tube_servo_mount_1", "servo_head_mount_1"])
 def test_imu_body_real_desk_lamp_non_root_links_yaw_and_xy_invariance(imu_body: str) -> None:
     """real_desk_lamp with imu_body on a non-root link is exact and yaw-/XY-invariant."""
     spec = replace(get_object_spec("real_desk_lamp"), imu_body=imu_body)

@@ -42,15 +42,17 @@ BASE_BODY_NAMES = (
     "base_link",
     "silicone_base_1",
     "servo_base_mount_1",
-    "st3215_hs_1",
-    "lipo_3s_1300",
+    "st3215_hs_2_1",
+    "battery_1",
+    "h30_imu_1",
 )
 
-# Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad).
-Q_STAND = np.array([-0.04, -0.14, -0.98], dtype=np.float64)
-Q_CROUCH = np.array([-0.12, 0.34, -0.34], dtype=np.float64)
-Q_HOP = np.array([-0.06, -0.72, -0.52], dtype=np.float64)
-Q_LAND = np.array([-0.08, 0.14, -0.62], dtype=np.float64)
+# Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad)
+# tuned so the head/camera aims level forward (+X) throughout crouch, hop, land, and settle.
+Q_STAND = np.array([-0.04, -0.14, -1.12], dtype=np.float64)
+Q_CROUCH = np.array([-0.12, 0.34, -1.35], dtype=np.float64)
+Q_HOP = np.array([-0.06, -0.72, -0.45], dtype=np.float64)
+Q_LAND = np.array([-0.08, 0.14, -1.18], dtype=np.float64)
 POSE_WEIGHTS = np.array([0.65, 1.35, 0.75], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, frozenset[int], int, int]] = {}
@@ -263,7 +265,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             grounded_bonus = -2.00 * min(1.0, max(0.25, clearance / 0.025))
         flat_bonus = 1.25 * max(0.0, upright)
         stand_pose_bonus = _pose_reward(q, Q_STAND, scale=1.40)
-        gaze_forward_bonus = 1.95 * max(0.0, bulb_fwd_cos) - 0.45 * abs(float(bulb_dir[2]))
+        gaze_forward_bonus = 2.60 * max(0.0, bulb_fwd_cos) - 1.40 * abs(float(bulb_dir[2]))
         stillness_cost = (
             0.75 * abs(base_vx)
             + 0.30 * abs(fwd_vel)
@@ -281,6 +283,12 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     alive_reward = fall_pen if fallen else (1.50 + 0.90 * curr)
     upright_reward = 0.45 * max(0.0, upright) - curr * min(3.5, 16.0 * max(0.0, 0.905 - upright))
     heading_reward = 0.25 * max(0.0, yaw_cos)
+    # Continuous all-phase forward camera stabilization so an onboard camera always sees ahead (+X).
+    camera_horizon_reward = (
+        1.20 * max(0.0, bulb_fwd_cos) - 0.90 * abs(float(bulb_dir[2]))
+        if phase < LAND_PHASE_END
+        else 0.0
+    )
     roll_cost = 1.40 * roll_sin + 0.20 * abs(roll_rate)
     yaw_cost = 0.25 * abs(yaw_rate)
     lateral_cost = 0.20 * abs(float(ctx.pos[1])) + 0.25 * abs(float(ctx.lateral_vel))
@@ -295,6 +303,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         + alive_reward
         + upright_reward
         + heading_reward
+        + camera_horizon_reward
         - roll_cost
         - yaw_cost
         - lateral_cost
