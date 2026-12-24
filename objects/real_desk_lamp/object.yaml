@@ -1,7 +1,8 @@
 name: real_desk_lamp
 display_name: Real CAD desk lamp (ST3215-HS)
-caption: 0.703 kg Fusion 360 multi-part STL desk lamp (450 g base w/ rear 3S LiPo, black mounts, white silicone) running desk_lamp_st3215 zero-shot
+caption: 0.714 kg Fusion 360 STL desk lamp (15% infill + 106 g silicone pour, 166 g rear LiPo, H30 IMU)
 model: model.urdf
+imu_body: h30_imu_1
 spawn_z: 0.015
 friction: [0.95, 0.02, 0.002]
 joint_armature: 0.0016
@@ -29,4 +30,4 @@ actuators:
     kp: 4.8
     kv: 0.08
     forcerange: [-1.40, 1.40]
-    ctrlrange: [-1.50, 0.85]
+    ctrlrange: [-1.85, 0.85]
