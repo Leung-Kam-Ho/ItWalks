@@ -7,6 +7,7 @@ import platform
 import sys
 import sysconfig
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,227 @@ def _torque_bar_color(util: float, saturated: bool) -> tuple[int, int, int, int]
     return (r, g, b, 238)
 
 
+@dataclass(frozen=True)
+class _TitlePillLayout:
+    """Resolved geometry and wrapped text for the top title pill."""
+
+    lines: list[str]
+    line_widths: list[int]
+    line_heights: list[int]
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont
+    box: tuple[int, int, int, int]
+    pad_x: int
+    pad_y: int
+    line_gap: int
+    text_y0: int
+
+
+def _text_size(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> tuple[int, int]:
+    bb = draw.textbbox((0, 0), text, font=font)
+    return bb[2] - bb[0], bb[3] - bb[1]
+
+
+def _truncate_text_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+) -> str:
+    """Truncate ``text`` with a trailing ellipsis so its rendered width fits ``max_width``."""
+    if _text_size(draw, text, font)[0] <= max_width:
+        return text
+    ellipsis = "…"
+    if _text_size(draw, ellipsis, font)[0] > max_width:
+        return ""
+    lo, hi = 0, len(text)
+    best = ellipsis
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = text[:mid].rstrip() + ellipsis
+        if _text_size(draw, candidate, font)[0] <= max_width:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _wrap_title_lines(
+    draw: ImageDraw.ImageDraw,
+    title: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+    max_lines: int = 2,
+) -> list[str]:
+    """Wrap ``title`` onto at most ``max_lines`` lines, truncating overflow with ``…``."""
+    words = title.split()
+    if not words:
+        return [""]
+    if max_lines <= 1:
+        return [_truncate_text_to_width(draw, " ".join(words), font, max_width)]
+
+    lines: list[str] = []
+    idx = 0
+    while idx < len(words) and len(lines) < max_lines:
+        is_last = len(lines) == max_lines - 1
+        if is_last:
+            rem = " ".join(words[idx:])
+            lines.append(_truncate_text_to_width(draw, rem, font, max_width))
+            break
+
+        cur = words[idx]
+        if _text_size(draw, cur, font)[0] > max_width:
+            # Split an unbreakable overlong token cleanly across lines.
+            lo, hi = 1, len(cur)
+            fit = 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if _text_size(draw, cur[:mid], font)[0] <= max_width:
+                    fit = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            lines.append(cur[:fit])
+            rest = cur[fit:]
+            if rest:
+                words[idx] = rest
+            else:
+                idx += 1
+            continue
+
+        idx += 1
+        while idx < len(words):
+            cand = f"{cur} {words[idx]}"
+            if _text_size(draw, cand, font)[0] <= max_width:
+                cur = cand
+                idx += 1
+            else:
+                break
+        lines.append(cur)
+
+    return [ln for ln in lines if ln] or [""]
+
+
+def _layout_title_pill(
+    draw: ImageDraw.ImageDraw,
+    title: str,
+    w: int,
+    h: int,
+    *,
+    badge_box: tuple[int, int, int, int] | None = None,
+    right_hud_x0: int | None = None,
+) -> _TitlePillLayout:
+    """Compute a non-overlapping title pill layout constrained by badge and right-side HUD."""
+    margin = max(8, min(20, w // 40))
+    gap = max(10, min(16, w // 80))
+    base_font_size = max(22, h // 21)
+    min_font_size = max(12, min(base_font_size, h // 48))
+    base_pad_x, base_pad_y = 22, 10
+    ty = int(h * 0.035)
+
+    safe_left = (badge_box[2] + gap) if badge_box is not None else margin
+    full_safe_right = max(margin + 1, w - margin)
+    min_hud_span = max(160, int(w * 0.35))
+
+    safe_right = full_safe_right
+    if right_hud_x0 is not None:
+        hud_safe_right = right_hud_x0 - gap
+        if hud_safe_right - safe_left >= min_hud_span:
+            safe_right = min(safe_right, hud_safe_right)
+
+    # On very narrow frames with a wide badge, drop the title below the badge to prevent overlap.
+    if badge_box is not None and safe_right - safe_left < max(80, w // 4):
+        ty = badge_box[3] + gap + base_pad_y
+        safe_left = margin
+        safe_right = full_safe_right
+        if right_hud_x0 is not None:
+            hud_safe_right = right_hud_x0 - gap
+            if hud_safe_right - safe_left >= min_hud_span:
+                safe_right = min(safe_right, hud_safe_right)
+
+    avail_w = max(1, safe_right - safe_left)
+
+    def _measure_single(size: int) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, int, int, int, int]:
+        f = _load_font(size, bold=True)
+        tw_, th_ = _text_size(draw, title, f)
+        scale = size / base_font_size
+        px = max(10, round(base_pad_x * scale))
+        py = max(6, round(base_pad_y * scale))
+        return f, tw_, th_, px, py
+
+    font, tw, th, pad_x, pad_y = _measure_single(base_font_size)
+    lines: list[str]
+    line_widths: list[int]
+    line_heights: list[int]
+    line_gap = 0
+
+    if tw + 2 * pad_x <= avail_w:
+        lines = [title]
+        line_widths = [tw]
+        line_heights = [th]
+    else:
+        # Shrink font size (largest size that fits on a single line within avail_w).
+        best_single: tuple[
+            ImageFont.FreeTypeFont | ImageFont.ImageFont, int, int, int, int
+        ] | None = None
+        lo, hi = min_font_size, base_font_size - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = _measure_single(mid)
+            if cand[1] + 2 * cand[3] <= avail_w:
+                best_single = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        if best_single is not None:
+            font, tw, th, pad_x, pad_y = best_single
+            lines = [title]
+            line_widths = [tw]
+            line_heights = [th]
+        else:
+            font = _load_font(min_font_size, bold=True)
+            scale = min_font_size / base_font_size
+            pad_x = max(8, round(base_pad_x * scale))
+            pad_y = max(6, round(base_pad_y * scale))
+            if 2 * pad_x >= avail_w:
+                pad_x = max(2, avail_w // 6)
+            max_text_w = max(1, avail_w - 2 * pad_x)
+            lines = _wrap_title_lines(draw, title, font, max_text_w, max_lines=2)
+            sizes = [_text_size(draw, ln, font) for ln in lines]
+            line_widths = [sz[0] for sz in sizes]
+            line_heights = [sz[1] for sz in sizes]
+            tw = max(line_widths)
+            line_gap = max(4, min_font_size // 4) if len(lines) > 1 else 0
+            th = sum(line_heights) + line_gap * (len(lines) - 1)
+
+    if tw + 2 * pad_x > avail_w:
+        pad_x = max(0, (avail_w - tw) // 2)
+    pill_w = min(avail_w, tw + 2 * pad_x)
+    centered_x0 = (w - pill_w) // 2
+    max_x0 = max(safe_left, safe_right - pill_w)
+    pill_x0 = max(safe_left, min(centered_x0, max_x0))
+    pill_x1 = min(safe_right, pill_x0 + pill_w)
+    pill_y0 = ty - pad_y
+    pill_y1 = ty + th + pad_y
+
+    return _TitlePillLayout(
+        lines=lines,
+        line_widths=line_widths,
+        line_heights=line_heights,
+        font=font,
+        box=(pill_x0, pill_y0, pill_x1, pill_y1),
+        pad_x=pad_x,
+        pad_y=pad_y,
+        line_gap=line_gap,
+        text_y0=ty,
+    )
+
+
 def draw_video_overlay(
     frame: np.ndarray,
     title: str | None = None,
@@ -88,21 +310,70 @@ def draw_video_overlay(
     draw = ImageDraw.Draw(overlay)
     w, h = img.size
 
+    # Precompute badge and right-side HUD horizontal bounds so the title pill never overlaps them.
+    badge_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None
+    badge_pos: tuple[int, int] | None = None
+    badge_box: tuple[int, int, int, int] | None = None
+    if badge:
+        badge_font = _load_font(max(16, h // 32), bold=True)
+        bw, bh = _text_size(draw, badge, badge_font)
+        bx, by = 22, 22
+        badge_pos = (bx, by)
+        badge_box = (bx - 12, by - 8, bx + bw + 12, by + bh + 8)
+
+    lb_box_w = max(230, w // 5)
+    lb_x1 = w - 20
+    lb_x0 = lb_x1 - lb_box_w
+
+    hud_margin = max(8, min(20, w // 40))
+    hud_target_w = max(220, min(360, int(w * 0.28)))
+    hud_box_w = min(hud_target_w, max(48, w - 2 * hud_margin))
+    hud_x1 = w - hud_margin
+    hud_x0 = max(hud_margin, hud_x1 - hud_box_w)
+
+    right_hud_x0: int | None = None
+    if leaderboard:
+        right_hud_x0 = lb_x0
+    if torque_hud:
+        right_hud_x0 = hud_x0 if right_hud_x0 is None else min(right_hud_x0, hud_x0)
+
     title_bottom = 20
     if title:
-        title_font = _load_font(max(22, h // 21), bold=True)
-        bbox = draw.textbbox((0, 0), title, font=title_font)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        tx = (w - tw) // 2
-        ty = int(h * 0.035)
-        pad_x, pad_y = 22, 10
+        layout = _layout_title_pill(
+            draw,
+            title,
+            w,
+            h,
+            badge_box=badge_box,
+            right_hud_x0=right_hud_x0,
+        )
+        px0, py0, px1, py1 = layout.box
         draw.rounded_rectangle(
-            [tx - pad_x, ty - pad_y, tx + tw + pad_x, ty + th + pad_y],
+            [px0, py0, px1, py1],
             radius=14,
             fill=(10, 18, 34, 165),
         )
-        draw.text((tx, ty), title, font=title_font, fill=(248, 250, 255, 255))
-        title_bottom = ty + th + pad_y + 14
+        if len(layout.lines) == 1:
+            draw.text(
+                (px0 + layout.pad_x, layout.text_y0),
+                layout.lines[0],
+                font=layout.font,
+                fill=(248, 250, 255, 255),
+            )
+        else:
+            pill_w = px1 - px0
+            cur_y = layout.text_y0
+            for line, lw, lh in zip(
+                layout.lines, layout.line_widths, layout.line_heights, strict=True
+            ):
+                draw.text(
+                    (px0 + (pill_w - lw) // 2, cur_y),
+                    line,
+                    font=layout.font,
+                    fill=(248, 250, 255, 255),
+                )
+                cur_y += lh + layout.line_gap
+        title_bottom = py1 + 14
 
     if caption:
         lines = caption.split("\n")
@@ -136,17 +407,13 @@ def draw_video_overlay(
             draw.text(((w - lw) // 2, cur_y), text, font=font, fill=color)
             cur_y += lh + line_gap
 
-    if badge:
-        badge_font = _load_font(max(16, h // 32), bold=True)
-        bb = draw.textbbox((0, 0), badge, font=badge_font)
-        bw, bh = bb[2] - bb[0], bb[3] - bb[1]
-        bx, by = 22, 22
+    if badge and badge_box is not None and badge_pos is not None and badge_font is not None:
         draw.rounded_rectangle(
-            [bx - 12, by - 8, bx + bw + 12, by + bh + 8],
+            list(badge_box),
             radius=10,
             fill=(10, 18, 34, 170),
         )
-        draw.text((bx, by), badge, font=badge_font, fill=(255, 198, 92, 255))
+        draw.text(badge_pos, badge, font=badge_font, fill=(255, 198, 92, 255))
 
     right_hud_top = max(20, title_bottom)
     if leaderboard:
@@ -154,10 +421,9 @@ def draw_video_overlay(
         lb_bold = _load_font(max(15, h // 36), bold=True)
         rows = [("RACE STANDINGS", None)] + [(name, dist) for name, dist in leaderboard[:8]]
         row_h = max(20, h // 30)
-        box_w = max(230, w // 5)
         box_h = len(rows) * row_h + 20
-        x1 = w - 20
-        x0 = x1 - box_w
+        x1 = lb_x1
+        x0 = lb_x0
         y0 = right_hud_top
         y1 = y0 + box_h
         draw.rounded_rectangle([x0, y0, x1, y1], radius=12, fill=(10, 18, 34, 175))
@@ -183,18 +449,17 @@ def draw_video_overlay(
         pad = max(8, min(14, w // 70))
         row_h = max(16, min(26, h // 26))
         header_h = max(18, min(26, h // 26))
-        margin = max(8, min(20, w // 40))
+        margin = hud_margin
 
         # Fit as many joints as comfortably fit inside the frame.
         avail_h = max(row_h + header_h + 2 * pad, h - right_hud_top - margin)
         max_rows = max(1, (avail_h - header_h - 2 * pad) // row_h)
         visible = torque_hud[:max_rows]
 
-        target_w = max(220, min(360, int(w * 0.28)))
-        box_w = min(target_w, max(48, w - 2 * margin))
+        box_w = hud_box_w
         box_h = min(h - 2 * margin, header_h + len(visible) * row_h + 2 * pad)
-        x1 = w - margin
-        x0 = max(margin, x1 - box_w)
+        x1 = hud_x1
+        x0 = hud_x0
         y0 = min(right_hud_top, max(margin, h - box_h - margin))
         y1 = min(h - margin, y0 + box_h)
 

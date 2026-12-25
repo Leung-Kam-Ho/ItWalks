@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import replace
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import mujoco
 import numpy as np
 import pytest
 import yaml
 
+from itwalks.bench import benchmark_object
 from itwalks.env import ItWalksEnv
 from itwalks.ppo import PPOConfig
 from itwalks.registry import (
@@ -20,11 +23,14 @@ from itwalks.registry import (
 )
 from itwalks.rewards import RewardContext
 from itwalks.scene_builder import (
+    IMU_UPRIGHT_Z_THRESHOLD,
     build_race_model,
     build_single_object_model,
+    compute_imu_body_resting_z,
     compute_object_observation,
     describe_observation_layout,
     map_normalized_action,
+    warn_on_inverted_imu_body,
 )
 from itwalks.urdf_loader import scaffold_urdf_object
 
@@ -1005,3 +1011,88 @@ def test_phase_clock_hz_yaml_parsing_validation_and_env_obs(tmp_path: Path) -> N
         assert np.allclose(obs1[-4:], expected_override, atol=1e-6)
     finally:
         env_override.close()
+
+
+def test_inverted_or_tilted_imu_body_emits_warning(tmp_path: Path) -> None:
+    """Building an env or model with an inverted or strongly tilted imu_body emits a clear warning."""
+    # Built-in real_desk_lamp has upright h30_imu_1 and must not warn.
+    with warnings.catch_warnings(record=True) as built_in_warns:
+        warnings.simplefilter("always", UserWarning)
+        env_lamp = ItWalksEnv("real_desk_lamp")
+        env_lamp.close()
+    assert not [w for w in built_in_warns if "imu_body" in str(w.message)]
+
+    # Build a laptop variant with fixed child IMU links at 0°, 45°, 75°, and 180° roll.
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="imu_orient_laptop", objects_dir=tmp_path)
+    urdf_path = dest / "model.urdf"
+    tree = ET.parse(urdf_path)
+    root = tree.getroot()
+    for link_name, roll_rad in (
+        ("imu_upright", "0 0 0"),
+        ("imu_tilted_45", "0.7853981634 0 0"),
+        ("imu_tilted_75", "1.3089969390 0 0"),
+        ("imu_inverted", "3.1415926536 0 0"),
+    ):
+        link_el = ET.SubElement(root, "link", {"name": link_name})
+        inertial = ET.SubElement(link_el, "inertial")
+        ET.SubElement(inertial, "mass", {"value": "0.01"})
+        ET.SubElement(
+            inertial,
+            "inertia",
+            {"ixx": "1e-5", "iyy": "1e-5", "izz": "1e-5", "ixy": "0", "ixz": "0", "iyz": "0"},
+        )
+        joint_el = ET.SubElement(root, "joint", {"name": f"fix_{link_name}", "type": "fixed"})
+        ET.SubElement(joint_el, "origin", {"xyz": "0 0 0.02", "rpy": roll_rad})
+        ET.SubElement(joint_el, "parent", {"link": "base_link"})
+        ET.SubElement(joint_el, "child", {"link": link_name})
+    tree.write(urdf_path, encoding="utf-8", xml_declaration=True)
+
+    base_spec = get_object_spec("imu_orient_laptop", objects_dir=tmp_path)
+
+    # 1. Default (None), 0°, and 45° (rot[2,2] ≈ 0.707 >= 0.5) must NOT warn.
+    for ok_body, expected_z in (
+        (None, 1.0),
+        ("imu_upright", 1.0),
+        ("imu_tilted_45", float(np.cos(np.deg2rad(45.0)))),
+    ):
+        spec_ok = replace(base_spec, imu_body=ok_body)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UserWarning)
+            env_ok = ItWalksEnv(spec_ok)
+            try:
+                z_dot, _grav = compute_imu_body_resting_z(env_ok.model, env_ok.obj_slice)
+                assert z_dot == pytest.approx(expected_z, abs=1e-4)
+                assert z_dot >= IMU_UPRIGHT_Z_THRESHOLD
+                assert not warn_on_inverted_imu_body(env_ok.model, env_ok.obj_slice)
+            finally:
+                env_ok.close()
+        assert not [w for w in caught if "imu_body" in str(w.message)]
+
+    # 2. 180° inverted imu_body (rot[2,2] ≈ -1.0, gravity_local ≈ [0, 0, +1]) warns on
+    #    env build, model build, race build, and benchmark_object.
+    spec_inv = replace(base_spec, imu_body="imu_inverted")
+    with pytest.warns(UserWarning, match=r"imu_inverted.*inverted.*rot\[2, 2\]=-1\.000"):
+        env_inv = ItWalksEnv(spec_inv)
+    try:
+        z_dot, grav = compute_imu_body_resting_z(env_inv.model, env_inv.obj_slice)
+        assert z_dot == pytest.approx(-1.0, abs=1e-4)
+        assert np.allclose(grav, [0.0, 0.0, 1.0], atol=1e-4)
+    finally:
+        env_inv.close()
+
+    with pytest.warns(UserWarning, match=r"imu_inverted.*inverted"):
+        build_single_object_model(spec_inv)
+
+    spec_up = replace(base_spec, imu_body="imu_upright")
+    with pytest.warns(UserWarning, match=r"imu_inverted.*inverted"):
+        build_race_model([spec_up, spec_inv], lane_spacing=1.5)
+
+    with pytest.warns(UserWarning, match=r"imu_inverted.*inverted"):
+        benchmark_object(spec_inv, seeds=1, steps=2, random_policy=True)
+
+    # 3. 75° tilted imu_body (rot[2,2] ≈ 0.259 < 0.5) warns as strongly tilted.
+    spec_tilted = replace(base_spec, imu_body="imu_tilted_75")
+    with pytest.warns(UserWarning, match=r"imu_tilted_75.*strongly tilted"):
+        env_tilted = ItWalksEnv(spec_tilted)
+    env_tilted.close()
