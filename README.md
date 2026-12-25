@@ -355,6 +355,7 @@ Import any standard `.urdf` file into `objects/<name>/` with an auto-generated `
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `--name, -n TEXT` | *(required)* | Folder & object name to create under `objects/` |
+| `--joint-offset TEXT` | `None` | Repeatable `NAME=RAD` neutral pose offset baked into `<joint><origin rpy>` |
 
 ### Environment Variables
 
@@ -373,7 +374,7 @@ uv run itwalks import-urdf ./path/to/toaster.urdf --name toaster
 uv run itwalks train toaster
 ```
 
-`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: torso` or `lower_arm`) if the physical 6-axis IMU is mounted on a non-root link, per-object PPO defaults (`default_steps`, `default_envs`, `default_hidden_dim`), per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
+`import-urdf` copies your URDF and any referenced `<mesh filename="..."/>` assets into `objects/toaster/` (preserving relative layout) and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. Pass `--joint-offset NAME=RAD` (repeatable) to bake a non-zero neutral pose (such as a Z-stance from Fusion 360) directly into `<joint><origin rpy>` on import. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: torso` or `lower_arm`) if the physical 6-axis IMU is mounted on a non-root link, per-object PPO defaults (`default_steps`, `default_envs`, `default_hidden_dim`), per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
 
 ### URDF Design Tips (for 3D-Printed Hardware & Sim-to-Real)
 

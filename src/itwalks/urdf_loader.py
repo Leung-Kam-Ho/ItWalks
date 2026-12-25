@@ -6,7 +6,7 @@ import math
 import shutil
 import struct
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import mujoco
 import numpy as np
@@ -19,6 +19,7 @@ _BINARY_STL_DTYPE = np.dtype(
     [("normal", "<f4", (3,)), ("vertices", "<f4", (3, 3)), ("attr", "<u2")]
 )
 _ACTUATABLE_URDF_JOINT_TYPES = frozenset({"revolute", "continuous", "prismatic"})
+_ROTATIONAL_URDF_JOINT_TYPES = frozenset({"revolute", "continuous"})
 _INTERNAL_JOINT_TYPES = frozenset(
     {
         int(mujoco.mjtJoint.mjJNT_HINGE),
@@ -239,10 +240,227 @@ def _geom_bottom(model: mujoco.MjModel, data: mujoco.MjData, i: int) -> float:
     return z - np.abs(vertical) @ size  # box
 
 
-def _measure_urdf(path: Path) -> tuple[dict, dict[str, float]]:
+def parse_joint_offsets(entries: list[str] | None) -> dict[str, float]:
+    """Parse repeatable CLI `--joint-offset NAME=RAD` strings into a dict of offsets."""
+    offsets: dict[str, float] = {}
+    for entry in entries or []:
+        if "=" not in entry:
+            raise ValueError(f"Invalid --joint-offset {entry!r}; expected NAME=RAD.")
+        name, raw_val = entry.split("=", 1)
+        name = name.strip()
+        if not name:
+            raise ValueError(f"Invalid --joint-offset {entry!r}; joint name is empty.")
+        try:
+            value = float(raw_val.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid --joint-offset {entry!r}; value {raw_val!r} is not a float."
+            ) from exc
+        if not math.isfinite(value):
+            raise ValueError(
+                f"Invalid --joint-offset {entry!r}; value must be finite, got {value!r}."
+            )
+        offsets[name] = value
+    return offsets
+
+
+def _parse_urdf_vec3(
+    text: str | None,
+    default: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> tuple[float, float, float]:
+    if not text or not text.strip():
+        return default
+    parts = [float(v) for v in text.strip().split()]
+    if len(parts) != 3:
+        raise ValueError(f"Expected 3 whitespace-separated floats, got {text!r}")
+    return (parts[0], parts[1], parts[2])
+
+
+def _format_urdf_vec3(vec: tuple[float, float, float]) -> str:
+    formatted: list[str] = []
+    for val in vec:
+        clean = 0.0 if abs(val) < 1e-12 else float(val)
+        text = f"{clean:.10f}".rstrip("0").rstrip(".")
+        if text in {"", "-0"}:
+            text = "0"
+        formatted.append(text)
+    return " ".join(formatted)
+
+
+def _rpy_to_matrix(rpy: tuple[float, float, float]) -> np.ndarray:
+    """Convert URDF extrinsic XYZ (roll, pitch, yaw) radians to a 3x3 rotation matrix."""
+    roll, pitch, yaw = rpy
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ ry @ rx
+
+
+def _axis_angle_to_matrix(axis: tuple[float, float, float], angle_rad: float) -> np.ndarray:
+    """Convert an axis-angle rotation (radians) to a 3x3 rotation matrix via Rodrigues' formula."""
+    vec = np.asarray(axis, dtype=np.float64)
+    norm = float(np.linalg.norm(vec))
+    if norm <= 1e-12:
+        raise ValueError(f"Joint axis {axis!r} has zero length.")
+    if abs(angle_rad) <= 1e-15:
+        return np.eye(3, dtype=np.float64)
+    ux, uy, uz = vec / norm
+    c = math.cos(angle_rad)
+    s = math.sin(angle_rad)
+    one_c = 1.0 - c
+    k = np.array(
+        [
+            [0.0, -uz, uy],
+            [uz, 0.0, -ux],
+            [-uy, ux, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + s * k + one_c * (k @ k)
+
+
+def _matrix_to_rpy(rot: np.ndarray) -> tuple[float, float, float]:
+    """Extract URDF extrinsic XYZ (roll, pitch, yaw) radians from a 3x3 rotation matrix."""
+    sin_p = float(np.clip(-rot[2, 0], -1.0, 1.0))
+    pitch = math.asin(sin_p)
+    if abs(math.cos(pitch)) > 1e-9:
+        roll = math.atan2(float(rot[2, 1]), float(rot[2, 2]))
+        yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
+    else:
+        roll = 0.0
+        yaw = math.atan2(float(-rot[0, 1]), float(rot[1, 1]))
+    return (roll, pitch, yaw)
+
+
+def _apply_joint_offsets(urdf_text: str, joint_offsets: dict[str, float]) -> str:
+    """Bake neutral rotational joint offsets (rad) into `<joint><origin rpy>`."""
+    if not joint_offsets:
+        return urdf_text
+
+    root = ET.fromstring(urdf_text)
+    joint_elements: dict[str, ET.Element] = {}
+    for jnt in root.findall("joint"):
+        jname = jnt.attrib.get("name")
+        if jname:
+            joint_elements[jname] = jnt
+
+    for jname, raw_offset in joint_offsets.items():
+        offset = float(raw_offset)
+        if not math.isfinite(offset):
+            raise ValueError(f"Joint offset for {jname!r} must be finite, got {raw_offset!r}.")
+        jnt_el = joint_elements.get(jname)
+        if jnt_el is None:
+            raise ValueError(
+                f"Unknown joint {jname!r} in joint_offsets. "
+                f"Available joints: {sorted(joint_elements)}"
+            )
+        jtype = jnt_el.attrib.get("type", "fixed")
+        if jtype not in _ROTATIONAL_URDF_JOINT_TYPES:
+            raise ValueError(
+                f"Joint offset is only supported for revolute/continuous joints; "
+                f"{jname!r} has type {jtype!r}."
+            )
+
+        axis_el = jnt_el.find("axis")
+        axis = _parse_urdf_vec3(
+            axis_el.attrib.get("xyz") if axis_el is not None else None,
+            default=(1.0, 0.0, 0.0),
+        )
+        rot_offset = _axis_angle_to_matrix(axis, offset)
+
+        origin_el = jnt_el.find("origin")
+        if origin_el is None:
+            origin_el = ET.Element("origin", {"xyz": "0 0 0", "rpy": "0 0 0"})
+            jnt_el.insert(0, origin_el)
+
+        rpy = _parse_urdf_vec3(origin_el.attrib.get("rpy"))
+        rot_new = _rpy_to_matrix(rpy) @ rot_offset
+        origin_el.attrib["rpy"] = _format_urdf_vec3(_matrix_to_rpy(rot_new))
+
+    return ET.tostring(root, encoding="unicode", xml_declaration=True)
+
+
+def _validate_relative_asset_path(raw_path: str, source_dir: Path, label: str) -> Path:
+    """Validate that a URDF asset path is relative and cannot traverse outside source_dir."""
+    if "://" in raw_path:
+        raise ValueError(
+            f"Unsupported URI {label} {raw_path!r}: expected a relative path within {source_dir}."
+        )
+    normalized = raw_path.replace("\\", "/")
+    rel_path = Path(normalized)
+    if (
+        rel_path.is_absolute()
+        or PureWindowsPath(raw_path).is_absolute()
+        or ".." in rel_path.parts
+    ):
+        raise ValueError(
+            f"Refusing {label} {raw_path!r}: path must stay within {source_dir}."
+        )
+    return rel_path
+
+
+def _collect_urdf_mesh_assets(urdf_text: str, source_dir: Path) -> list[tuple[Path, Path]]:
+    """Collect deduplicated `(resolved_src_path, relative_dest_path)` pairs for URDF `<mesh>` assets."""
+    source_root = source_dir.resolve()
+    root = ET.fromstring(urdf_text)
+
+    meshdir_rel = Path()
+    strip_path = False
+    mj_el = root.find("mujoco")
+    if mj_el is not None:
+        compiler_el = mj_el.find("compiler")
+        if compiler_el is not None:
+            raw_meshdir = compiler_el.attrib.get("meshdir", "").strip()
+            if raw_meshdir:
+                meshdir_rel = _validate_relative_asset_path(
+                    raw_meshdir, source_root, label="compiler meshdir"
+                )
+                resolved_meshdir = (source_root / meshdir_rel).resolve()
+                if not resolved_meshdir.is_relative_to(source_root):
+                    raise ValueError(
+                        f"Refusing compiler meshdir {raw_meshdir!r}: "
+                        f"resolved path {resolved_meshdir} escapes {source_root}."
+                    )
+            strippath_attr = compiler_el.attrib.get("strippath")
+            if strippath_attr is not None:
+                strip_path = strippath_attr.strip().lower() == "true"
+            else:
+                strip_path = True
+
+    assets: dict[Path, Path] = {}
+    for mesh_el in root.findall(".//mesh"):
+        raw_filename = mesh_el.attrib.get("filename", "").strip()
+        if not raw_filename:
+            continue
+        mesh_rel = _validate_relative_asset_path(raw_filename, source_root, label="mesh path")
+        logical_rel = meshdir_rel / (Path(mesh_rel.name) if strip_path else mesh_rel)
+        if logical_rel in assets:
+            continue
+        src_mesh = (source_root / logical_rel).resolve()
+        if not src_mesh.is_relative_to(source_root):
+            raise ValueError(
+                f"Refusing mesh path {raw_filename!r}: "
+                f"resolved path {src_mesh} escapes {source_root}."
+            )
+        if not src_mesh.is_file():
+            raise FileNotFoundError(f"Referenced mesh file not found: {source_root / logical_rel}")
+        assets[logical_rel] = src_mesh
+
+    return [(src_mesh, logical_rel) for logical_rel, src_mesh in assets.items()]
+
+
+def _measure_urdf(path: Path, urdf_text: str | None = None) -> tuple[dict, dict[str, float]]:
     """Inspect the source next to its mesh assets before copying the URDF."""
     spec = ObjectSpec(
-        name=path.stem, display_name=path.stem, caption="", format="urdf", model_path=path
+        name=path.stem,
+        display_name=path.stem,
+        caption="",
+        format="urdf",
+        model_path=path,
+        model_xml=urdf_text,
     )
     model = load_object_mjspec(spec).compile()
     data = mujoco.MjData(model)
@@ -443,7 +661,7 @@ def load_object_mjspec(spec: ObjectSpec) -> mujoco.MjSpec:
     """Load an ObjectSpec (URDF or MJCF) into a MuJoCo MjSpec ready to attach to an arena."""
     if spec.model_xml is not None:
         raw_text = spec.model_xml
-        base_dir = None
+        base_dir = spec.model_path.parent if spec.model_path is not None else None
     elif spec.model_path is not None:
         raw_text = spec.model_path.read_text(encoding="utf-8")
         base_dir = spec.model_path.parent
@@ -469,19 +687,49 @@ def load_object_mjspec(spec: ObjectSpec) -> mujoco.MjSpec:
     return mj_spec
 
 
-def scaffold_urdf_object(urdf_path: Path, name: str, objects_dir: Path) -> Path:
+def scaffold_urdf_object(
+    urdf_path: Path,
+    name: str,
+    objects_dir: Path,
+    *,
+    joint_offsets: dict[str, float] | None = None,
+) -> Path:
     """Import any external URDF into objects/<name>/ with an auto-generated object.yaml."""
     urdf_path = urdf_path.expanduser().resolve()
     if not urdf_path.is_file():
         raise FileNotFoundError(f"URDF file not found: {urdf_path}")
 
-    measurements, joint_inertias = _measure_urdf(urdf_path)
+    source_dir = urdf_path.parent
+    raw_urdf_text = urdf_path.read_text(encoding="utf-8")
+    mesh_assets = _collect_urdf_mesh_assets(raw_urdf_text, source_dir)
+    urdf_text = (
+        _apply_joint_offsets(raw_urdf_text, joint_offsets)
+        if joint_offsets
+        else raw_urdf_text
+    )
+
+    measurements, joint_inertias = _measure_urdf(urdf_path, urdf_text=urdf_text)
     dest_dir = objects_dir / name
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_urdf = dest_dir / "model.urdf"
-    shutil.copy2(urdf_path, dest_urdf)
+    dest_dir_resolved = dest_dir.resolve()
 
-    urdf_text = dest_urdf.read_text(encoding="utf-8")
+    for src_mesh, rel_path in mesh_assets:
+        dest_mesh = dest_dir / rel_path
+        dest_mesh_resolved = dest_mesh.resolve()
+        if not dest_mesh_resolved.is_relative_to(dest_dir_resolved):
+            raise ValueError(
+                f"Refusing mesh destination {rel_path}: escapes {dest_dir_resolved}."
+            )
+        dest_mesh.parent.mkdir(parents=True, exist_ok=True)
+        if src_mesh != dest_mesh_resolved:
+            shutil.copy2(src_mesh, dest_mesh)
+
+    dest_urdf = dest_dir / "model.urdf"
+    if joint_offsets:
+        dest_urdf.write_text(urdf_text, encoding="utf-8")
+    elif urdf_path != dest_urdf.resolve():
+        shutil.copy2(urdf_path, dest_urdf)
+
     joints = _extract_urdf_joint_info(urdf_text)
 
     actuators = [{"joint": jname, **_actuator_defaults(info)} for jname, info in joints.items()]
