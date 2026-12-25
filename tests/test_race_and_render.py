@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 import yaml
+from PIL import Image, ImageDraw
 from typer.testing import CliRunner
 
 from itwalks.bench import benchmark_object
@@ -21,7 +22,13 @@ from itwalks.env import ItWalksEnv
 from itwalks.ppo import PPOConfig, train_ppo
 from itwalks.race import run_race
 from itwalks.registry import get_object_spec
-from itwalks.render import draw_video_overlay, evaluate_interactive, render_object_video
+from itwalks.render import (
+    _layout_title_pill,
+    _load_font,
+    draw_video_overlay,
+    evaluate_interactive,
+    render_object_video,
+)
 from itwalks.scene_builder import build_race_model, compute_object_observation
 from itwalks.servo import TorqueHudEntry
 from itwalks.urdf_loader import scaffold_urdf_object
@@ -405,3 +412,106 @@ def test_render_object_video_torque_hud_and_cli(
     )
     assert cli_res_custom.exit_code == 0, cli_res_custom.output
     assert len(captured) == 2
+
+
+def test_video_overlay_long_title_avoids_badge_and_hud_overlap() -> None:
+    """Long --title pills never collide with the top-left badge or top-right torque HUD."""
+    hud_entries = [
+        TorqueHudEntry(joint="lower_arm_hinge", torque=0.4, limit=2.0, saturated=False),
+        TorqueHudEntry(joint="upper_arm_hinge", torque=1.2, limit=2.0, saturated=False),
+        TorqueHudEntry(joint="shade_hinge", torque=1.9, limit=2.0, saturated=True),
+    ]
+
+    long_titles = [
+        "Real Desk Lamp (23-part 8mm CF + bulb CAD) — 1.0 Hz Stride Policy Benchmark",
+        (
+            "Extremely Long Benchmark Title Testing Automatic Font Shrinking, Multi-Line Wrapping, "
+            "And Ellipsis Truncation So It Never Collides With Top-Left Or Top-Right Overlays"
+        ),
+        "SuperLongSingleTokenTitleWithoutAnySpacesAtAll_" + "X" * 80,
+    ]
+
+    for w, h, badge in [
+        (1280, 720, "+1.62m"),
+        (640, 360, "+0.42m"),
+        (640, 360, "Office chair  +1.25m"),
+    ]:
+        frame = np.zeros((h, w, 3), dtype=np.uint8)
+        badge_only = draw_video_overlay(frame, badge=badge)
+        badge_mask = np.any(badge_only > 0, axis=-1)
+        assert badge_mask.any()
+
+        # Recompute exact badge & torque HUD geometry used by draw_video_overlay.
+        probe_img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        probe_draw = ImageDraw.Draw(probe_img)
+        badge_font = _load_font(max(16, h // 32), bold=True)
+        bb = probe_draw.textbbox((0, 0), badge, font=badge_font)
+        bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+        badge_box = (22 - 12, 22 - 8, 22 + bw + 12, 22 + bh + 8)
+
+        hud_margin = max(8, min(20, w // 40))
+        hud_target_w = max(220, min(360, int(w * 0.28)))
+        hud_box_w = min(hud_target_w, max(48, w - 2 * hud_margin))
+        hud_x0 = max(hud_margin, (w - hud_margin) - hud_box_w)
+
+        for title in long_titles:
+            # 1. Long title + badge: zero pixels of the title may bleed onto the badge.
+            with_title = draw_video_overlay(frame, title=title, badge=badge)
+            assert with_title.shape == frame.shape
+            assert np.array_equal(with_title[badge_mask], badge_only[badge_mask])
+            assert np.any(with_title[~badge_mask] > 0)
+
+            layout_no_hud = _layout_title_pill(probe_draw, title, w, h, badge_box=badge_box)
+            px0, py0, px1, py1 = layout_no_hud.box
+            assert px0 > badge_box[2] or py0 > badge_box[3]
+            assert px1 <= w and py1 > py0
+
+            # 2. Long title + badge + torque HUD: zero badge overlap and stays clear of HUD column.
+            with_all = draw_video_overlay(
+                frame,
+                title=title,
+                badge=badge,
+                torque_hud=hud_entries,
+                torque_hud_title="TORQUE (st3215-7v4 · 1.95 N·m)",
+            )
+            assert with_all.shape == frame.shape
+            assert np.array_equal(with_all[badge_mask], badge_only[badge_mask])
+
+            layout_hud = _layout_title_pill(
+                probe_draw, title, w, h, badge_box=badge_box, right_hud_x0=hud_x0
+            )
+            hx0, hy0, hx1, hy1 = layout_hud.box
+            assert hx0 > badge_box[2] or hy0 > badge_box[3]
+            # When the span between badge and HUD is wide enough (1280x720 and compact "+0.42m" on 640x360),
+            # the title pill stays strictly left of the torque HUD column too.
+            if (hud_x0 - max(10, min(16, w // 80))) - (badge_box[2] + max(10, min(16, w // 80))) >= max(
+                160, int(w * 0.35)
+            ):
+                assert hx1 < hud_x0
+                # No title pixels may appear inside the torque HUD column at title row heights.
+                assert not np.any(with_all[max(0, hy0) : hy1, hud_x0:] > 0)
+
+    # Short titles stay centered across the full frame when clear of both badge and HUD.
+    probe_img = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
+    probe_draw = ImageDraw.Draw(probe_img)
+    short_layout = _layout_title_pill(
+        probe_draw,
+        "Desk lamp",
+        1280,
+        720,
+        badge_box=(10, 14, 115, 52),
+        right_hud_x0=902,
+    )
+    assert abs((short_layout.box[0] + short_layout.box[2]) - 1280) <= 1
+
+    # Ultra-narrow/tiny frames with long titles, badges, and HUDs still render safely.
+    for tiny_w, tiny_h in ((320, 180), (64, 64)):
+        tiny = np.zeros((tiny_h, tiny_w, 3), dtype=np.uint8)
+        out = draw_video_overlay(
+            tiny,
+            title=long_titles[1],
+            badge="+1.25m",
+            torque_hud=hud_entries,
+        )
+        assert out.shape == tiny.shape
+        assert out.dtype == np.uint8

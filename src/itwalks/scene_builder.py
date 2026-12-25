@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import warnings
 from dataclasses import dataclass
 
 import mujoco
@@ -228,6 +230,67 @@ def _extract_object_slice(
     )
 
 
+IMU_UPRIGHT_Z_THRESHOLD = 0.5
+
+
+def compute_imu_body_resting_z(
+    model: mujoco.MjModel,
+    obj_slice: ObjectSlice,
+    data: mujoco.MjData | None = None,
+) -> tuple[float, np.ndarray]:
+    """Return resting ``(rot[2, 2], gravity_local)`` for ``obj_slice.imu_body_id``.
+
+    ``rot[2, 2]`` is the dot product between the IMU body's local ``+Z`` axis and
+    world ``+Z`` at rest (``+1.0`` = upright, ``0.0`` = 90° tilted, ``-1.0`` = inverted).
+    """
+    if data is None:
+        data = mujoco.MjData(model)
+        mujoco.mj_resetData(model, data)
+        mujoco.mj_forward(model, data)
+    rot_imu = data.xmat[obj_slice.imu_body_id].reshape(3, 3)
+    if np.allclose(rot_imu, 0.0):
+        mujoco.mj_kinematics(model, data)
+        rot_imu = data.xmat[obj_slice.imu_body_id].reshape(3, 3)
+    z_dot = float(rot_imu[2, 2])
+    gravity_local = rot_imu.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    return z_dot, gravity_local
+
+
+def warn_on_inverted_imu_body(
+    model: mujoco.MjModel,
+    obj_slice: ObjectSlice,
+    data: mujoco.MjData | None = None,
+    *,
+    min_z_dot: float = IMU_UPRIGHT_Z_THRESHOLD,
+    stacklevel: int = 2,
+) -> bool:
+    """Emit a ``UserWarning`` if ``imu_body`` is upside-down or strongly tilted at rest.
+
+    Checks ``rot[2, 2] < min_z_dot`` (default ``0.5``, i.e. >60° from world ``+Z``) for
+    the configured ``imu_body`` link. Returns ``True`` if a warning was emitted.
+    """
+    z_dot, gravity_local = compute_imu_body_resting_z(model, obj_slice, data=data)
+    if z_dot >= min_z_dot:
+        return False
+
+    body_label = obj_slice.spec.imu_body or "root_body"
+    tilt_deg = math.degrees(math.acos(float(np.clip(z_dot, -1.0, 1.0))))
+    orientation_desc = "inverted (upside-down)" if z_dot < -0.5 else "strongly tilted"
+    z_disp = 0.0 if abs(z_dot) < 5e-4 else z_dot
+    g_disp = [0.0 if abs(float(c)) < 5e-3 else float(c) for c in gravity_local]
+    grav_str = f"[{g_disp[0]:+.2f}, {g_disp[1]:+.2f}, {g_disp[2]:+.2f}]"
+    warnings.warn(
+        f"[ItWalks] imu_body '{body_label}' for object '{obj_slice.spec.name}' is "
+        f"{orientation_desc} at rest (rot[2, 2]={z_disp:+.3f}, {tilt_deg:.1f}° from world +Z; "
+        f"resting gravity_local={grav_str}, expected ~[0, 0, -1]). "
+        "Check the URDF joint/link <origin rpy=...> (e.g. a 180° Fusion 360 mate flip) "
+        "or select an upright imu_body link in object.yaml.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+    return True
+
+
 def build_single_object_model(spec: ObjectSpec) -> tuple[mujoco.MjModel, ObjectSlice]:
     """Compile a MuJoCo model containing one object in the standard ItWalks arena."""
     arena = mujoco.MjSpec.from_string(ARENA_XML)
@@ -239,6 +302,8 @@ def build_single_object_model(spec: ObjectSpec) -> tuple[mujoco.MjModel, ObjectS
 
     model = arena.compile()
     obj_slice = _extract_object_slice(model, spec, prefix=prefix, lane_y=0.0)
+    if obj_slice.imu_body_id != obj_slice.root_body_id:
+        warn_on_inverted_imu_body(model, obj_slice, stacklevel=3)
     return model, obj_slice
 
 
@@ -277,6 +342,13 @@ def build_race_model(
         _extract_object_slice(model, spec, prefix=prefix, lane_y=lane_y)
         for spec, prefix, lane_y in prefixes_and_lanes
     ]
+    if any(sl.imu_body_id != sl.root_body_id for sl in slices):
+        data = mujoco.MjData(model)
+        mujoco.mj_resetData(model, data)
+        mujoco.mj_forward(model, data)
+        for sl in slices:
+            if sl.imu_body_id != sl.root_body_id:
+                warn_on_inverted_imu_body(model, sl, data=data, stacklevel=3)
     return model, slices
 
 
