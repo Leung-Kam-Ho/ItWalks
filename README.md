@@ -175,13 +175,18 @@ Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-sty
 | `--eval-seeds INT` | `3` | Number of fixed seeds averaged for each deterministic evaluation (`min=1`) |
 | `--domain-randomization / --no-domain-randomization` | `--domain-randomization` | Apply `object.yaml`'s optional `domain_randomization` block during training (no-op if omitted; periodic `eval` stays nominal) |
 | `--resume` | `False` | Continue fine-tuning from the existing `best.pt` / `latest.pt` checkpoint instead of starting fresh |
+| `--reset-best` | `False` | Reset `best_metric` to `-inf` when using `--resume` so `best.pt` updates cleanly after `reward.py` edits |
+| `--init-from PATH` | `None` | Warm-start policy weights & `obs_rms` from any compatible `.pt` checkpoint (e.g. cross-object transfer; automatically resets `best_metric`) |
 
 **Training tips to push performance further:**
 - **Keep PPO updates frequent when scaling `--envs`**: `batch_size = envs × rollout_steps`. If you double `--envs` to `16`, pair it with `--rollout-steps 128` and increase `--steps` (e.g. `1000000`) so the policy gets plenty of gradient updates before LR annealing finishes.
-- **Continue training with `--resume`**:
+- **Continue training with `--resume`** (add `--reset-best` after changing `reward.py`, or use `--init-from` to warm-start across objects):
   ```bash
   uv run itwalks train laptop --steps 1000000 --envs 16 --rollout-steps 128 --resume
+  uv run itwalks train desk_lamp --steps 500000 --resume --reset-best
+  uv run itwalks train real_desk_lamp --init-from checkpoints/desk_lamp_st3215/best.pt
   ```
+  Checkpoints also persist actuator `ctrlrange` values and emit a clear warning during `train --resume` / `--init-from`, `eval`, `bench`, `render`, `race`, and `export` if `object.yaml`'s `ctrlrange` has drifted since training.
 - **Try multiple seeds & wider MLPs**: Different `--seed` values often discover completely different gaits, and `--hidden-dim 256` helps multi-joint objects (`office_chair`, `desk_lamp`, `random_blob_*`).
 
 ### `itwalks eval <object_name>`

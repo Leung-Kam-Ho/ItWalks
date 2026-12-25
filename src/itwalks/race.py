@@ -17,12 +17,15 @@ from itwalks.ppo import (
     load_policy,
     resolve_checkpoint_phase_clock_hz,
     select_policy_action,
+    warn_on_ctrlrange_drift,
 )
 from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
 from itwalks.render import draw_video_overlay
 from itwalks.scene_builder import (
     build_race_model,
     compute_object_observation,
+    extract_actuator_labels,
+    extract_ctrlrange,
     map_normalized_action,
     set_neutral_actuator_ctrl,
 )
@@ -61,10 +64,18 @@ def run_race(
     policies: list[tuple[ActorCritic | None, RunningMeanStd | None]] = []
     policy_obs_modes: list[ObsMode] = []
     policy_phase_clocks: list[tuple[float, float]] = []
-    for spec in specs:
+    for spec, obj_slice in zip(specs, slices, strict=True):
         ckpt = default_checkpoint_path(spec.name, checkpoint_dir)
         if ckpt.is_file():
             agent, rms, ckpt_meta = load_policy(ckpt, device="cpu")
+            warn_on_ctrlrange_drift(
+                ckpt_meta,
+                extract_ctrlrange(obj_slice),
+                object_name=spec.name,
+                checkpoint_path=ckpt,
+                actuator_labels=extract_actuator_labels(model, obj_slice),
+                stacklevel=2,
+            )
             policies.append((agent, rms))
             policy_obs_modes.append(
                 validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))

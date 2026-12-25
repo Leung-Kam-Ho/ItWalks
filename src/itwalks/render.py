@@ -8,6 +8,7 @@ import sys
 import sysconfig
 import time
 from pathlib import Path
+from typing import Any
 
 import imageio.v2 as imageio
 import numpy as np
@@ -19,8 +20,10 @@ from itwalks.ppo import (
     load_policy,
     resolve_checkpoint_phase_clock_hz,
     select_policy_action,
+    warn_on_ctrlrange_drift,
 )
 from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
+from itwalks.scene_builder import extract_actuator_labels, extract_ctrlrange
 from itwalks.servo import (
     TorqueHudEntry,
     resolve_joint_actuators,
@@ -285,6 +288,8 @@ def render_object_video(
 
     agent = None
     obs_rms = None
+    ckpt_meta: dict[str, Any] | None = None
+    ckpt_path: Path | None = None
     obs_mode: ObsMode = spec.obs_mode
     phase_clock_hz = spec.phase_clock_hz
     if not random_policy:
@@ -311,6 +316,15 @@ def render_object_video(
         phase_clock_hz=phase_clock_hz,
         domain_randomization=domain_randomization,
     )
+    if ckpt_meta is not None:
+        warn_on_ctrlrange_drift(
+            ckpt_meta,
+            extract_ctrlrange(env.obj_slice),
+            object_name=spec.name,
+            checkpoint_path=ckpt_path,
+            actuator_labels=extract_actuator_labels(env.model, env.obj_slice),
+            stacklevel=2,
+        )
     env.max_steps = max(env.max_steps, steps)
     obs, info = env.reset(seed=seed)
 
@@ -415,6 +429,8 @@ def evaluate_interactive(
     spec = get_object_spec(object_name)
     agent = None
     obs_rms = None
+    ckpt_meta: dict[str, Any] | None = None
+    ckpt_path: Path | None = None
     obs_mode: ObsMode = spec.obs_mode
     phase_clock_hz = spec.phase_clock_hz
     if not random_policy:
@@ -438,6 +454,15 @@ def evaluate_interactive(
         phase_clock_hz=phase_clock_hz,
         domain_randomization=domain_randomization,
     )
+    if ckpt_meta is not None:
+        warn_on_ctrlrange_drift(
+            ckpt_meta,
+            extract_ctrlrange(env.obj_slice),
+            object_name=spec.name,
+            checkpoint_path=ckpt_path,
+            actuator_labels=extract_actuator_labels(env.model, env.obj_slice),
+            stacklevel=2,
+        )
     obs, _ = env.reset(seed=seed)
 
     try:

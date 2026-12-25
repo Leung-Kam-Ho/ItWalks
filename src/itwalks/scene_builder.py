@@ -458,3 +458,28 @@ def map_normalized_action(obj_slice: ObjectSlice, action: np.ndarray) -> np.ndar
     """Map policy action in [-1, 1] into each actuator's [ctrl_low, ctrl_high] range."""
     clipped = np.clip(action, -1.0, 1.0)
     return 0.5 * (clipped + 1.0) * (obj_slice.ctrl_high - obj_slice.ctrl_low) + obj_slice.ctrl_low
+
+
+def extract_ctrlrange(obj_slice: ObjectSlice) -> list[list[float]]:
+    """Return each actuator's effective ``[ctrl_low, ctrl_high]`` pair as plain floats."""
+    return [
+        [float(lo), float(hi)]
+        for lo, hi in zip(obj_slice.ctrl_low, obj_slice.ctrl_high, strict=True)
+    ]
+
+
+def extract_actuator_labels(model: mujoco.MjModel, obj_slice: ObjectSlice) -> list[str]:
+    """Return human-readable joint/actuator labels aligned with ``obj_slice.actuator_ids``."""
+    prefix = obj_slice.prefix
+    labels: list[str] = []
+    for idx, aid in enumerate(obj_slice.actuator_ids):
+        aid_int = int(aid)
+        if int(model.actuator_trntype[aid_int]) == int(mujoco.mjtTrn.mjTRN_JOINT):
+            jid = int(model.actuator_trnid[aid_int, 0])
+            jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+            if jname:
+                labels.append(jname.removeprefix(prefix))
+                continue
+        aname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, aid_int)
+        labels.append(aname.removeprefix(prefix) if aname else f"act_{idx}")
+    return labels

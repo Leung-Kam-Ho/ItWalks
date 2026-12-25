@@ -111,6 +111,16 @@ def train_cmd(
     resume: bool = typer.Option(
         False, "--resume", help="Continue fine-tuning from existing best.pt/latest.pt checkpoint."
     ),
+    reset_best: bool = typer.Option(
+        False,
+        "--reset-best",
+        help="Reset best_metric to -inf when resuming (useful after editing reward.py).",
+    ),
+    init_from: Path | None = typer.Option(
+        None,
+        "--init-from",
+        help="Warm-start policy weights & obs_rms from any compatible .pt checkpoint (resets best_metric).",
+    ),
 ) -> None:
     """Train an object to walk using CleanRL-style PPO."""
     from itwalks.registry import get_object_spec
@@ -139,6 +149,8 @@ def train_cmd(
         eval_seeds=eval_seeds,
         domain_randomization=domain_randomization,
         resume=resume,
+        reset_best=reset_best,
+        init_from=str(init_from) if init_from is not None else None,
     )
     train_ppo(object_name, config=cfg)
 
