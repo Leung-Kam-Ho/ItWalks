@@ -27,7 +27,7 @@ from itwalks.step_export import (
     export_urdf_to_step,
     parse_joint_overrides,
 )
-from itwalks.urdf_loader import scaffold_urdf_object
+from itwalks.urdf_loader import parse_joint_offsets, scaffold_urdf_object
 
 app = typer.Typer(
     name="itwalks",
@@ -461,9 +461,24 @@ def export_step_cmd(
 def import_urdf_cmd(
     urdf_path: Path = typer.Argument(..., help="Path to an existing .urdf file."),
     name: str = typer.Option(..., "--name", "-n", help="Name for the new object folder in objects/."),
+    joint_offset: list[str] | None = typer.Option(
+        None,
+        "--joint-offset",
+        help="Bake a neutral pose offset (rad) into <joint><origin rpy> as NAME=RAD; repeatable.",
+    ),
 ) -> None:
     """Import any standard URDF file into objects/<name>/ with a ready-to-train object.yaml."""
-    dest = scaffold_urdf_object(urdf_path=urdf_path, name=name, objects_dir=get_objects_dir())
+    try:
+        offsets = parse_joint_offsets(joint_offset)
+        dest = scaffold_urdf_object(
+            urdf_path=urdf_path,
+            name=name,
+            objects_dir=get_objects_dir(),
+            joint_offsets=offsets or None,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     typer.echo(f"Imported URDF -> {dest}")
     typer.echo(f"Next: inspect {dest / 'object.yaml'} and run `itwalks train {name}`!")
 

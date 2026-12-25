@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import struct
 import subprocess
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,7 +14,9 @@ import mujoco
 import numpy as np
 import pytest
 import yaml
+from typer.testing import CliRunner
 
+from itwalks.cli import app as cli_app
 from itwalks.env import ItWalksEnv
 from itwalks.ppo import resolve_object_ppo_defaults
 from itwalks.registry import (
@@ -21,7 +25,7 @@ from itwalks.registry import (
     get_object_spec,
     list_objects,
 )
-from itwalks.urdf_loader import load_object_mjspec, scaffold_urdf_object
+from itwalks.urdf_loader import load_object_mjspec, parse_joint_offsets, scaffold_urdf_object
 
 
 def test_registry_discovers_builtin_objects() -> None:
@@ -333,10 +337,12 @@ def test_import_yaml_float_rounding_and_tiny_inertia_precision(tmp_path: Path) -
 @pytest.mark.parametrize("seed", [0, 7])
 def test_import_real_desk_lamp_stays_stable_at_full_actuation(tmp_path: Path, seed: int) -> None:
     source = Path("objects/real_desk_lamp/model.urdf").resolve()
-    scaffold_urdf_object(source, "imported", tmp_path)
+    dest = scaffold_urdf_object(source, "imported", tmp_path)
     spec = get_object_spec("imported", objects_dir=tmp_path)
-    # The importer copies the URDF only. Resolve the original relative mesh paths.
-    spec.model_path = source
+    # Referenced STL meshes must be copied into dest/meshes/ so ItWalksEnv runs standalone.
+    assert spec.model_path == dest / "model.urdf"
+    assert (dest / "meshes" / "base_link.stl").is_file()
+    assert (dest / "meshes" / "cone_shade_1.stl").is_file()
     env = ItWalksEnv(spec)
     try:
         env.reset(seed=seed)
@@ -345,6 +351,273 @@ def test_import_real_desk_lamp_stays_stable_at_full_actuation(tmp_path: Path, se
             assert not info.get("unstable", False)
     finally:
         env.close()
+
+
+def _write_tetra_binary_stl(path: Path, scale: float = 0.05) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tris = np.array(
+        [
+            [[0.0, 0.0, 0.0], [scale, 0.0, 0.0], [0.0, scale, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, scale]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, scale], [scale, 0.0, 0.0]],
+            [[scale, 0.0, 0.0], [0.0, 0.0, scale], [0.0, scale, 0.0]],
+        ],
+        dtype=np.float32,
+    )
+    dtype = np.dtype([("normal", "<f4", (3,)), ("vertices", "<f4", (3, 3)), ("attr", "<u2")])
+    records = np.zeros(len(tris), dtype=dtype)
+    records["vertices"] = tris
+    with path.open("wb") as f:
+        f.write(b"\x00" * 80)
+        f.write(struct.pack("<I", len(tris)))
+        f.write(records.tobytes())
+
+
+def test_import_urdf_copies_nested_mesh_assets_and_runs_standalone(tmp_path: Path) -> None:
+    """Imported STL-mesh URDF preserves nested layout and runs even after deleting the source."""
+    src_dir = tmp_path / "source_cad"
+    _write_tetra_binary_stl(src_dir / "meshes" / "body" / "base.stl", scale=0.08)
+    _write_tetra_binary_stl(src_dir / "assets" / "arm.stl", scale=0.05)
+    urdf_path = src_dir / "cad_bot.urdf"
+    urdf_path.write_text(
+        """<?xml version="1.0"?>
+<robot name="cad_bot">
+  <link name="base">
+    <inertial><mass value="0.5"/><inertia ixx="0.002" iyy="0.002" izz="0.002" ixy="0" ixz="0" iyz="0"/></inertial>
+    <visual><geometry><mesh filename="meshes/body/base.stl"/></geometry></visual>
+    <collision><geometry><mesh filename="meshes/body/base.stl"/></geometry></collision>
+  </link>
+  <link name="arm">
+    <inertial><mass value="0.1"/><inertia ixx="0.0005" iyy="0.0005" izz="0.0005" ixy="0" ixz="0" iyz="0"/></inertial>
+    <visual><geometry><mesh filename="./assets/arm.stl"/></geometry></visual>
+    <collision><geometry><mesh filename="assets/arm.stl"/></geometry></collision>
+  </link>
+  <joint name="shoulder" type="revolute">
+    <parent link="base"/><child link="arm"/>
+    <origin xyz="0.06 0 0.02"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="2.0" velocity="5.0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+
+    objects_dir = tmp_path / "objects"
+    dest = scaffold_urdf_object(urdf_path, name="cad_bot", objects_dir=objects_dir)
+    assert (dest / "meshes" / "body" / "base.stl").is_file()
+    assert (dest / "assets" / "arm.stl").is_file()
+
+    # Delete source completely so the imported object must rely exclusively on copied assets.
+    shutil.rmtree(src_dir)
+
+    spec = get_object_spec("cad_bot", objects_dir=objects_dir)
+    env = ItWalksEnv(spec)
+    try:
+        obs, _ = env.reset(seed=0)
+        assert np.all(np.isfinite(obs))
+        for _ in range(10):
+            obs, reward, _, _, info = env.step(np.array([0.3], dtype=np.float32))
+            assert not info.get("unstable", False)
+            assert np.all(np.isfinite(obs)) and np.isfinite(reward)
+    finally:
+        env.close()
+
+
+def test_import_urdf_rejects_mesh_path_traversal_and_missing_meshes(tmp_path: Path) -> None:
+    """Mesh paths escaping the source directory or missing on disk fail cleanly before scaffolding."""
+    outside_stl = tmp_path / "outside.stl"
+    _write_tetra_binary_stl(outside_stl)
+
+    src_dir = tmp_path / "src_robot"
+    (src_dir / "meshes").mkdir(parents=True)
+    symlink_escape = src_dir / "meshes" / "escape.stl"
+    symlink_escape.symlink_to(outside_stl)
+
+    objects_dir = tmp_path / "objects"
+
+    def _make_urdf(mesh_filename: str, extra_head: str = "") -> Path:
+        p = src_dir / "bad.urdf"
+        p.write_text(
+            f"""<?xml version="1.0"?>
+<robot name="bad">
+  {extra_head}
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <visual><geometry><mesh filename="{mesh_filename}"/></geometry></visual>
+  </link>
+</robot>""",
+            encoding="utf-8",
+        )
+        return p
+
+    traversal_cases = [
+        ("../outside.stl", ""),
+        ("meshes/../../outside.stl", ""),
+        (outside_stl.as_posix(), ""),
+        ("meshes/escape.stl", ""),
+        ("package://my_pkg/meshes/base.stl", ""),
+        ("outside.stl", '<mujoco><compiler meshdir=".."/></mujoco>'),
+    ]
+    for idx, (bad_mesh, extra_head) in enumerate(traversal_cases):
+        name = f"bad_{idx}"
+        with pytest.raises(ValueError, match="Refusing|Unsupported URI"):
+            scaffold_urdf_object(_make_urdf(bad_mesh, extra_head), name=name, objects_dir=objects_dir)
+        assert not (objects_dir / name).exists()
+
+    with pytest.raises(FileNotFoundError, match="Referenced mesh file not found"):
+        scaffold_urdf_object(
+            _make_urdf("meshes/does_not_exist.stl"), name="missing_mesh", objects_dir=objects_dir
+        )
+    assert not (objects_dir / "missing_mesh").exists()
+
+
+def test_import_urdf_joint_offsets_bake_neutral_pose_and_match_kinematics(tmp_path: Path) -> None:
+    """joint_offsets bake neutral poses into <joint><origin rpy> with exact 3D kinematics and spawn_z."""
+    src_urdf = tmp_path / "arm2.urdf"
+    src_urdf.write_text(
+        """<?xml version="1.0"?>
+<robot name="arm2">
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>
+  </link>
+  <link name="link1">
+    <inertial><mass value="0.3"/><inertia ixx="0.002" iyy="0.002" izz="0.002" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><origin xyz="0.15 0 0"/><geometry><box size="0.3 0.04 0.04"/></geometry></collision>
+  </link>
+  <link name="link2">
+    <inertial><mass value="0.2"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><origin xyz="0.1 0 0"/><geometry><box size="0.2 0.04 0.04"/></geometry></collision>
+  </link>
+  <link name="cap">
+    <inertial><mass value="0.05"/><inertia ixx="1e-4" iyy="1e-4" izz="1e-4" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><sphere radius="0.02"/></geometry></collision>
+  </link>
+  <joint name="hinge_y" type="revolute">
+    <parent link="base"/><child link="link1"/>
+    <origin xyz="0.05 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0" upper="2.0" effort="5.0" velocity="5.0"/>
+  </joint>
+  <joint name="hinge_tilted" type="revolute">
+    <parent link="link1"/><child link="link2"/>
+    <origin xyz="0.3 0 0" rpy="0.4 -0.3 0.7"/>
+    <axis xyz="1 2 -1"/>
+    <limit lower="-2.0" upper="2.0" effort="5.0" velocity="5.0"/>
+  </joint>
+  <joint name="weld_cap" type="fixed">
+    <parent link="link2"/><child link="cap"/>
+    <origin xyz="0.2 0 0"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+
+    offsets = {"hinge_y": math.pi / 2, "hinge_tilted": -0.65}
+    dest_plain = scaffold_urdf_object(src_urdf, name="arm2_plain", objects_dir=tmp_path)
+    dest_baked = scaffold_urdf_object(
+        src_urdf, name="arm2_baked", objects_dir=tmp_path, joint_offsets=offsets
+    )
+
+    plain_spec = get_object_spec("arm2_plain", objects_dir=tmp_path)
+    baked_spec = get_object_spec("arm2_baked", objects_dir=tmp_path)
+
+    # Rotating link1 downward by +pi/2 around Y drops the arm below base -> larger spawn_z.
+    assert baked_spec.spawn_z > plain_spec.spawn_z + 0.15
+
+    # Verify exact forward kinematics match at q=0 and at non-zero delta displacements.
+    plain_model = load_object_mjspec(plain_spec).compile()
+    baked_model = load_object_mjspec(baked_spec).compile()
+    plain_data = mujoco.MjData(plain_model)
+    baked_data = mujoco.MjData(baked_model)
+
+    for delta in ((0.0, 0.0), (0.3, -0.45)):
+        plain_data.qpos[:] = [offsets["hinge_y"] + delta[0], offsets["hinge_tilted"] + delta[1]]
+        baked_data.qpos[:] = [delta[0], delta[1]]
+        mujoco.mj_forward(plain_model, plain_data)
+        mujoco.mj_forward(baked_model, baked_data)
+        for body_name in ("link1", "link2", "cap"):
+            bid_p = mujoco.mj_name2id(plain_model, mujoco.mjtObj.mjOBJ_BODY, body_name)
+            bid_b = mujoco.mj_name2id(baked_model, mujoco.mjtObj.mjOBJ_BODY, body_name)
+            assert baked_data.xpos[bid_b] == pytest.approx(plain_data.xpos[bid_p], abs=1e-6)
+            assert baked_data.xmat[bid_b] == pytest.approx(plain_data.xmat[bid_p], abs=1e-6)
+
+    # Original URDF without offsets is copied verbatim; invalid offset inputs raise ValueError.
+    assert (dest_plain / "model.urdf").read_text(encoding="utf-8") == src_urdf.read_text(
+        encoding="utf-8"
+    )
+    assert (dest_baked / "model.urdf").is_file()
+
+    with pytest.raises(ValueError, match="Unknown joint"):
+        scaffold_urdf_object(
+            src_urdf, name="bad_unknown", objects_dir=tmp_path, joint_offsets={"nope": 0.2}
+        )
+    with pytest.raises(ValueError, match="revolute/continuous"):
+        scaffold_urdf_object(
+            src_urdf, name="bad_fixed", objects_dir=tmp_path, joint_offsets={"weld_cap": 0.2}
+        )
+    with pytest.raises(ValueError, match="must be finite"):
+        scaffold_urdf_object(
+            src_urdf, name="bad_nan", objects_dir=tmp_path, joint_offsets={"hinge_y": float("nan")}
+        )
+
+    assert parse_joint_offsets(["a=0.5", "b=-1.25"]) == {"a": 0.5, "b": -1.25}
+    for bad_entry in ("missing_equals", "=0.5", "a=not_a_float", "a=nan", "a=inf"):
+        with pytest.raises(ValueError, match="--joint-offset"):
+            parse_joint_offsets([bad_entry])
+
+
+def test_cli_import_urdf_copies_meshes_and_applies_joint_offsets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`itwalks import-urdf` copies STL meshes and supports repeatable --joint-offset flags."""
+    objects_dir = tmp_path / "objects"
+    monkeypatch.setenv("ITWALKS_OBJECTS_DIR", str(objects_dir))
+
+    source = Path("objects/real_desk_lamp/model.urdf").resolve()
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        [
+            "import-urdf",
+            str(source),
+            "--name",
+            "cli_lamp",
+            "--joint-offset",
+            "lower_arm_hinge=0.20",
+            "--joint-offset",
+            "upper_arm_hinge=-0.30",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    dest = objects_dir / "cli_lamp"
+    assert (dest / "model.urdf").is_file()
+    assert (dest / "meshes" / "base_link.stl").is_file()
+
+    # lower_arm_hinge had rpy="0 0 -0.20" and Z axis -> +0.20 offset zeroes its yaw.
+    root = ET.fromstring((dest / "model.urdf").read_text(encoding="utf-8"))
+    lower_joint = next(j for j in root.findall("joint") if j.attrib.get("name") == "lower_arm_hinge")
+    origin_el = lower_joint.find("origin")
+    assert origin_el is not None
+    rpy = [float(v) for v in origin_el.attrib["rpy"].split()]
+    assert rpy == pytest.approx([0.0, 0.0, 0.0], abs=1e-6)
+
+    spec = get_object_spec("cli_lamp", objects_dir=objects_dir)
+    env = ItWalksEnv(spec)
+    try:
+        obs, _ = env.reset(seed=0)
+        assert np.all(np.isfinite(obs))
+    finally:
+        env.close()
+
+    bad_res = runner.invoke(
+        cli_app,
+        ["import-urdf", str(source), "--name", "cli_bad", "--joint-offset", "not_valid"],
+    )
+    assert bad_res.exit_code == 1
+    assert "Invalid --joint-offset" in bad_res.output
 
 
 def test_urdf_continuous_joint_without_limits_compiles(tmp_path: Path) -> None:
