@@ -19,9 +19,10 @@ from itwalks.ppo import (
     load_policy,
     resolve_checkpoint_phase_clock_hz,
     select_policy_action,
+    warn_on_ctrlrange_drift,
 )
 from itwalks.registry import ObjectSpec, ObsMode, get_object_spec, validate_obs_mode
-from itwalks.scene_builder import ObjectSlice
+from itwalks.scene_builder import ObjectSlice, extract_actuator_labels, extract_ctrlrange
 from itwalks.servo import (
     DEFAULT_CONTINUOUS_RATIO,
     SERVO_PRESETS,
@@ -283,6 +284,8 @@ def benchmark_object(
 
     agent = None
     obs_rms = None
+    ckpt_meta: dict[str, Any] | None = None
+    ckpt_path: Path | None = None
     obs_mode: ObsMode = spec.obs_mode
     phase_clock_hz = spec.phase_clock_hz
     resolved_ckpt: str | None = None
@@ -313,6 +316,15 @@ def benchmark_object(
         phase_clock_hz=phase_clock_hz,
         domain_randomization=domain_randomization,
     )
+    if ckpt_meta is not None:
+        warn_on_ctrlrange_drift(
+            ckpt_meta,
+            extract_ctrlrange(env.obj_slice),
+            object_name=spec.name,
+            checkpoint_path=ckpt_path,
+            actuator_labels=extract_actuator_labels(env.model, env.obj_slice),
+            stacklevel=2,
+        )
     env.max_steps = eval_steps
 
     # Telemetry accumulators across all valid steps & seeds.

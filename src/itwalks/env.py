@@ -23,6 +23,8 @@ from itwalks.scene_builder import (
     build_single_object_model,
     compute_object_observation,
     describe_observation_layout,
+    extract_actuator_labels,
+    extract_ctrlrange,
     map_normalized_action,
     set_neutral_actuator_ctrl,
 )
@@ -460,6 +462,14 @@ class ItWalksEnv(gym.Env):
         self._camera.lookat[:] = 0.85 * self._camera.lookat + 0.15 * target
         self._renderer.update_scene(self.data, camera=self._camera)
         return self._renderer.render()
+
+    def get_ctrlrange(self) -> list[list[float]]:
+        """Return effective ``[[ctrl_low, ctrl_high], ...]`` ranges for this object's actuators."""
+        return extract_ctrlrange(self.obj_slice)
+
+    def get_actuator_labels(self) -> list[str]:
+        """Return human-readable joint/actuator labels aligned with ``get_ctrlrange()``."""
+        return extract_actuator_labels(self.model, self.obj_slice)
 
     def close(self) -> None:
         if self._renderer is not None:

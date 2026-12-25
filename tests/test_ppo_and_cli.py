@@ -594,3 +594,468 @@ def test_domain_randomization_enabled_in_train_but_disabled_in_eval_render_bench
     assert runner.invoke(cli_app, ["render", "dr_bot", "--random"]).exit_code == 0
     assert runner.invoke(cli_app, ["render", "dr_bot", "--random", "--domain-randomization"]).exit_code == 0
     assert captured_render == [False, True]
+
+
+def test_resume_reset_best_overwrites_stale_best_metric(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--reset-best resets best_metric to -inf on --resume so best.pt updates after reward.py edits."""
+    import itwalks.ppo as ppo_mod
+
+    # 1. Seed a deterministic checkpoint with a high mean_return (100.0).
+    ckpt_dir = tmp_path / "ckpts"
+    monkeypatch.setattr(
+        ppo_mod,
+        "evaluate_policy_deterministic",
+        lambda *_a, **_kw: DeterministicEvalResult(100.0, 1.2, (100.0,), (1.2,)),
+    )
+    best_path = train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=32,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=1,
+            checkpoint_dir=str(ckpt_dir),
+            eval_interval=1,
+            eval_seeds=2,
+        ),
+    )
+    _, _, initial_meta = load_policy(best_path)
+    assert initial_meta["mean_return"] == pytest.approx(100.0)
+
+    # 2. Simulate an edited reward.py with a lower numeric ceiling (5.0).
+    #    Without reset_best, best.pt stays stuck at 100.0 while latest.pt updates to 5.0.
+    eval_calls = 0
+
+    def lower_ceiling_eval(*_a, **_kw) -> DeterministicEvalResult:
+        nonlocal eval_calls
+        eval_calls += 1
+        return DeterministicEvalResult(5.0, 0.8, (5.0,), (0.8,))
+
+    monkeypatch.setattr(ppo_mod, "evaluate_policy_deterministic", lower_ceiling_eval)
+    train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=32,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=2,
+            checkpoint_dir=str(ckpt_dir),
+            eval_interval=1,
+            eval_seeds=2,
+            resume=True,
+        ),
+    )
+    assert eval_calls == 1
+    _, _, stale_best_meta = load_policy(best_path)
+    _, _, latest_meta = load_policy(ckpt_dir / "laptop" / "latest.pt")
+    assert stale_best_meta["mean_return"] == pytest.approx(100.0)
+    assert latest_meta["mean_return"] == pytest.approx(5.0)
+
+    # 3. With reset_best=True (even with changed eval_seeds=3), no baseline eval runs and
+    #    best.pt is overwritten with the new 5.0 reward scale.
+    eval_calls = 0
+    train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=32,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=3,
+            checkpoint_dir=str(ckpt_dir),
+            eval_interval=1,
+            eval_seeds=3,
+            resume=True,
+            reset_best=True,
+        ),
+    )
+    assert eval_calls == 1
+    _, _, refreshed_meta = load_policy(best_path)
+    assert refreshed_meta["mean_return"] == pytest.approx(5.0)
+    assert refreshed_meta["mean_distance"] == pytest.approx(0.8)
+    assert refreshed_meta["config"]["reset_best"] is True
+
+    # 4. With eval_interval=0 and reset_best=True, best.pt still refreshes even on a short run
+    #    where no episode completes.
+    train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=16,
+            num_envs=1,
+            num_steps=16,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=4,
+            checkpoint_dir=str(ckpt_dir),
+            eval_interval=0,
+            resume=True,
+            reset_best=True,
+        ),
+    )
+    _, _, no_eval_meta = load_policy(best_path)
+    assert no_eval_meta["eval_deterministic"] is False
+    assert no_eval_meta["global_step"] == 16
+
+
+def test_init_from_cross_object_warm_start_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--init-from warm-starts weights & obs_rms across objects, resets best_metric, and validates compatibility."""
+    import warnings
+
+    import itwalks.ppo as ppo_mod
+
+    objects_dir = tmp_path / "objects"
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    proto_dest = scaffold_urdf_object(laptop_urdf, name="proto_bot", objects_dir=objects_dir)
+    cad_dest = scaffold_urdf_object(laptop_urdf, name="cad_bot", objects_dir=objects_dir)
+
+    # Give cad_bot a different imu_body, phase_clock_hz, and ctrlrange (like desk_lamp_st3215 -> real_desk_lamp).
+    cad_cfg_path = cad_dest / "object.yaml"
+    cad_cfg = yaml.safe_load(cad_cfg_path.read_text(encoding="utf-8"))
+    cad_cfg["imu_body"] = "screen_link"
+    cad_cfg["phase_clock_hz"] = [1.0, 2.0]
+    cad_cfg["actuators"][0]["ctrlrange"] = [-0.2, 1.4]
+    cad_cfg_path.write_text(yaml.safe_dump(cad_cfg, sort_keys=False), encoding="utf-8")
+
+    # Give proto_bot an explicit ctrlrange and default phase_clock_hz.
+    proto_cfg_path = proto_dest / "object.yaml"
+    proto_cfg = yaml.safe_load(proto_cfg_path.read_text(encoding="utf-8"))
+    proto_cfg["actuators"][0]["ctrlrange"] = [-0.1, 2.0]
+    proto_cfg_path.write_text(yaml.safe_dump(proto_cfg, sort_keys=False), encoding="utf-8")
+
+    monkeypatch.setenv("ITWALKS_OBJECTS_DIR", str(objects_dir))
+
+    # 1. Train source checkpoint on proto_bot with hidden_dim=24.
+    ckpt_dir = tmp_path / "ckpts"
+    monkeypatch.setattr(
+        ppo_mod,
+        "evaluate_policy_deterministic",
+        lambda *_a, **_kw: DeterministicEvalResult(50.0, 0.9, (50.0,), (0.9,)),
+    )
+    proto_ckpt = train_ppo(
+        "proto_bot",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=24,
+            seed=10,
+            checkpoint_dir=str(ckpt_dir),
+            eval_interval=1,
+            eval_seeds=1,
+        ),
+    )
+    _, proto_rms, proto_meta_before = load_policy(proto_ckpt)
+    assert proto_meta_before["ctrlrange"] == [[-0.1, 2.0]]
+
+    # Pre-seed an older high-score best.pt for cad_bot to confirm --init-from resets best_metric.
+    monkeypatch.setattr(
+        ppo_mod,
+        "evaluate_policy_deterministic",
+        lambda *_a, **_kw: DeterministicEvalResult(999.0, 5.0, (999.0,), (5.0,)),
+    )
+    train_ppo(
+        "cad_bot",
+        config=PPOConfig(
+            total_timesteps=32,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=11,
+            checkpoint_dir=str(ckpt_dir),
+            eval_interval=1,
+            eval_seeds=1,
+        ),
+    )
+
+    # 2. Warm-start cad_bot from proto_bot's checkpoint:
+    #    - emits warnings for imu_body, phase_clock_hz, and ctrlrange differences
+    #    - adopts hidden_dim=24 and continues obs_rms statistics from proto_bot
+    #    - resets best_metric automatically (overwrites 999.0 with 7.5)
+    monkeypatch.setattr(
+        ppo_mod,
+        "evaluate_policy_deterministic",
+        lambda *_a, **_kw: DeterministicEvalResult(7.5, 0.4, (7.5,), (0.4,)),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cad_best = train_ppo(
+            "cad_bot",
+            config=PPOConfig(
+                total_timesteps=32,
+                num_envs=1,
+                num_steps=32,
+                num_minibatches=2,
+                update_epochs=1,
+                hidden_dim=64,
+                seed=12,
+                checkpoint_dir=str(ckpt_dir),
+                eval_interval=1,
+                eval_seeds=1,
+                init_from=str(proto_ckpt),
+            ),
+        )
+
+    warn_messages = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+    assert any("imu_body" in m for m in warn_messages)
+    assert any("phase_clock_hz" in m for m in warn_messages)
+    assert any("ctrlrange" in m and "lid_hinge" in m for m in warn_messages)
+
+    _, cad_rms, cad_meta = load_policy(cad_best)
+    assert cad_meta["object_name"] == "cad_bot"
+    assert cad_meta["imu_body"] == "screen_link"
+    assert cad_meta["hidden_dim"] == 24
+    assert cad_meta["ctrlrange"] == [[-0.2, 1.4]]
+    assert cad_meta["mean_return"] == pytest.approx(7.5)
+    assert cad_rms.count > proto_rms.count
+
+    # Source checkpoint must remain untouched.
+    _, _, proto_meta_after = load_policy(proto_ckpt)
+    assert proto_meta_after["object_name"] == "proto_bot"
+    assert proto_meta_after["mean_return"] == pytest.approx(50.0)
+
+    # 3. Validation errors:
+    #    - combining resume and init_from
+    with pytest.raises(ValueError, match="Cannot combine --resume and --init-from"):
+        train_ppo(
+            "cad_bot",
+            config=PPOConfig(
+                total_timesteps=32,
+                num_envs=1,
+                num_steps=32,
+                checkpoint_dir=str(ckpt_dir),
+                resume=True,
+                init_from=str(proto_ckpt),
+            ),
+        )
+
+    #    - missing checkpoint path
+    with pytest.raises(FileNotFoundError, match="Cannot warm-start"):
+        train_ppo(
+            "cad_bot",
+            config=PPOConfig(
+                total_timesteps=32,
+                num_envs=1,
+                num_steps=32,
+                checkpoint_dir=str(ckpt_dir),
+                init_from=str(tmp_path / "does_not_exist.pt"),
+            ),
+        )
+
+    #    - mismatched obs_mode
+    with pytest.raises(ValueError, match="obs_mode"):
+        train_ppo(
+            "cad_bot",
+            config=PPOConfig(
+                total_timesteps=32,
+                num_envs=1,
+                num_steps=32,
+                checkpoint_dir=str(ckpt_dir),
+                obs_mode="full",
+                init_from=str(proto_ckpt),
+            ),
+        )
+
+    #    - mismatched obs_dim / act_dim (3-joint desk_lamp vs 1-joint proto_bot)
+    monkeypatch.delenv("ITWALKS_OBJECTS_DIR", raising=False)
+    with pytest.raises(ValueError, match="obs_dim"):
+        train_ppo(
+            "desk_lamp",
+            config=PPOConfig(
+                total_timesteps=32,
+                num_envs=1,
+                num_steps=32,
+                checkpoint_dir=str(ckpt_dir),
+                init_from=str(proto_ckpt),
+            ),
+        )
+
+
+def test_ctrlrange_persisted_and_warns_on_drift_across_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoints persist ctrlrange and emit a clear warning on drift across train/eval/bench/render/race/export."""
+    import shutil
+    import sys
+    import types
+    import warnings
+    from contextlib import nullcontext
+
+    import mujoco
+
+    import itwalks.render as render_mod
+    from itwalks.bench import benchmark_object
+    from itwalks.export import export_policy
+    from itwalks.race import run_race
+    from itwalks.render import evaluate_interactive, render_object_video
+
+    objects_dir = tmp_path / "objects"
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="drift_bot", objects_dir=objects_dir)
+    cfg_path = dest / "object.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["actuators"][0]["ctrlrange"] = [-0.1, 2.0]
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    monkeypatch.setenv("ITWALKS_OBJECTS_DIR", str(objects_dir))
+
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_path = train_ppo(
+        "drift_bot",
+        config=PPOConfig(
+            total_timesteps=64,
+            num_envs=1,
+            num_steps=32,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=21,
+            checkpoint_dir=str(ckpt_dir),
+            eval_interval=0,
+        ),
+    )
+    _, _, meta = load_policy(ckpt_path)
+    assert meta["ctrlrange"] == [[-0.1, 2.0]]
+
+    # Preserve an immutable copy of the checkpoint + a legacy copy without ctrlrange.
+    frozen_ckpt = tmp_path / "frozen_best.pt"
+    shutil.copy2(ckpt_path, frozen_ckpt)
+    legacy_ckpt = tmp_path / "legacy_best.pt"
+    legacy_state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    legacy_state.pop("ctrlrange", None)
+    torch.save(legacy_state, legacy_ckpt)
+
+    # Mock mujoco.viewer for headless evaluate_interactive checks.
+    monkeypatch.setattr(render_mod, "_ensure_mjpython_on_macos", lambda: None)
+
+    class _DummyViewer:
+        def __init__(self) -> None:
+            self.cam = types.SimpleNamespace(
+                distance=0.0, azimuth=0.0, elevation=0.0, lookat=np.zeros(3)
+            )
+
+        def is_running(self) -> bool:
+            return False
+
+        def sync(self) -> None:
+            pass
+
+    dummy_viewer_mod = types.ModuleType("mujoco.viewer")
+    dummy_viewer_mod.launch_passive = lambda *_a, **_kw: nullcontext(_DummyViewer())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mujoco.viewer", dummy_viewer_mod)
+    monkeypatch.setattr(mujoco, "viewer", dummy_viewer_mod, raising=False)
+
+    # 1. Matching ctrlrange emits NO ctrlrange drift warnings anywhere.
+    with warnings.catch_warnings(record=True) as clean_warnings:
+        warnings.simplefilter("always")
+        benchmark_object("drift_bot", seeds=1, steps=2, checkpoint_path=frozen_ckpt)
+        render_object_video(
+            "drift_bot",
+            output_path=tmp_path / "clean.mp4",
+            checkpoint_path=frozen_ckpt,
+            steps=2,
+            width=64,
+            height=64,
+            show_overlay=False,
+        )
+        evaluate_interactive("drift_bot", checkpoint_path=frozen_ckpt, steps=2)
+        export_policy("drift_bot", output_dir=tmp_path / "export_clean", checkpoint_path=frozen_ckpt)
+        run_race(["drift_bot"], output_path=None, checkpoint_dir=ckpt_dir, steps=2)
+    assert not [w for w in clean_warnings if "ctrlrange" in str(w.message)]
+
+    # 2. Edit object.yaml ctrlrange -> every consumer warns clearly with the joint name & bounds.
+    raw_cfg["actuators"][0]["ctrlrange"] = [-0.5, 1.25]
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+    with pytest.warns(UserWarning, match=r"ctrlrange.*lid_hinge"):
+        benchmark_object("drift_bot", seeds=1, steps=2, checkpoint_path=frozen_ckpt)
+
+    with pytest.warns(UserWarning, match=r"ctrlrange.*lid_hinge"):
+        render_object_video(
+            "drift_bot",
+            output_path=tmp_path / "drifted.mp4",
+            checkpoint_path=frozen_ckpt,
+            steps=2,
+            width=64,
+            height=64,
+            show_overlay=False,
+        )
+
+    with pytest.warns(UserWarning, match=r"ctrlrange.*lid_hinge"):
+        evaluate_interactive("drift_bot", checkpoint_path=frozen_ckpt, steps=2)
+
+    with pytest.warns(UserWarning, match=r"ctrlrange.*lid_hinge"):
+        export_policy("drift_bot", output_dir=tmp_path / "export_drifted", checkpoint_path=frozen_ckpt)
+
+    with pytest.warns(UserWarning, match=r"ctrlrange.*lid_hinge"):
+        run_race(["drift_bot"], output_path=None, checkpoint_dir=ckpt_dir, steps=2)
+
+    with pytest.warns(UserWarning, match=r"ctrlrange.*lid_hinge"):
+        train_ppo(
+            "drift_bot",
+            config=PPOConfig(
+                total_timesteps=32,
+                num_envs=1,
+                num_steps=32,
+                num_minibatches=2,
+                update_epochs=1,
+                hidden_dim=16,
+                seed=22,
+                checkpoint_dir=str(ckpt_dir),
+                eval_interval=0,
+                resume=True,
+                reset_best=True,
+            ),
+        )
+
+    # 3. Legacy checkpoints without a ctrlrange key emit NO warning.
+    with warnings.catch_warnings(record=True) as legacy_warnings:
+        warnings.simplefilter("always")
+        benchmark_object("drift_bot", seeds=1, steps=2, checkpoint_path=legacy_ckpt)
+        export_policy("drift_bot", output_dir=tmp_path / "export_legacy", checkpoint_path=legacy_ckpt)
+    assert not [w for w in legacy_warnings if "ctrlrange" in str(w.message)]
+
+
+def test_cli_train_reset_best_and_init_from_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI wires --reset-best and --init-from into PPOConfig cleanly."""
+    import itwalks.cli as cli_mod
+
+    captured: list[PPOConfig] = []
+
+    def fake_train_ppo(_object_name: str, config: PPOConfig | None = None) -> Path:
+        assert config is not None
+        captured.append(config)
+        return tmp_path / "best.pt"
+
+    monkeypatch.setattr(cli_mod, "train_ppo", fake_train_ppo)
+    runner = CliRunner()
+
+    res = runner.invoke(cli_app, ["train", "laptop", "--resume", "--reset-best"])
+    assert res.exit_code == 0, res.output
+    assert captured[-1].resume is True
+    assert captured[-1].reset_best is True
+    assert captured[-1].init_from is None
+
+    ckpt = tmp_path / "proto.pt"
+    res = runner.invoke(cli_app, ["train", "laptop", "--init-from", str(ckpt)])
+    assert res.exit_code == 0, res.output
+    assert captured[-1].resume is False
+    assert captured[-1].reset_best is False
+    assert captured[-1].init_from == str(ckpt)

@@ -16,6 +16,7 @@ from itwalks.ppo import (
     default_checkpoint_path,
     load_policy,
     resolve_checkpoint_phase_clock_hz,
+    warn_on_ctrlrange_drift,
 )
 from itwalks.registry import (
     DEFAULT_PHASE_CLOCK_HZ,
@@ -24,7 +25,12 @@ from itwalks.registry import (
     validate_obs_mode,
     validate_phase_clock_hz,
 )
-from itwalks.scene_builder import build_single_object_model, describe_observation_layout
+from itwalks.scene_builder import (
+    build_single_object_model,
+    describe_observation_layout,
+    extract_actuator_labels,
+    extract_ctrlrange,
+)
 
 _OBS_CLIP = 10.0
 _JOINT_VEL_CLIP = 20.0
@@ -884,6 +890,14 @@ def export_policy(
     phase_clock_hz = resolve_checkpoint_phase_clock_hz(ckpt_meta)
 
     model, obj_slice = build_single_object_model(spec)
+    warn_on_ctrlrange_drift(
+        ckpt_meta,
+        extract_ctrlrange(obj_slice),
+        object_name=spec.name,
+        checkpoint_path=ckpt_path,
+        actuator_labels=extract_actuator_labels(model, obj_slice),
+        stacklevel=2,
+    )
     prefix = obj_slice.prefix
 
     qpos_adr_to_name = {

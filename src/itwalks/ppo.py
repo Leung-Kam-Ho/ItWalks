@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import math
 import time
+import warnings
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -27,6 +29,7 @@ from itwalks.registry import (
     validate_obs_mode,
     validate_phase_clock_hz,
 )
+from itwalks.scene_builder import build_single_object_model, extract_ctrlrange
 
 # ---------------------------------------------------------------------------
 # Online Observation & Reward Normalization (stored cleanly in checkpoints)
@@ -173,6 +176,8 @@ class PPOConfig:
     eval_seeds: int = 3
     domain_randomization: bool = True
     resume: bool = False
+    reset_best: bool = False
+    init_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -296,6 +301,87 @@ def resolve_checkpoint_phase_clock_hz(ckpt_meta: dict[str, Any]) -> tuple[float,
     return validate_phase_clock_hz(raw)
 
 
+def normalize_ctrlrange(raw: Sequence[Sequence[float]]) -> list[list[float]]:
+    """Normalize an actuator ``ctrlrange`` sequence to ``[[low, high], ...]`` plain floats."""
+    pairs: list[list[float]] = []
+    for entry in raw:
+        if len(entry) != 2:
+            raise ValueError(
+                f"Each ctrlrange entry must contain 2 numbers [low, high], got {entry!r}."
+            )
+        pairs.append([float(entry[0]), float(entry[1])])
+    return pairs
+
+
+def resolve_object_ctrlrange(spec: ObjectSpec) -> list[list[float]]:
+    """Compile ``spec`` once to extract its effective actuator ``[[low, high], ...]`` ranges."""
+    _, obj_slice = build_single_object_model(spec)
+    return extract_ctrlrange(obj_slice)
+
+
+def warn_on_ctrlrange_drift(
+    ckpt_meta: dict[str, Any],
+    current_ctrlrange: Sequence[Sequence[float]],
+    *,
+    object_name: str,
+    checkpoint_path: str | Path | None = None,
+    actuator_labels: Sequence[str] | None = None,
+    tol: float = 1e-6,
+    stacklevel: int = 2,
+) -> bool:
+    """Emit a ``UserWarning`` when loaded object ``ctrlrange`` differs from checkpoint metadata.
+
+    Legacy checkpoints without a ``ctrlrange`` key are silently accepted without warning.
+    Returns ``True`` if drift was detected and a warning was emitted, else ``False``.
+    """
+    raw_ckpt = ckpt_meta.get("ctrlrange")
+    if raw_ckpt is None:
+        return False
+
+    ckpt_ranges = normalize_ctrlrange(raw_ckpt)
+    curr_ranges = normalize_ctrlrange(current_ctrlrange)
+    ckpt_label = f" (checkpoint '{checkpoint_path}')" if checkpoint_path is not None else ""
+
+    if len(ckpt_ranges) != len(curr_ranges):
+        warnings.warn(
+            f"[ItWalks] ctrlrange drift for '{object_name}'{ckpt_label}: "
+            f"checkpoint has {len(ckpt_ranges)} actuator range(s), but current object has "
+            f"{len(curr_ranges)}.",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+        return True
+
+    diffs: list[str] = []
+    for idx, (c_pair, cur_pair) in enumerate(zip(ckpt_ranges, curr_ranges, strict=True)):
+        if not (
+            math.isclose(c_pair[0], cur_pair[0], rel_tol=tol, abs_tol=tol)
+            and math.isclose(c_pair[1], cur_pair[1], rel_tol=tol, abs_tol=tol)
+        ):
+            label = (
+                actuator_labels[idx]
+                if actuator_labels is not None and idx < len(actuator_labels)
+                else f"act[{idx}]"
+            )
+            diffs.append(
+                f"{label}: checkpoint [{c_pair[0]:g}, {c_pair[1]:g}] != "
+                f"current [{cur_pair[0]:g}, {cur_pair[1]:g}]"
+            )
+
+    if not diffs:
+        return False
+
+    details = "; ".join(diffs)
+    warnings.warn(
+        f"[ItWalks] ctrlrange drift detected for '{object_name}'{ckpt_label}: {details}. "
+        "Policy outputs in [-1, 1] will be rescaled to the current object.yaml ctrlrange; "
+        "retrain or fine-tune if this change was unintentional.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+    return True
+
+
 def save_checkpoint(
     path: Path,
     agent: ActorCritic,
@@ -308,9 +394,15 @@ def save_checkpoint(
     obs_mode: ObsMode = "imu",
     eval_deterministic: bool = False,
     phase_clock_hz: tuple[float, float] | None = None,
+    ctrlrange: Sequence[Sequence[float]] | None = None,
 ) -> None:
     resolved_phase_clock_hz = validate_phase_clock_hz(
         spec.phase_clock_hz if phase_clock_hz is None else phase_clock_hz
+    )
+    resolved_ctrlrange = (
+        normalize_ctrlrange(ctrlrange)
+        if ctrlrange is not None
+        else resolve_object_ctrlrange(spec)
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
@@ -319,6 +411,7 @@ def save_checkpoint(
             "obs_mode": obs_mode,
             "imu_body": spec.imu_body,
             "phase_clock_hz": resolved_phase_clock_hz,
+            "ctrlrange": resolved_ctrlrange,
             "obs_dim": int(obs_rms.mean.shape[0]),
             "act_dim": int(agent.actor_logstd.shape[1]),
             "hidden_dim": config.hidden_dim,
@@ -431,6 +524,11 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
         raise ValueError(f"eval_interval must be >= 0, got {cfg.eval_interval}.")
     if cfg.eval_seeds < 1:
         raise ValueError(f"eval_seeds must be >= 1, got {cfg.eval_seeds}.")
+    if cfg.resume and cfg.init_from is not None:
+        raise ValueError(
+            "Cannot combine --resume and --init-from; use --resume to continue the same "
+            "object's checkpoint or --init-from to warm-start from an explicit checkpoint."
+        )
 
     # Seed everything for reproducibility.
     np.random.seed(cfg.seed)
@@ -441,59 +539,100 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     best_path = save_dir / "best.pt"
     latest_path = save_dir / "latest.pt"
 
-    resumed_from: Path | None = None
+    is_resume = bool(cfg.resume)
+    is_init_from = cfg.init_from is not None
+    loaded_from: Path | None = None
     best_metric = -float("inf")
     needs_resume_baseline_eval = False
     loaded_agent: ActorCritic | None = None
     loaded_obs_rms: RunningMeanStd | None = None
+    loaded_ckpt_meta: dict[str, Any] | None = None
 
-    if cfg.resume:
-        ckpt_path = default_checkpoint_path(spec.name, cfg.checkpoint_dir)
-        if not ckpt_path.is_file():
-            raise FileNotFoundError(
-                f"Cannot resume: no checkpoint found at {ckpt_path}. "
-                f"Run without --resume first."
-            )
+    if is_resume or is_init_from:
+        if is_resume:
+            ckpt_path = default_checkpoint_path(spec.name, cfg.checkpoint_dir)
+            if not ckpt_path.is_file():
+                raise FileNotFoundError(
+                    f"Cannot resume: no checkpoint found at {ckpt_path}. "
+                    f"Run without --resume first."
+                )
+        else:
+            assert cfg.init_from is not None
+            ckpt_path = Path(cfg.init_from)
+            if not ckpt_path.is_file():
+                raise FileNotFoundError(
+                    f"Cannot warm-start: no checkpoint found at {ckpt_path}."
+                )
+
         loaded_agent, loaded_obs_rms, ckpt_meta = load_policy(ckpt_path, device=str(device))
+        loaded_ckpt_meta = ckpt_meta
         ckpt_obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
+        action_verb = "resume" if is_resume else "warm-start"
+
         if cfg.obs_mode is not None:
             resolved_obs_mode = validate_obs_mode(cfg.obs_mode)
             if resolved_obs_mode != ckpt_obs_mode:
                 raise ValueError(
-                    f"Cannot resume from {ckpt_path}: checkpoint obs_mode='{ckpt_obs_mode}' "
+                    f"Cannot {action_verb} from {ckpt_path}: checkpoint obs_mode='{ckpt_obs_mode}' "
                     f"does not match requested obs_mode='{resolved_obs_mode}'."
                 )
-        else:
+        elif is_resume:
             resolved_obs_mode = ckpt_obs_mode
+        else:
+            resolved_obs_mode = validate_obs_mode(spec.obs_mode)
+            if resolved_obs_mode != ckpt_obs_mode:
+                raise ValueError(
+                    f"Cannot warm-start from {ckpt_path}: checkpoint obs_mode='{ckpt_obs_mode}' "
+                    f"does not match object spec obs_mode='{resolved_obs_mode}'. "
+                    f"Pass --obs-mode {ckpt_obs_mode} to override."
+                )
+
         if "imu_body" in ckpt_meta:
             ckpt_imu_body = ckpt_meta.get("imu_body")
             if ckpt_imu_body != spec.imu_body:
-                raise ValueError(
-                    f"Cannot resume from {ckpt_path}: checkpoint imu_body={ckpt_imu_body!r} "
-                    f"does not match object spec imu_body={spec.imu_body!r}. "
-                    "Run without --resume to train fresh."
+                if is_resume:
+                    raise ValueError(
+                        f"Cannot resume from {ckpt_path}: checkpoint imu_body={ckpt_imu_body!r} "
+                        f"does not match object spec imu_body={spec.imu_body!r}. "
+                        "Run without --resume to train fresh."
+                    )
+                warnings.warn(
+                    f"[ItWalks] Warm-starting '{spec.name}' from '{ckpt_path}' with different "
+                    f"imu_body: checkpoint={ckpt_imu_body!r} vs target={spec.imu_body!r}.",
+                    UserWarning,
+                    stacklevel=2,
                 )
+
         ckpt_phase_clock_hz = resolve_checkpoint_phase_clock_hz(ckpt_meta)
         if not all(
             math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
             for a, b in zip(ckpt_phase_clock_hz, spec.phase_clock_hz, strict=True)
         ):
-            raise ValueError(
-                f"Cannot resume from {ckpt_path}: checkpoint phase_clock_hz={ckpt_phase_clock_hz!r} "
-                f"does not match object spec phase_clock_hz={spec.phase_clock_hz!r}. "
-                "Run without --resume to train fresh."
+            if is_resume:
+                raise ValueError(
+                    f"Cannot resume from {ckpt_path}: checkpoint phase_clock_hz={ckpt_phase_clock_hz!r} "
+                    f"does not match object spec phase_clock_hz={spec.phase_clock_hz!r}. "
+                    "Run without --resume to train fresh."
+                )
+            warnings.warn(
+                f"[ItWalks] Warm-starting '{spec.name}' from '{ckpt_path}' with different "
+                f"phase_clock_hz: checkpoint={ckpt_phase_clock_hz!r} vs target={spec.phase_clock_hz!r}.",
+                UserWarning,
+                stacklevel=2,
             )
+
         cfg.hidden_dim = int(ckpt_meta.get("hidden_dim", cfg.hidden_dim))
-        metric_key = "mean_return" if cfg.checkpoint_metric == "return" else "mean_distance"
-        ckpt_eval_seeds = ckpt_meta.get("config", {}).get("eval_seeds")
-        if cfg.eval_interval > 0 and (
-            not bool(ckpt_meta.get("eval_deterministic", False))
-            or ckpt_eval_seeds != cfg.eval_seeds
-        ):
-            needs_resume_baseline_eval = True
-        else:
-            best_metric = float(ckpt_meta.get(metric_key, -float("inf")))
-        resumed_from = ckpt_path
+        if is_resume and not cfg.reset_best:
+            metric_key = "mean_return" if cfg.checkpoint_metric == "return" else "mean_distance"
+            ckpt_eval_seeds = ckpt_meta.get("config", {}).get("eval_seeds")
+            if cfg.eval_interval > 0 and (
+                not bool(ckpt_meta.get("eval_deterministic", False))
+                or ckpt_eval_seeds != cfg.eval_seeds
+            ):
+                needs_resume_baseline_eval = True
+            else:
+                best_metric = float(ckpt_meta.get(metric_key, -float("inf")))
+        loaded_from = ckpt_path
     else:
         resolved_obs_mode = validate_obs_mode(
             cfg.obs_mode if cfg.obs_mode is not None else spec.obs_mode
@@ -530,11 +669,20 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     num_iterations = max(1, cfg.total_timesteps // batch_size)
 
     if loaded_agent is not None and loaded_obs_rms is not None:
-        if int(loaded_obs_rms.mean.shape[0]) != obs_dim:
+        action_verb = "resume" if is_resume else "warm-start"
+        ckpt_obs_dim = int(loaded_obs_rms.mean.shape[0])
+        ckpt_act_dim = int(loaded_agent.actor_logstd.shape[1])
+        if ckpt_obs_dim != obs_dim:
             envs.close()
             raise ValueError(
-                f"Cannot resume from {resumed_from}: checkpoint obs_dim={int(loaded_obs_rms.mean.shape[0])} "
-                f"does not match environment obs_dim={obs_dim}. Run without --resume to train fresh."
+                f"Cannot {action_verb} from {loaded_from}: checkpoint obs_dim={ckpt_obs_dim} "
+                f"does not match environment obs_dim={obs_dim}."
+            )
+        if ckpt_act_dim != act_dim:
+            envs.close()
+            raise ValueError(
+                f"Cannot {action_verb} from {loaded_from}: checkpoint act_dim={ckpt_act_dim} "
+                f"does not match environment act_dim={act_dim}."
             )
         agent = loaded_agent
         obs_rms = loaded_obs_rms
@@ -542,6 +690,18 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     else:
         agent = ActorCritic(obs_dim, act_dim, hidden_dim=cfg.hidden_dim).to(device)
         obs_rms = RunningMeanStd(shape=(obs_dim,))
+
+    resolved_ctrlrange = normalize_ctrlrange(envs.call("get_ctrlrange")[0])
+    actuator_labels = list(envs.call("get_actuator_labels")[0])
+    if loaded_ckpt_meta is not None:
+        warn_on_ctrlrange_drift(
+            loaded_ckpt_meta,
+            resolved_ctrlrange,
+            object_name=spec.name,
+            checkpoint_path=loaded_from,
+            actuator_labels=actuator_labels,
+            stacklevel=2,
+        )
 
     optimizer = torch.optim.Adam(agent.parameters(), lr=cfg.learning_rate, eps=1e-5)
     ret_rms = RunningMeanStd(shape=())
@@ -561,7 +721,13 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     recent_returns: list[float] = []
     recent_distances: list[float] = []
 
-    resume_note = f", resumed={resumed_from}" if resumed_from is not None else ""
+    if is_resume and loaded_from is not None:
+        reset_note = " (reset_best)" if cfg.reset_best else ""
+        resume_note = f", resumed={loaded_from}{reset_note}"
+    elif is_init_from and loaded_from is not None:
+        resume_note = f", init_from={loaded_from}"
+    else:
+        resume_note = ""
     dr_active = bool(
         cfg.domain_randomization
         and spec.domain_randomization is not None
@@ -590,6 +756,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
 
     eval_env: ItWalksEnv | None = None
     last_eval_res: DeterministicEvalResult | None = None
+    best_saved = False
 
     try:
         if cfg.eval_interval > 0:
@@ -615,7 +782,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
         for iteration in range(1, num_iterations + 1):
             progress = (
                 1.0
-                if cfg.resume
+                if loaded_from is not None
                 else (iteration - 1.0) / max(1, num_iterations - 1)
             )
             envs.call("set_train_progress", progress)
@@ -799,7 +966,9 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                             obs_mode=resolved_obs_mode,
                             eval_deterministic=True,
                             phase_clock_hz=resolved_phase_clock_hz,
+                            ctrlrange=resolved_ctrlrange,
                         )
+                        best_saved = True
             else:
                 current_metric = mean_ret if cfg.checkpoint_metric == "return" else mean_dist
                 has_metric = (
@@ -821,7 +990,9 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                         obs_mode=resolved_obs_mode,
                         eval_deterministic=False,
                         phase_clock_hz=resolved_phase_clock_hz,
+                        ctrlrange=resolved_ctrlrange,
                     )
+                    best_saved = True
 
             if (
                 ran_eval
@@ -869,8 +1040,9 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
             obs_mode=resolved_obs_mode,
             eval_deterministic=final_eval_deterministic,
             phase_clock_hz=resolved_phase_clock_hz,
+            ctrlrange=resolved_ctrlrange,
         )
-        if not best_path.is_file():
+        if not best_path.is_file() or ((cfg.reset_best or is_init_from) and not best_saved):
             save_checkpoint(
                 best_path,
                 agent,
@@ -883,6 +1055,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 obs_mode=resolved_obs_mode,
                 eval_deterministic=final_eval_deterministic,
                 phase_clock_hz=resolved_phase_clock_hz,
+                ctrlrange=resolved_ctrlrange,
             )
     finally:
         if eval_env is not None:
