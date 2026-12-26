@@ -23,9 +23,10 @@ We love weird non-walking objects! Adding a new object to `objects/` takes just 
    - `actuators`: Keep `forcerange` physically plausible for the object's mass so PPO discovers real emergent locomotion instead of launching into orbit!
    - `caption`: A short, funny one-liner describing how it moves.
 
-4. **Test training & run the test suite**:
+4. **Test training, verify trained policy clearances, & run the test suite**:
    ```bash
    uv run itwalks train my_object --steps 100000 --envs 8
+   uv run itwalks check-collision my_object   # auto-loads checkpoints/my_object/best.pt
    uv run pytest -v
    uv run ruff check src tests
    ```

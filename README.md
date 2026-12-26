@@ -383,13 +383,13 @@ uv run itwalks inspect-urdf ./path/to/export.urdf --infill 0.25 --json
 | `--json` | `False` | Emit machine-readable JSON instead of the formatted audit report |
 
 ### `itwalks check-collision <target>`
-Audit real non-convex STL (and primitive) geometry for exact triangle–triangle self-collisions and minimum surface-to-surface clearances (mm). Automatically groups links welded by `fixed` joints into rigid sub-assemblies so mated parts within a rigid link aren't flagged, replays a trained policy rollout (or `--random` / `--no-rollout` static `q = 0`) plus optional `--check-limits` extreme joint corners, reports the closest non-mating part clearances, and exits non-zero if any real intersection (or `--min-clearance` violation) occurs.
+Audit real non-convex STL (and primitive) geometry for exact triangle–triangle self-collisions and minimum surface-to-surface clearances (mm). Automatically groups links welded by `fixed` joints into rigid sub-assemblies so mated parts within a rigid link aren't flagged. By default, it auto-loads `checkpoints/<object>/best.pt` (falling back to `latest.pt`) and replays a deterministic policy rollout; pass `--checkpoint` for another file, `--random` for sinusoidal motion, or `--no-rollout` (optionally with `--check-limits` extreme joint corners) before training. Reports the closest non-mating part clearances and exits non-zero if any real intersection (or `--min-clearance` violation) occurs.
 
 ```bash
-# Audit exact STL self-collisions & closest clearances across a trained policy rollout
+# Default: auto-loads checkpoints/real_desk_lamp/best.pt (or latest.pt) and audits its rollout
 uv run itwalks check-collision real_desk_lamp
 
-# Also test all extreme joint-limit corners and require at least 1.0 mm clearance
+# Audit both the best.pt rollout and all extreme joint-limit corners, requiring >= 1.0 mm clearance
 uv run itwalks check-collision real_desk_lamp --check-limits --min-clearance 1.0
 
 # Audit a standalone Fusion 360 URDF at q = 0 and extreme joint limits (no checkpoint needed)
