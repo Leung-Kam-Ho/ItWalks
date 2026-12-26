@@ -249,6 +249,24 @@ uv run itwalks bench desk_lamp --stall-torque 15.0 --no-load-rpm 120 --continuou
 uv run itwalks bench desk_lamp --random --seeds 5 --plot renders/desk_lamp_forcerange.png
 ```
 
+**Sample `--sim2real` output (`uv run itwalks bench real_desk_lamp --servo st3215-hs --sim2real --seeds 3`):**
+```text
+Sim-to-Real Deployment Stress Matrix (FAIL — 1/10 passed, 1 warn, 8 fail | Feetech ST3215-HS (12V))
+  CONDITION                  SURVIVAL  DIST (m)  VS_NOM   RMS_TQ  PEAK_TQ  ENV_OUT%  STATUS
+  -----------------------------------------------------------------------------------------
+  Nominal (1.0x)             3/3 100%    +3.189    100%    0.584    1.722      0.0%  PASS
+  Mass -15% (0.85x)          3/3 100%    +3.230    101%    0.512    1.604      0.1%  FAIL (overload)
+  Mass +15% (1.15x)          3/3 100%    +2.837     89%    0.723    1.850     12.7%  FAIL (overload)
+  Friction 0.6x              3/3 100%    +2.843     89%    0.609    1.850      0.5%  FAIL (overload)
+  Friction 1.4x              3/3 100%    +3.097     97%    0.599    1.650      0.0%  WARN (thermal)
+  Latency 1 step (20ms)      3/3 100%    +1.968     62%    0.669    1.850      6.0%  FAIL (overload)
+  Latency 2 steps (40ms)     0/3   0%    +0.324     10%    0.856    1.850     19.7%  FAIL (surv, dist, overload)
+  IMU noise 0.02 std         3/3 100%    +2.369     74%    0.651    1.850      4.5%  FAIL (overload)
+  IMU noise 0.05 std         1/3  33%    +1.190     37%    0.763    1.850     13.2%  FAIL (surv, dist, overload)
+  Combined stress            0/3   0%    +0.436     14%    0.861    1.850     18.3%  FAIL (surv, dist, overload)
+  Pass criteria: survival >= 80%, distance >= 50% nominal, no instability, servo OK (worst-joint RMS_TQ & ENV_OUT%).
+```
+
 ### `itwalks render <object_name>`
 Render an offscreen MP4 or optimized palette GIF of a single object walking with optional caption overlays, live torque HUD, and onboard camera picture-in-picture (PiP).
 
