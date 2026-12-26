@@ -27,6 +27,14 @@ from itwalks.step_export import (
     export_urdf_to_step,
     parse_joint_overrides,
 )
+from itwalks.urdf_inspect import (
+    DEFAULT_FILAMENT_DENSITY_G_CM3,
+    DEFAULT_INFILL,
+    DEFAULT_NOZZLE_MM,
+    DEFAULT_STEEL_DENSITY_THRESHOLD_G_CM3,
+    format_urdf_inspect_report,
+    inspect_urdf,
+)
 from itwalks.urdf_loader import parse_joint_offsets, scaffold_urdf_object
 
 app = typer.Typer(
@@ -493,6 +501,65 @@ def import_urdf_cmd(
         raise typer.Exit(code=1) from exc
     typer.echo(f"Imported URDF -> {dest}")
     typer.echo(f"Next: inspect {dest / 'object.yaml'} and run `itwalks train {name}`!")
+
+
+@app.command("inspect-urdf")
+def inspect_urdf_cmd(
+    target: str = typer.Argument(
+        ...,
+        help="Registered URDF object name (e.g. real_desk_lamp, desk_lamp_st3215) or path to a .urdf file.",
+    ),
+    infill: float = typer.Option(
+        DEFAULT_INFILL,
+        "--infill",
+        min=0.0,
+        max=1.0,
+        help="3D-print infill fraction in [0.0, 1.0] for slicer mass estimates (default: 0.15).",
+    ),
+    filament_density: float = typer.Option(
+        DEFAULT_FILAMENT_DENSITY_G_CM3,
+        "--filament-density",
+        help="Solid filament density in g/cm³ for slicer mass estimates (default: 1.24 for PLA).",
+    ),
+    nozzle: float = typer.Option(
+        DEFAULT_NOZZLE_MM,
+        "--nozzle",
+        help="Nozzle extrusion width in mm for 2–3 perimeter shell calculation (default: 0.40).",
+    ),
+    steel_threshold: float = typer.Option(
+        DEFAULT_STEEL_DENSITY_THRESHOLD_G_CM3,
+        "--steel-threshold",
+        help="Inferred density threshold (g/cm³) above which links are flagged as suspicious steel-default parts.",
+    ),
+    imu_body: str | None = typer.Option(
+        None,
+        "--imu-body",
+        help="Optional link name to audit as the IMU frame (defaults to object.yaml imu_body, auto-detected *imu* link, or URDF root).",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit machine-readable JSON instead of the formatted audit report.",
+    ),
+) -> None:
+    """Run a pre-flight CAD audit: mass, STL density, 3D-print infill, joints, CoM, and IMU frame."""
+    try:
+        result = inspect_urdf(
+            target=target,
+            infill=infill,
+            filament_density_g_cm3=filament_density,
+            nozzle_mm=nozzle,
+            steel_threshold_g_cm3=steel_threshold,
+            imu_body=imu_body,
+        )
+    except (FileNotFoundError, KeyError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(result.to_dict(), indent=2, allow_nan=False))
+    else:
+        typer.echo(format_urdf_inspect_report(result))
 
 
 if __name__ == "__main__":
