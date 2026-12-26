@@ -44,7 +44,7 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
-- **Sim-to-Real, Servo Audit & CAD Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, export URDF primitives to CAD `.step` (`itwalks export-step`), and export zero-dependency C99 (`policy.h`) for MCUs.
+- **Sim-to-Real, Servo Audit & CAD Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, pre-flight audit CAD URDFs for steel-default densities, 3D-print infill mass, standing CoM, and IMU orientation (`itwalks inspect-urdf`), audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, export URDF primitives to CAD `.step` (`itwalks export-step`), and export zero-dependency C99 (`policy.h`) for MCUs.
 - **Fast on a Laptop CPU** — Runs natively on macOS (Apple Silicon), Linux, and Windows without requiring an NVIDIA GPU.
 
 ---
@@ -362,6 +362,26 @@ Import any standard `.urdf` file into `objects/<name>/` with an auto-generated `
 | `--name, -n TEXT` | *(required)* | Folder & object name to create under `objects/` |
 | `--joint-offset TEXT` | `None` | Repeatable `NAME=RAD` neutral pose offset baked into `<joint><origin rpy>` |
 
+### `itwalks inspect-urdf <target>`
+Run a pre-flight CAD hardware audit on a registered URDF object (e.g. `real_desk_lamp`, `desk_lamp_st3215`) or any direct `.urdf` file before 3D printing and training. Reports per-link and fixed-joint rigid-group mass, STL/primitive volume (`cm³`), surface area (`cm²`), inferred density (`g/cm³`) with automatic steel-default part warnings (`rho > 5 g/cm³`), 2–3 perimeter 3D-print slicer mass estimates using mean wall thickness `h = 2V/A`, actuated joint world positions/axes/limits and pivot-to-pivot segment lengths, whole-robot standing CoM `(X, Y, Z)` at `q = 0`, and an `imu_body` upright/tilted/inverted frame check.
+
+```bash
+# Audit a registered CAD object (default 15% infill PLA, 0.40 mm nozzle)
+uv run itwalks inspect-urdf real_desk_lamp
+
+# Audit a standalone Fusion 360 URDF export with 25% infill and emit JSON
+uv run itwalks inspect-urdf ./path/to/export.urdf --infill 0.25 --json
+```
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--infill FLOAT` | `0.15` | 3D-print infill fraction in `[0.0, 1.0]` for 2–3 perimeter slicer mass estimates |
+| `--filament-density FLOAT` | `1.24` | Solid filament density in `g/cm³` (`1.24` for PLA, `1.27` for PETG) |
+| `--nozzle FLOAT` | `0.40` | Nozzle extrusion width in mm used for 2-perimeter (`2 × nozzle`) and 3-perimeter (`3 × nozzle`) wall shells |
+| `--steel-threshold FLOAT` | `5.0` | Inferred density threshold (`g/cm³`) above which links are flagged as suspicious steel-default parts |
+| `--imu-body TEXT` | auto | Link name to audit as the IMU frame (defaults to `object.yaml`'s `imu_body`, an auto-detected `*imu*` link on standalone URDFs, or the URDF root link) |
+| `--json` | `False` | Emit machine-readable JSON instead of the formatted audit report |
+
 ### Environment Variables
 
 | Variable | Default | Description |
@@ -375,11 +395,12 @@ Import any standard `.urdf` file into `objects/<name>/` with an auto-generated `
 Have a `.urdf` of a toaster, door, chair, or robot arm? Import it in one command:
 
 ```bash
+uv run itwalks inspect-urdf ./path/to/toaster.urdf --infill 0.15
 uv run itwalks import-urdf ./path/to/toaster.urdf --name toaster
 uv run itwalks train toaster
 ```
 
-`import-urdf` copies your URDF and any referenced `<mesh filename="..."/>` assets into `objects/toaster/` (preserving relative layout) and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. Pass `--joint-offset NAME=RAD` (repeatable) to bake a non-zero neutral pose (such as a Z-stance from Fusion 360) directly into `<joint><origin rpy>` on import. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: torso` or `lower_arm`) if the physical 6-axis IMU is mounted on a non-root link, per-object PPO defaults (`default_steps`, `default_envs`, `default_hidden_dim`), per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
+Run `itwalks inspect-urdf` first to catch accidental CAD default materials (e.g. Steel `7.85 g/cm³`), compare solid URDF masses against 2–3 perimeter 3D-printed infill estimates, verify pivot-to-pivot segment lengths and standing CoM, and catch flipped IMU link frames. `import-urdf` copies your URDF and any referenced `<mesh filename="..."/>` assets into `objects/toaster/` (preserving relative layout) and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. Pass `--joint-offset NAME=RAD` (repeatable) to bake a non-zero neutral pose (such as a Z-stance from Fusion 360) directly into `<joint><origin rpy>` on import. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, `imu_body` (e.g. `imu_body: torso` or `lower_arm`) if the physical 6-axis IMU is mounted on a non-root link, per-object PPO defaults (`default_steps`, `default_envs`, `default_hidden_dim`), per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
 
 ### URDF Design Tips (for 3D-Printed Hardware & Sim-to-Real)
 
@@ -424,6 +445,7 @@ ItWalks/
 │   ├── rewards.py           # Default & per-object `reward.py` loader
 │   ├── scene_builder.py     # MuJoCo MjSpec solo & multi-lane race compiler
 │   ├── urdf_loader.py       # URDF -> MuJoCo MjSpec loader + importer
+│   ├── urdf_inspect.py      # Pre-flight CAD URDF mass, STL density, infill, CoM & IMU audit
 │   ├── blob_generator.py    # Seeded procedural `random_blob_<N>` generator
 │   ├── race.py              # Multi-object race runner & leaderboard
 │   ├── bench.py             # Headless multi-seed benchmark, servo telemetry & stability audit
