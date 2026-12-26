@@ -1,0 +1,8 @@
+caption: Self-righting recovery from back, front, and upside-down falls (ST3215-HS servo-safe)
+episode_steps: 250
+default_steps: 1000000
+default_envs: 16
+phase_clock_hz:
+- 1.0
+- 2.0
+camera_distance: 1.45

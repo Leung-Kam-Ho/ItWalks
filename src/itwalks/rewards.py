@@ -50,6 +50,7 @@ class RewardContext:
 
 RewardResult = float | tuple[float, bool] | tuple[float, bool, dict[str, Any]]
 RewardFn = Callable[[RewardContext], RewardResult]
+ResetFn = Callable[[mujoco.MjModel, mujoco.MjData, ObjectSlice, np.random.Generator], None]
 
 
 def default_reward(ctx: RewardContext) -> tuple[float, bool]:
@@ -69,10 +70,10 @@ def default_reward(ctx: RewardContext) -> tuple[float, bool]:
     return reward, False
 
 
-def load_reward_fn(spec: ObjectSpec) -> RewardFn:
-    """Load ``compute_reward`` from ``spec.reward_path`` if present, else return default_reward."""
+def load_reward_and_reset_fns(spec: ObjectSpec) -> tuple[RewardFn, ResetFn | None]:
+    """Load ``compute_reward`` and optional ``reset_state`` from ``spec.reward_path``."""
     if spec.reward_path is None:
-        return default_reward
+        return default_reward, None
 
     reward_path = spec.reward_path
     if not reward_path.is_file():
@@ -98,7 +99,23 @@ def load_reward_fn(spec: ObjectSpec) -> RewardFn:
         raise TypeError(
             f"`compute_reward` in {reward_path} must be callable, got {type(compute_reward).__name__}."
         )
-    return compute_reward
+
+    reset_fn: ResetFn | None = None
+    if hasattr(module, "reset_state"):
+        candidate_reset = module.reset_state
+        if not callable(candidate_reset):
+            raise TypeError(
+                f"`reset_state` in {reward_path} must be callable, got {type(candidate_reset).__name__}."
+            )
+        reset_fn = candidate_reset
+
+    return compute_reward, reset_fn
+
+
+def load_reward_fn(spec: ObjectSpec) -> RewardFn:
+    """Load ``compute_reward`` from ``spec.reward_path`` if present, else return default_reward."""
+    reward_fn, _ = load_reward_and_reset_fns(spec)
+    return reward_fn
 
 
 def evaluate_reward(

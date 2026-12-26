@@ -187,11 +187,12 @@ uv run itwalks playground real_desk_lamp --policy zero_shot=checkpoints/desk_lam
 **Sample output (`uv run itwalks playground real_desk_lamp --servo st3215-hs`):**
 ```text
 [ItWalks Playground] Serving 'Real CAD desk lamp (ST3215-HS)' (real_desk_lamp, 3 joint(s)) at http://127.0.0.1:8765/
-[ItWalks Playground] Loaded 3 policies (deterministic):
+[ItWalks Playground] Loaded 4 policies (deterministic):
   [1] default   <- checkpoints/real_desk_lamp/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
-  [2] hop_back  <- checkpoints/real_desk_lamp/hop_back/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
-  [3] nod       <- checkpoints/real_desk_lamp/nod/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
-[ItWalks Playground] Hold any action button (keys 1-3 or Space) to run closed-loop inference. Press Ctrl+C to stop.
+  [2] get_up    <- checkpoints/real_desk_lamp/get_up/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+  [3] hop_back  <- checkpoints/real_desk_lamp/hop_back/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+  [4] nod       <- checkpoints/real_desk_lamp/nod/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+[ItWalks Playground] Hold any action button (keys 1-4 or Space) to run closed-loop inference. Press Ctrl+C to stop.
 ```
 
 ### `itwalks train <object_name>`
@@ -620,6 +621,7 @@ def compute_reward(ctx: RewardContext):
 - **Auto-discovered**: `ItWalksEnv` automatically loads `objects/<name>/reward.py` if present (or a custom filename via `reward: my_reward.py` in `object.yaml`); otherwise it uses `default_reward`. See [`objects/desk_lamp/reward.py`](objects/desk_lamp/reward.py) (and its step-by-step case study in [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)) or [`objects/desk_lamp_st3215/reward.py`](objects/desk_lamp_st3215/reward.py) for complete examples.
 - **Available on `ctx` (`RewardContext`)**: `pos`, `prev_pos`, `forward_vel`, `lateral_vel`, `action`, `prev_action`, `upright`, `heading_cos`, `root_rot`, `joint_pos`, `joint_vel`, `step_count`, `dt`, `start_x`, `train_progress` (`0.0 → 1.0` during fresh PPO training, `1.0` during eval/bench/`--resume`), plus raw `model`, `data`, `obj_slice`, and `spec`.
 - **Return formats**: `float` (reward only), `(reward, terminated)`, or `(reward, terminated, extra_info)`.
+- **Optional custom initial state (`reset_state`)**: A `reward.py` module may also define `reset_state(model, data, obj_slice, np_random)` to customize episode resets (for example, spawning tipped over onto the floor in [`objects/real_desk_lamp/actions/get_up/reward.py`](objects/real_desk_lamp/actions/get_up/reward.py) to train ST3215-HS-compliant self-righting).
 
 #### Multiple Named Actions per Object (`actions/<action>/`)
 
