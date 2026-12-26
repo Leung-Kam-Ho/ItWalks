@@ -1027,6 +1027,16 @@ def test_domain_randomization_yaml_parsing_and_validation(tmp_path: Path) -> Non
     for builtin in ("laptop", "desk_lamp", "3d_printer", "real_desk_lamp"):
         assert get_object_spec(builtin).domain_randomization is None
 
+    # Experimental DR variant shares real_desk_lamp's URDF and configures active domain randomization.
+    real_dr_spec = get_object_spec("real_desk_lamp_dr")
+    assert real_dr_spec.model_path == get_object_spec("real_desk_lamp").model_path
+    assert real_dr_spec.domain_randomization is not None
+    assert real_dr_spec.domain_randomization.is_active is True
+    assert real_dr_spec.domain_randomization.friction_scale == (0.6, 1.4)
+    assert real_dr_spec.domain_randomization.mass_scale == (0.85, 1.15)
+    assert real_dr_spec.domain_randomization.action_delay_steps == 2
+    assert real_dr_spec.domain_randomization.imu_noise_std == pytest.approx(0.03)
+
     laptop_urdf = Path("objects/laptop/model.urdf").resolve()
     dest = scaffold_urdf_object(laptop_urdf, name="dr_laptop", objects_dir=tmp_path)
     cfg_path = dest / "object.yaml"

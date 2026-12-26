@@ -41,6 +41,7 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
   - `desk_lamp` — hops upright like a miniature studio mascot *(specifically tuned with a balanced Z-stance URDF and custom 4-phase 1 Hz crouch → single-arc hop → cushion → forward-scan settle reward — see [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md))*
   - `desk_lamp_st3215` — real-build `0.735 kg` bolted carbon/PLA desk lamp (`450 g` rear-CoM electronics base + `25 cm` / `21 cm` arms, see [`objects/desk_lamp_st3215/BUILD.md`](objects/desk_lamp_st3215/BUILD.md)) sized and curriculum-shaped to converge in a single run and hop upright within real **Feetech ST3215-HS (12 V)** torque, speed, linear envelope, and thermal limits (`OK` on all 3 joints)
   - `real_desk_lamp` — full 23-part Fusion 360 STL mechanical assembly (`0.701 kg`, `8 mm` carbon-fiber tubes, `14.3 g` bulb, 15% infill + `106 g` poured white silicone foot, `166 g` rear 3S LiPo, active `h30_imu_1`, yellow base/shade, black 3D-printed mounts & twin-tube stabilizers, real ST3215-HS servos) trained to **`OK ×3`** (`0%` saturation, `0` self-collisions, `+2.55 m` / 8 s, `+12.8 cm` lift, forward camera gaze)
+  - `real_desk_lamp_dr` *(experimental)* — domain-randomized variant of `real_desk_lamp` sharing `../real_desk_lamp/model.urdf` with `friction_scale: [0.6, 1.4]`, `mass_scale: [0.85, 1.15]`, `action_delay_steps: 2`, and `imu_noise_std: 0.03` for sim-to-real stress testing (`uv run itwalks train real_desk_lamp_dr --init-from checkpoints/real_desk_lamp/best.pt && uv run itwalks bench real_desk_lamp_dr --servo st3215-hs --sim2real`)
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
@@ -502,6 +503,7 @@ ItWalks/
 │   ├── desk_lamp/           # Balanced Z-stance URDF + object.yaml + 4-phase 1 Hz Pixar hop reward.py & TUNING.md
 │   ├── desk_lamp_st3215/    # 0.735 kg ST3215-HS (12V) real-build hopping desk lamp URDF, STEP parts, curriculum reward.py & BUILD.md
 │   ├── real_desk_lamp/      # 0.701 kg Fusion 360 23-part STL CAD desk lamp (8 mm CF, 14.3 g bulb, rear LiPo, H30 IMU, OK x3)
+│   ├── real_desk_lamp_dr/   # Experimental domain-randomized variant of real_desk_lamp (shares ../real_desk_lamp/model.urdf)
 │   └── stapler/             # URDF + object.yaml (1 top hinge)
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO
