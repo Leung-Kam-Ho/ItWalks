@@ -29,7 +29,9 @@ from itwalks.playground import (
     clamp_ctrl,
     create_playground_app,
     ctrl_to_normalized,
+    discover_object_checkpoints,
     normalized_to_ctrl,
+    parse_policy_overrides,
 )
 from itwalks.ppo import (
     ActorCritic,
@@ -340,6 +342,8 @@ def test_playground_cli_wires_arguments(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
     ckpt_file = tmp_path / "custom.pt"
     ckpt_dir = tmp_path / "ckpts"
+    wave_file = tmp_path / "wave.pt"
+    spin_file = tmp_path / "spin.pt"
 
     monkeypatch.setattr("itwalks.cli.run_playground", fake_run_playground)
     runner = CliRunner()
@@ -352,6 +356,10 @@ def test_playground_cli_wires_arguments(monkeypatch: pytest.MonkeyPatch, tmp_pat
             str(ckpt_file),
             "--checkpoint-dir",
             str(ckpt_dir),
+            "--policy",
+            f"wave={wave_file}",
+            "--policy",
+            f"spin={spin_file}",
             "--stochastic",
             "--host",
             "0.0.0.0",
@@ -375,6 +383,7 @@ def test_playground_cli_wires_arguments(monkeypatch: pytest.MonkeyPatch, tmp_pat
         "object_name": "real_desk_lamp",
         "checkpoint_path": ckpt_file,
         "checkpoint_dir": ckpt_dir,
+        "policies": [("wave", wave_file), ("spin", spin_file)],
         "stochastic": True,
         "host": "0.0.0.0",
         "port": 9123,
@@ -385,6 +394,9 @@ def test_playground_cli_wires_arguments(monkeypatch: pytest.MonkeyPatch, tmp_pat
         "seed": 7,
         "open_browser": False,
     }
+
+    bad_policy_res = runner.invoke(app, ["playground", "real_desk_lamp", "--policy", "no_equals"])
+    assert bad_policy_res.exit_code == 1
 
 
 def test_playground_render_rgb_shape_and_non_empty() -> None:
@@ -812,6 +824,289 @@ def test_playground_policy_http_and_websocket_endpoints(tmp_path: Path) -> None:
         unload_res = client.post("/api/policy/unload")
         assert unload_res.status_code == 200
         assert unload_res.json()["policy"]["loaded"] is False
+    finally:
+        hub.close()
+        session.close()
+
+
+def test_parse_policy_overrides_and_discover_object_checkpoints(tmp_path: Path) -> None:
+    assert parse_policy_overrides(None) == []
+    assert parse_policy_overrides(["hop=a/b.pt", " wave = c/d=1.pt "]) == [
+        ("hop", Path("a/b.pt")),
+        ("wave", Path("c/d=1.pt")),
+    ]
+    with pytest.raises(ValueError, match="NAME=PATH"):
+        parse_policy_overrides(["missing_equals"])
+    with pytest.raises(ValueError, match="non-empty"):
+        parse_policy_overrides(["=foo.pt"])
+    with pytest.raises(ValueError, match="non-empty"):
+        parse_policy_overrides(["hop=   "])
+
+    # Missing directory discovers nothing.
+    assert discover_object_checkpoints("real_desk_lamp", tmp_path) == []
+
+    # Populate default + multiple actions (preferring best.pt over latest.pt) + ignored dirs.
+    obj_dir = tmp_path / "real_desk_lamp"
+    (obj_dir / "best.pt").parent.mkdir(parents=True, exist_ok=True)
+    (obj_dir / "best.pt").write_bytes(b"root-best")
+    (obj_dir / "latest.pt").write_bytes(b"root-latest")
+    (obj_dir / "wave").mkdir()
+    (obj_dir / "wave" / "best.pt").write_bytes(b"wave-best")
+    (obj_dir / "wave" / "latest.pt").write_bytes(b"wave-latest")
+    (obj_dir / "hop_back").mkdir()
+    (obj_dir / "hop_back" / "latest.pt").write_bytes(b"hop-latest")
+    (obj_dir / "empty_action").mkdir()
+    (obj_dir / ".hidden").mkdir()
+    (obj_dir / ".hidden" / "best.pt").write_bytes(b"hidden")
+
+    discovered = discover_object_checkpoints("real_desk_lamp", tmp_path)
+    assert discovered == [
+        ("default", obj_dir / "best.pt"),
+        ("hop_back", obj_dir / "hop_back" / "latest.pt"),
+        ("wave", obj_dir / "wave" / "best.pt"),
+    ]
+
+
+def test_playground_multi_action_discovery_overrides_and_skips_incompatible(
+    tmp_path: Path,
+) -> None:
+    obj_dir = tmp_path / "real_desk_lamp"
+    _make_test_checkpoint(
+        obj_dir / "best.pt",
+        "real_desk_lamp",
+        obs_mode="imu",
+        phase_clock_hz=(1.0, 2.0),
+    )
+    _make_test_checkpoint(
+        obj_dir / "hop_back" / "best.pt",
+        "real_desk_lamp",
+        obs_mode="full",
+        phase_clock_hz=(1.0, 2.5),
+    )
+    _make_test_checkpoint(
+        obj_dir / "nod" / "best.pt",
+        "real_desk_lamp",
+        obs_mode="servo_only",
+        phase_clock_hz=(0.5, 1.5),
+    )
+    # Place an incompatible 1-joint stapler checkpoint under an auto-discovered subfolder.
+    _make_test_checkpoint(
+        obj_dir / "broken_action" / "best.pt",
+        "stapler",
+        obs_mode="imu",
+    )
+
+    custom_nod = _make_test_checkpoint(
+        tmp_path / "custom_nod.pt",
+        "real_desk_lamp",
+        obs_mode="imu",
+        phase_clock_hz=(2.0, 4.0),
+    )
+    extra_spin = _make_test_checkpoint(
+        tmp_path / "spin.pt",
+        "real_desk_lamp",
+        obs_mode="servo_only",
+        phase_clock_hz=(1.5, 3.0),
+    )
+
+    with pytest.warns(UserWarning, match="Skipping incompatible auto-discovered checkpoint"):
+        session = PlaygroundSession(
+            "real_desk_lamp",
+            width=160,
+            height=120,
+            seed=0,
+            checkpoint_dir=tmp_path,
+            policies=[("nod", custom_nod), ("spin", extra_spin)],
+        )
+    try:
+        assert list(session.policies.keys()) == ["default", "hop_back", "nod", "spin"]
+        # Override replaced 'nod' in place with custom_nod's settings.
+        assert session.policies["nod"].obs_mode == "imu"
+        assert session.policies["nod"].phase_clock_hz == (2.0, 4.0)
+        assert Path(session.policies["nod"].path) == custom_nod
+
+        state = session.get_state()
+        assert [p["name"] for p in state["policies"]] == ["default", "hop_back", "nod", "spin"]
+        assert [p["hotkey"] for p in state["policies"]] == ["1", "2", "3", "4"]
+        assert [p["obs_mode"] for p in state["policies"]] == ["imu", "full", "imu", "servo_only"]
+    finally:
+        session.close()
+
+
+def test_playground_live_multi_action_switching_preserves_state_and_recomputes_obs(
+    tmp_path: Path,
+) -> None:
+    hop_ckpt = _make_test_checkpoint(
+        tmp_path / "hop.pt",
+        "real_desk_lamp",
+        obs_mode="imu",
+        phase_clock_hz=(1.0, 2.0),
+        actor_bias=[3.0, 3.0, 3.0],
+    )
+    crouch_ckpt = _make_test_checkpoint(
+        tmp_path / "crouch.pt",
+        "real_desk_lamp",
+        obs_mode="full",
+        phase_clock_hz=(0.5, 1.5),
+        actor_bias=[-3.0, -3.0, -3.0],
+    )
+    wave_ckpt = _make_test_checkpoint(
+        tmp_path / "wave.pt",
+        "real_desk_lamp",
+        obs_mode="servo_only",
+        phase_clock_hz=(2.0, 4.0),
+        actor_bias=[3.0, -3.0, 3.0],
+    )
+
+    session = PlaygroundSession(
+        "real_desk_lamp",
+        width=160,
+        height=120,
+        seed=0,
+        policies=[("hop", hop_ckpt), ("crouch", crouch_ckpt), ("wave", wave_ckpt)],
+    )
+    try:
+        # 1. Hold 'hop' (imu, 1/2 Hz) for 8 control steps.
+        s_hop = session.set_policy_active(True, name="hop")
+        assert s_hop["policy"]["active_name"] == "hop"
+        assert s_hop["policy"]["obs_mode"] == "imu"
+        for _ in range(8):
+            assert session.step_once()
+
+        hop_targets_before_switch = session.targets.copy()
+        qpos_before_switch = session.env.data.qpos.copy()
+        qvel_before_switch = session.env.data.qvel.copy()
+        sim_time_before_switch = float(session.env.data.time)
+        assert sim_time_before_switch == pytest.approx(8 * session.env.dt)
+
+        # 2. Switch directly to 'crouch' (full, 0.5/1.5 Hz) mid-simulation without resetting!
+        s_crouch = session.set_policy_active(True, name="crouch")
+        assert s_crouch["policy"]["active"] is True
+        assert s_crouch["policy"]["active_name"] == "crouch"
+        assert s_crouch["policy"]["obs_mode"] == "full"
+        assert s_crouch["policy"]["phase_clock_hz"] == [0.5, 1.5]
+        assert s_crouch["policy"]["step_count"] == 0
+        assert s_crouch["policy"]["phase_time"] == pytest.approx(0.0)
+        # Pose, velocity/momentum, and simulation time must be preserved untouched.
+        np.testing.assert_allclose(session.env.data.qpos, qpos_before_switch, atol=0.0)
+        np.testing.assert_allclose(session.env.data.qvel, qvel_before_switch, atol=0.0)
+        assert float(session.env.data.time) == pytest.approx(sim_time_before_switch)
+
+        # prev_action must sync cleanly from the pre-switch actuator targets.
+        expected_prev = np.array(
+            [
+                ctrl_to_normalized(val, spec.ctrl_low, spec.ctrl_high)
+                for val, spec in zip(hop_targets_before_switch, session.joint_specs, strict=True)
+            ],
+            dtype=np.float32,
+        )
+        np.testing.assert_allclose(session._policy_prev_action, expected_prev, atol=1e-6)
+
+        # Lifting stale key 'hop' while 'crouch' is active must NOT cancel 'crouch'.
+        s_still_crouch = session.set_policy_active(False, name="hop")
+        assert s_still_crouch["policy"]["active"] is True
+        assert s_still_crouch["policy"]["active_name"] == "crouch"
+
+        # First step of 'crouch' computes observation with obs_mode='full' and phase_time=0.0.
+        crouch_pol = session.policies["crouch"]
+        expected_obs = compute_object_observation(
+            session.env.model,
+            session.env.data,
+            session.env.obj_slice,
+            expected_prev,
+            obs_mode="full",
+            phase_clock_hz=(0.5, 1.5),
+            phase_time=0.0,
+        )
+        expected_ctrl = map_normalized_action(
+            session.env.obj_slice,
+            select_policy_action(crouch_pol.agent, crouch_pol.obs_rms, expected_obs, stochastic=False),
+        )
+        assert session.step_once()
+        np.testing.assert_allclose(session.targets, expected_ctrl, atol=1e-6)
+        assert float(session.env.data.time) == pytest.approx(9 * session.env.dt)
+
+        # Every target respects actuator ctrlrange.
+        for spec, tgt in zip(session.joint_specs, session.targets, strict=True):
+            assert spec.ctrl_low <= tgt <= spec.ctrl_high
+
+        # 3. Release 'crouch' (syncs sliders to current joint angles), then trigger 'wave' (servo_only).
+        qpos_rel = [float(session.env.data.qpos[s.binding.qpos_adr]) for s in session.joint_specs if s.binding]
+        released = session.set_policy_active(False, name="crouch")
+        assert released["policy"]["active"] is False
+        for spec, j, q_r in zip(session.joint_specs, released["joints"], qpos_rel, strict=True):
+            assert j["target"] == pytest.approx(clamp_ctrl(q_r, spec.ctrl_low, spec.ctrl_high), abs=1e-5)
+
+        s_wave = session.set_policy_active(True, name="wave")
+        assert s_wave["policy"]["active_name"] == "wave"
+        assert s_wave["policy"]["obs_mode"] == "servo_only"
+        assert s_wave["policy"]["phase_clock_hz"] == [2.0, 4.0]
+        assert session.step_once()
+        assert float(session.env.data.time) == pytest.approx(10 * session.env.dt)
+        for spec, tgt in zip(session.joint_specs, session.targets, strict=True):
+            assert spec.ctrl_low <= tgt <= spec.ctrl_high
+    finally:
+        session.close()
+
+
+def test_playground_multi_action_http_and_websocket_switching(tmp_path: Path) -> None:
+    obj_dir = tmp_path / "real_desk_lamp"
+    _make_test_checkpoint(obj_dir / "best.pt", "real_desk_lamp", obs_mode="imu")
+    _make_test_checkpoint(obj_dir / "hop_back" / "best.pt", "real_desk_lamp", obs_mode="full")
+    _make_test_checkpoint(obj_dir / "nod" / "best.pt", "real_desk_lamp", obs_mode="servo_only")
+
+    session = PlaygroundSession(
+        "real_desk_lamp", width=160, height=120, seed=0, checkpoint_dir=tmp_path
+    )
+    hub = _FrameHub()
+    try:
+        client = TestClient(create_playground_app(session, hub))
+
+        # State exposes all 3 discovered actions with hotkeys 1-3.
+        st = client.get("/api/state").json()
+        assert [p["name"] for p in st["policies"]] == ["default", "hop_back", "nod"]
+        assert [p["hotkey"] for p in st["policies"]] == ["1", "2", "3"]
+
+        # Unknown policy name returns 400.
+        assert client.post("/api/policy/hold", json={"active": True, "name": "nope"}).status_code == 400
+
+        # HTTP hold specific action + non-matching release guard + matching release.
+        h_nod = client.post("/api/policy/hold", json={"active": True, "name": "nod"})
+        assert h_nod.status_code == 200
+        assert h_nod.json()["policy"]["active_name"] == "nod"
+        assert session.step_once()
+
+        r_wrong = client.post("/api/policy/hold", json={"active": False, "name": "hop_back"})
+        assert r_wrong.status_code == 200
+        assert r_wrong.json()["policy"]["active_name"] == "nod"
+
+        r_nod = client.post("/api/policy/hold", json={"active": False, "name": "nod"})
+        assert r_nod.status_code == 200
+        assert r_nod.json()["policy"]["active"] is False
+
+        # WebSocket live switch hop_back -> nod and auto-release on disconnect.
+        with client.websocket_connect("/ws/policy") as ws:
+            ws.receive_json()  # initial state
+            ws.send_json({"type": "hold", "active": True, "name": "hop_back"})
+            m1 = ws.receive_json()
+            assert m1["state"]["policy"]["active_name"] == "hop_back"
+            assert session.step_once()
+
+            ws.send_json({"type": "hold", "active": True, "name": "nod"})
+            m2 = ws.receive_json()
+            assert m2["state"]["policy"]["active_name"] == "nod"
+            assert session.step_once()
+        assert session.policy_active is False
+
+        # Unload a single policy by name, then unload remaining policies.
+        u_one = client.post("/api/policy/unload", json={"name": "nod"})
+        assert u_one.status_code == 200
+        assert [p["name"] for p in u_one.json()["policies"]] == ["default", "hop_back"]
+
+        u_all = client.post("/api/policy/unload")
+        assert u_all.status_code == 200
+        assert u_all.json()["policies"] == []
+        assert u_all.json()["policy"]["loaded"] is False
     finally:
         hub.close()
         session.close()

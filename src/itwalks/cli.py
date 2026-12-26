@@ -25,6 +25,7 @@ from itwalks.playground import (
     DEFAULT_PLAYGROUND_HOST,
     DEFAULT_PLAYGROUND_PORT,
     DEFAULT_PLAYGROUND_WIDTH,
+    parse_policy_overrides,
     run_playground,
 )
 from itwalks.ppo import (
@@ -811,7 +812,12 @@ def playground_cmd(
     checkpoint_dir: Path = typer.Option(
         Path("checkpoints"),
         "--checkpoint-dir",
-        help="Root directory used to auto-locate <object>/best.pt.",
+        help="Root directory used to auto-discover <object>/best.pt and <object>/<action>/best.pt.",
+    ),
+    policy: list[str] | None = typer.Option(
+        None,
+        "--policy",
+        help="Extra named .pt policy as NAME=PATH (repeatable, e.g. --policy wave=checkpoints/wave.pt).",
     ),
     stochastic: bool = typer.Option(
         False,
@@ -861,12 +867,14 @@ def playground_cmd(
         help="Automatically open the playground URL in your default browser.",
     ),
 ) -> None:
-    """Launch an interactive web-based MuJoCo playground with dynamic joint sliders and hold-to-run policy."""
+    """Launch an interactive web-based MuJoCo playground with dynamic joint sliders and multi-action hold-to-run policies."""
     try:
+        extra_policies = parse_policy_overrides(policy) if policy else None
         run_playground(
             object_name=object_name,
             checkpoint_path=checkpoint,
             checkpoint_dir=checkpoint_dir,
+            policies=extra_policies,
             stochastic=stochastic,
             host=host,
             port=port,
