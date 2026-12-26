@@ -11,6 +11,13 @@ import typer
 
 from itwalks.bench import benchmark_object, format_benchmark_report
 from itwalks.blob_generator import save_random_blob
+from itwalks.collision_audit import (
+    DEFAULT_SAMPLE_EVERY,
+    DEFAULT_TOLERANCE_MM,
+    DEFAULT_TOP_PAIRS,
+    check_collision,
+    format_collision_audit_report,
+)
 from itwalks.export import export_policy
 from itwalks.ppo import (
     PPOConfig,
@@ -560,6 +567,125 @@ def inspect_urdf_cmd(
         typer.echo(json.dumps(result.to_dict(), indent=2, allow_nan=False))
     else:
         typer.echo(format_urdf_inspect_report(result))
+
+
+@app.command("check-collision")
+def check_collision_cmd(
+    target: str = typer.Argument(
+        ...,
+        help="Registered URDF object name (e.g. real_desk_lamp, desk_lamp_st3215) or path to a .urdf file.",
+    ),
+    checkpoint: Path | None = typer.Option(
+        None, "--checkpoint", help="Explicit path to a .pt checkpoint."
+    ),
+    checkpoint_dir: Path = typer.Option(
+        Path("checkpoints"), "--checkpoint-dir", help="Checkpoint root directory."
+    ),
+    steps: int | None = typer.Option(
+        None,
+        "--steps",
+        min=1,
+        help="Control steps per rollout seed (defaults to object's episode_steps).",
+    ),
+    seeds: int = typer.Option(
+        1, "--seeds", min=1, help="Number of rollout seeds (0..seeds-1) to replay."
+    ),
+    sample_every: int = typer.Option(
+        DEFAULT_SAMPLE_EVERY,
+        "--sample-every",
+        min=1,
+        help="Evaluate every Nth control step during rollout (default: 2).",
+    ),
+    random: bool = typer.Option(
+        False,
+        "--random",
+        help="Replay smooth sinusoidal test motions without requiring a trained checkpoint.",
+    ),
+    stochastic: bool = typer.Option(
+        False,
+        "--stochastic",
+        help="Sample actions from policy std instead of deterministic mean.",
+    ),
+    domain_randomization: bool = typer.Option(
+        False,
+        "--domain-randomization",
+        help="Enable object.yaml domain_randomization during rollout (disabled by default).",
+    ),
+    check_limits: bool = typer.Option(
+        False,
+        "--check-limits",
+        help="Also audit extreme joint-limit corners (min/max combinations of limited joints).",
+    ),
+    no_rollout: bool = typer.Option(
+        False,
+        "--no-rollout",
+        help="Skip policy rollout and audit static q=0 (plus --check-limits corners if set).",
+    ),
+    geometry: GeometrySource = typer.Option(
+        "visual",
+        "--geometry",
+        help="URDF geometry set to audit ('visual' or 'collision').",
+    ),
+    top: int = typer.Option(
+        DEFAULT_TOP_PAIRS,
+        "--top",
+        min=1,
+        help="Number of closest non-mating part pairs to report in the clearance table.",
+    ),
+    tolerance: float = typer.Option(
+        DEFAULT_TOLERANCE_MM,
+        "--tolerance",
+        min=0.0,
+        help="Transversal triangle-triangle intersection tolerance in mm (default: 0.001).",
+    ),
+    min_clearance: float | None = typer.Option(
+        None,
+        "--min-clearance",
+        min=0.0,
+        help="Optional minimum required non-mating clearance in mm; exits non-zero if violated.",
+    ),
+    ignore_mating: bool = typer.Option(
+        False,
+        "--ignore-mating",
+        help="Skip intersection checks on direct actuated joint parent-child link pairs.",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit machine-readable JSON instead of the formatted collision/clearance report.",
+    ),
+) -> None:
+    """Audit exact non-convex STL self-collisions and minimum clearances across a rollout."""
+    try:
+        result = check_collision(
+            target=target,
+            checkpoint_path=checkpoint,
+            checkpoint_dir=checkpoint_dir,
+            steps=steps,
+            seeds=seeds,
+            sample_every=sample_every,
+            random_policy=random,
+            stochastic=stochastic,
+            domain_randomization=domain_randomization,
+            check_limits=check_limits,
+            no_rollout=no_rollout,
+            geometry=geometry,
+            top_pairs=top,
+            tolerance_mm=tolerance,
+            min_clearance_mm=min_clearance,
+            ignore_mating=ignore_mating,
+        )
+    except (FileNotFoundError, KeyError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(result.to_dict(), indent=2, allow_nan=False))
+    else:
+        typer.echo(format_collision_audit_report(result))
+
+    if not result.ok:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

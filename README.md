@@ -44,7 +44,7 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
-- **Sim-to-Real, Servo Audit & CAD Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, pre-flight audit CAD URDFs for steel-default densities, 3D-print infill mass, standing CoM, and IMU orientation (`itwalks inspect-urdf`), audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, export URDF primitives to CAD `.step` (`itwalks export-step`), and export zero-dependency C99 (`policy.h`) for MCUs.
+- **Sim-to-Real, Servo Audit & CAD Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, pre-flight audit CAD URDFs for steel-default densities, 3D-print infill mass, standing CoM, and IMU orientation (`itwalks inspect-urdf`), verify exact non-convex STL self-collisions and minimum mechanical clearances across policy rollouts and extreme joint limits (`itwalks check-collision`), audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, export URDF primitives to CAD `.step` (`itwalks export-step`), and export zero-dependency C99 (`policy.h`) for MCUs.
 - **Fast on a Laptop CPU** — Runs natively on macOS (Apple Silicon), Linux, and Windows without requiring an NVIDIA GPU.
 
 ---
@@ -382,6 +382,39 @@ uv run itwalks inspect-urdf ./path/to/export.urdf --infill 0.25 --json
 | `--imu-body TEXT` | auto | Link name to audit as the IMU frame (defaults to `object.yaml`'s `imu_body`, an auto-detected `*imu*` link on standalone URDFs, or the URDF root link) |
 | `--json` | `False` | Emit machine-readable JSON instead of the formatted audit report |
 
+### `itwalks check-collision <target>`
+Audit real non-convex STL (and primitive) geometry for exact triangle–triangle self-collisions and minimum surface-to-surface clearances (mm). Automatically groups links welded by `fixed` joints into rigid sub-assemblies so mated parts within a rigid link aren't flagged, replays a trained policy rollout (or `--random` / `--no-rollout` static `q = 0`) plus optional `--check-limits` extreme joint corners, reports the closest non-mating part clearances, and exits non-zero if any real intersection (or `--min-clearance` violation) occurs.
+
+```bash
+# Audit exact STL self-collisions & closest clearances across a trained policy rollout
+uv run itwalks check-collision real_desk_lamp
+
+# Also test all extreme joint-limit corners and require at least 1.0 mm clearance
+uv run itwalks check-collision real_desk_lamp --check-limits --min-clearance 1.0
+
+# Audit a standalone Fusion 360 URDF at q = 0 and extreme joint limits (no checkpoint needed)
+uv run itwalks check-collision ./path/to/export.urdf --check-limits --json
+```
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+| `--steps INT` | object's `episode_steps` | Control steps per rollout seed (`min=1`) |
+| `--seeds INT` | `1` | Number of rollout seeds (`0..seeds-1`, `min=1`) |
+| `--sample-every INT` | `2` | Evaluate every Nth control step during rollout (`min=1`) |
+| `--random` | `False` | Replay smooth sinusoidal test motions without requiring a checkpoint |
+| `--stochastic` | `False` | Sample actions from policy std instead of deterministic mean |
+| `--domain-randomization` | `False` | Enable `object.yaml` `domain_randomization` during rollout |
+| `--check-limits` | `False` | Also audit extreme joint-limit corners (`min`/`max` combinations of limited joints) |
+| `--no-rollout` | `False` | Skip policy rollout and audit static `q = 0` (plus `--check-limits` if set) |
+| `--geometry TEXT` | `visual` | URDF geometry set to audit (`visual` or `collision`) |
+| `--top INT` | `15` | Number of closest non-mating cross-group part pairs to report |
+| `--tolerance FLOAT` | `0.001` | Transversal triangle–triangle intersection tolerance in mm |
+| `--min-clearance FLOAT` | `None` | Optional minimum required non-mating clearance in mm; exits non-zero if violated |
+| `--ignore-mating` | `False` | Skip intersection checks on direct actuated joint parent–child link pairs |
+| `--json` | `False` | Emit machine-readable JSON instead of the formatted report |
+
 ### Environment Variables
 
 | Variable | Default | Description |
@@ -446,6 +479,7 @@ ItWalks/
 │   ├── scene_builder.py     # MuJoCo MjSpec solo & multi-lane race compiler
 │   ├── urdf_loader.py       # URDF -> MuJoCo MjSpec loader + importer
 │   ├── urdf_inspect.py      # Pre-flight CAD URDF mass, STL density, infill, CoM & IMU audit
+│   ├── collision_audit.py   # Exact non-convex STL self-collision & minimum clearance audit
 │   ├── blob_generator.py    # Seeded procedural `random_blob_<N>` generator
 │   ├── race.py              # Multi-object race runner & leaderboard
 │   ├── bench.py             # Headless multi-seed benchmark, servo telemetry & stability audit

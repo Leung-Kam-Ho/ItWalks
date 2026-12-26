@@ -10,9 +10,10 @@ We love weird non-walking objects! Adding a new object to `objects/` takes just 
    ```
    This creates `objects/my_object/model.urdf` and `objects/my_object/object.yaml`.
 
-2. **Audit mass, CoM, and IMU orientation**, then check the physics with a quick preview render:
+2. **Audit mass, CoM, IMU orientation, and STL clearances**, then check the physics with a quick preview render:
    ```bash
    uv run itwalks inspect-urdf my_object
+   uv run itwalks check-collision my_object --random --check-limits
    uv run itwalks render my_object --random --steps 150
    ```
 
