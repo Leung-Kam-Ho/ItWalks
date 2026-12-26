@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from itwalks.cli import app
@@ -21,7 +22,9 @@ from itwalks.playground import (
     MIN_CAMERA_ELEVATION,
     PlaygroundServer,
     PlaygroundSession,
+    _FrameHub,
     clamp_ctrl,
+    create_playground_app,
     ctrl_to_normalized,
     normalized_to_ctrl,
 )
@@ -266,6 +269,49 @@ def test_playground_http_server_endpoints_and_mjpeg_stream() -> None:
                 _http_json(f"{server.url}api/joints", {"index": 999, "value": 0.0})
             assert exc_400.value.code == 400
     finally:
+        session.close()
+
+
+def test_playground_fastapi_app_testclient_routes() -> None:
+    session = PlaygroundSession("real_desk_lamp", width=160, height=120, servo="st3215-hs", seed=0)
+    hub = _FrameHub()
+    try:
+        client = TestClient(create_playground_app(session, hub))
+
+        # Before any frame is published, /frame.jpg returns 503.
+        assert client.get("/frame.jpg").status_code == 503
+
+        # Index HTML and state JSON.
+        res_html = client.get("/")
+        assert res_html.status_code == 200
+        assert "ItWalks Playground" in res_html.text
+
+        res_state = client.get("/api/state")
+        assert res_state.status_code == 200
+        assert res_state.json()["object_name"] == "real_desk_lamp"
+        assert len(res_state.json()["joints"]) == 3
+
+        # Joint update via bulk targets + validation errors.
+        res_j = client.post("/api/joints", json={"targets": [-0.1, 0.4, -1.2]})
+        assert res_j.status_code == 200
+        assert res_j.json()["joints"][2]["target"] == pytest.approx(-1.2)
+        assert client.post("/api/joints", json={}).status_code == 400
+        assert client.post("/api/joints", json={"index": 99, "value": 0.0}).status_code == 400
+
+        # Controls and camera.
+        assert client.post("/api/control", json={"action": "pause"}).json()["paused"] is True
+        assert client.post("/api/control", json={"action": "unknown"}).status_code == 400
+        assert client.post("/api/camera", json={"preset": "side"}).json()["camera"]["azimuth"] == pytest.approx(90.0)
+        assert client.post("/api/camera", json={"preset": "bad"}).status_code == 400
+
+        # Published JPEG frame served cleanly.
+        jpeg = session.render_jpeg()
+        hub.publish(jpeg)
+        res_jpg = client.get("/frame.jpg")
+        assert res_jpg.status_code == 200
+        assert res_jpg.content == jpeg
+    finally:
+        hub.close()
         session.close()
 
 

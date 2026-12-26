@@ -1,29 +1,33 @@
 """Interactive local web-based MuJoCo playground with dynamic joint sliders.
 
-Launches a lightweight stdlib HTTP server serving a self-contained web UI and live
+Launches a FastAPI + uvicorn local web server serving a self-contained web UI and live
 MJPEG stream of any registered ItWalks object. Running MuJoCo offscreen on a single
 owner thread avoids macOS ``mjpython`` main-thread viewer constraints while remaining
-cross-platform on macOS, Linux, and Windows.
+cross-platform on macOS, Linux, and Windows, and lays a clean foundation for file
+uploads and WebSocket hold-to-run policy streaming.
 """
 
 from __future__ import annotations
 
+import asyncio
 import io
-import json
 import math
+import socket
 import threading
 import time
 import webbrowser
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
 from typing import Any, Literal, Self
-from urllib.parse import urlparse
 
 import mujoco
 import numpy as np
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from PIL import Image
+from pydantic import BaseModel
 
 from itwalks.env import ItWalksEnv
 from itwalks.scene_builder import (
@@ -632,184 +636,166 @@ class _FrameHub:
             self._cond.notify_all()
 
 
-def _make_handler(
+class JointUpdateRequest(BaseModel):
+    """Request payload for updating one or all actuated joint targets."""
+
+    index: int | None = None
+    value: float | None = None
+    targets: list[float] | None = None
+    normalized: list[float] | None = None
+
+
+class ControlRequest(BaseModel):
+    """Request payload for sandbox simulation controls."""
+
+    action: str
+    seed: int | None = None
+
+
+class CameraRequest(BaseModel):
+    """Request payload for viewport camera orbit, zoom, presets, and tracking."""
+
+    preset: str | None = None
+    azimuth: float | None = None
+    elevation: float | None = None
+    distance: float | None = None
+    delta_azimuth: float | None = None
+    delta_elevation: float | None = None
+    zoom_factor: float | None = None
+    follow: bool | None = None
+
+
+def create_playground_app(
     session: PlaygroundSession,
     hub: _FrameHub,
-) -> type[BaseHTTPRequestHandler]:
-    class PlaygroundRequestHandler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+) -> FastAPI:
+    """Create the FastAPI ASGI application wired to ``session`` and ``hub``."""
+    app = FastAPI(title="ItWalks Playground", docs_url=None, redoc_url=None)
 
-        def log_message(self, format: str, *args: Any) -> None:
-            # Silence per-request access spam in the user's terminal.
-            return
+    def _no_store_json(payload: dict[str, Any]) -> JSONResponse:
+        return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
 
-        def _send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
-            body = json.dumps(payload, allow_nan=False).encode("utf-8")
-            self.send_response(int(status))
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    @app.get("/", response_class=HTMLResponse)
+    @app.get("/index.html", response_class=HTMLResponse)
+    def get_index() -> HTMLResponse:
+        return HTMLResponse(content=_PLAYGROUND_HTML, headers={"Cache-Control": "no-store"})
 
-        def _read_json_body(self) -> dict[str, Any]:
-            length_raw = self.headers.get("Content-Length", "0")
-            try:
-                length = int(length_raw)
-            except ValueError as exc:
-                raise ValueError("Invalid Content-Length header.") from exc
-            if length < 0 or length > 1_048_576:
-                raise ValueError("Request body size out of bounds.")
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                parsed = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError(f"Invalid JSON payload: {exc}") from exc
-            if not isinstance(parsed, dict):
-                raise TypeError("JSON request body must be an object.")
-            return parsed
+    @app.get("/api/state")
+    def get_state() -> JSONResponse:
+        return _no_store_json(session.get_state())
 
-        def do_GET(self) -> None:
-            path = urlparse(self.path).path
-            if path in ("/", "/index.html"):
-                body = _PLAYGROUND_HTML.encode("utf-8")
-                self.send_response(int(HTTPStatus.OK))
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+    @app.get("/frame.jpg")
+    def get_frame() -> Response:
+        frame = hub.latest()
+        if frame is None:
+            raise HTTPException(status_code=503, detail="No frame rendered yet.")
+        return Response(
+            content=frame,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
 
-            if path == "/api/state":
-                self._send_json(session.get_state())
-                return
+    @app.get("/stream.mjpg")
+    async def stream_mjpeg(request: Request) -> StreamingResponse:
+        async def _frame_chunks() -> AsyncIterator[bytes]:
+            last_seq = -1
+            while True:
+                if await request.is_disconnected():
+                    break
+                frame, seq, closed = await asyncio.to_thread(hub.wait_next, last_seq, 0.25)
+                if closed:
+                    break
+                if frame is None or seq == last_seq:
+                    continue
+                last_seq = seq
+                header = (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii")
+                )
+                yield header + frame + b"\r\n"
 
-            if path == "/frame.jpg":
-                frame = hub.latest()
-                if frame is None:
-                    self._send_json({"error": "No frame rendered yet."}, HTTPStatus.SERVICE_UNAVAILABLE)
-                    return
-                self.send_response(int(HTTPStatus.OK))
-                self.send_header("Content-Type", "image/jpeg")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(frame)))
-                self.end_headers()
-                self.wfile.write(frame)
-                return
+        return StreamingResponse(
+            _frame_chunks(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
+            },
+        )
 
-            if path == "/stream.mjpg":
-                self.send_response(int(HTTPStatus.OK))
-                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Connection", "close")
-                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-                self.end_headers()
-                last_seq = -1
-                try:
-                    while True:
-                        frame, seq, closed = hub.wait_next(last_seq, timeout=0.5)
-                        if closed:
-                            break
-                        if frame is None or seq == last_seq:
-                            continue
-                        last_seq = seq
-                        header = (
-                            b"--frame\r\n"
-                            b"Content-Type: image/jpeg\r\n"
-                            + f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii")
-                        )
-                        self.wfile.write(header)
-                        self.wfile.write(frame)
-                        self.wfile.write(b"\r\n")
-                        self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    return
-                return
+    @app.post("/api/joints")
+    def post_joints(req: JointUpdateRequest) -> JSONResponse:
+        try:
+            if req.targets is not None:
+                state = session.set_targets(req.targets)
+            elif req.normalized is not None:
+                state = session.set_normalized_targets(req.normalized)
+            elif req.index is not None and req.value is not None:
+                state = session.set_target(req.index, req.value)
+            else:
+                raise ValueError(
+                    "Provide either {'index', 'value'}, {'targets': [...]}, or {'normalized': [...]}."
+                )
+        except (IndexError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
 
-            self._send_json({"error": f"Unknown endpoint: {path}"}, HTTPStatus.NOT_FOUND)
+    @app.post("/api/control")
+    def post_control(req: ControlRequest) -> JSONResponse:
+        action_name = req.action.strip().lower()
+        try:
+            if action_name == "reset":
+                state = session.reset(seed=req.seed)
+            elif action_name == "zero":
+                state = session.zero_joints()
+            elif action_name == "pause":
+                state = session.set_paused(True)
+            elif action_name == "resume":
+                state = session.set_paused(False)
+            elif action_name == "toggle_pause":
+                state = session.toggle_pause()
+            elif action_name == "step":
+                session.step_once(force=True)
+                state = session.get_state()
+            else:
+                raise ValueError(
+                    f"Unknown control action {action_name!r}. "
+                    "Expected reset, zero, pause, resume, toggle_pause, or step."
+                )
+        except (IndexError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
 
-        def do_POST(self) -> None:
-            path = urlparse(self.path).path
-            try:
-                body = self._read_json_body()
-            except (TypeError, ValueError) as exc:
-                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
+    @app.post("/api/camera")
+    def post_camera(req: CameraRequest) -> JSONResponse:
+        try:
+            state = session.update_camera(
+                preset=req.preset,
+                azimuth=req.azimuth,
+                elevation=req.elevation,
+                distance=req.distance,
+                delta_azimuth=req.delta_azimuth,
+                delta_elevation=req.delta_elevation,
+                zoom_factor=req.zoom_factor,
+                follow=req.follow,
+            )
+        except (IndexError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
 
-            try:
-                if path == "/api/joints":
-                    if "targets" in body:
-                        targets = body["targets"]
-                        if not isinstance(targets, list):
-                            raise ValueError("'targets' must be a list of numbers.")
-                        state = session.set_targets(targets)
-                    elif "normalized" in body:
-                        norm = body["normalized"]
-                        if not isinstance(norm, list):
-                            raise ValueError("'normalized' must be a list of numbers.")
-                        state = session.set_normalized_targets(norm)
-                    elif "index" in body and "value" in body:
-                        state = session.set_target(int(body["index"]), float(body["value"]))
-                    else:
-                        raise ValueError(
-                            "Provide either {'index', 'value'}, {'targets': [...]}, or {'normalized': [...]}."
-                        )
-                    self._send_json(state)
-                    return
-
-                if path == "/api/control":
-                    action_name = str(body.get("action", "")).strip().lower()
-                    if action_name == "reset":
-                        seed_val = body.get("seed")
-                        state = session.reset(seed=int(seed_val) if seed_val is not None else None)
-                    elif action_name == "zero":
-                        state = session.zero_joints()
-                    elif action_name == "pause":
-                        state = session.set_paused(True)
-                    elif action_name == "resume":
-                        state = session.set_paused(False)
-                    elif action_name == "toggle_pause":
-                        state = session.toggle_pause()
-                    elif action_name == "step":
-                        session.step_once(force=True)
-                        state = session.get_state()
-                    else:
-                        raise ValueError(
-                            f"Unknown control action {action_name!r}. "
-                            "Expected reset, zero, pause, resume, toggle_pause, or step."
-                        )
-                    self._send_json(state)
-                    return
-
-                if path == "/api/camera":
-                    state = session.update_camera(
-                        preset=body.get("preset"),
-                        azimuth=body.get("azimuth"),
-                        elevation=body.get("elevation"),
-                        distance=body.get("distance"),
-                        delta_azimuth=body.get("delta_azimuth"),
-                        delta_elevation=body.get("delta_elevation"),
-                        zoom_factor=body.get("zoom_factor"),
-                        follow=body.get("follow"),
-                    )
-                    self._send_json(state)
-                    return
-
-                self._send_json({"error": f"Unknown endpoint: {path}"}, HTTPStatus.NOT_FOUND)
-            except (IndexError, TypeError, ValueError) as exc:
-                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-
-    return PlaygroundRequestHandler
+    return app
 
 
-class _QuietThreadingHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+class _ThreadedUvicornServer(uvicorn.Server):
+    """Uvicorn server subclass that skips OS signal handler registration in worker threads."""
+
+    def install_signal_handlers(self) -> None:
+        return
 
 
 class PlaygroundServer:
-    """Manages the HTTP server lifecycle paired with a ``PlaygroundSession``."""
+    """Manages the FastAPI + uvicorn server lifecycle paired with a ``PlaygroundSession``."""
 
     def __init__(
         self,
@@ -822,11 +808,28 @@ class PlaygroundServer:
         self.session = session
         self.jpeg_quality = int(jpeg_quality)
         self.hub = _FrameHub()
-        handler_cls = _make_handler(session, self.hub)
-        self._httpd = _QuietThreadingHTTPServer((host, int(port)), handler_cls)
-        bound_host, bound_port = self._httpd.server_address[:2]
+        self.app = create_playground_app(session, self.hub)
+
+        # Bind the listening socket eagerly so port=0 resolves synchronously before startup.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, int(port)))
+        sock.listen(128)
+        self._socket: socket.socket | None = sock
+        bound_host, bound_port = sock.getsockname()[:2]
         self.host = str(bound_host)
         self.port = int(bound_port)
+
+        config = uvicorn.Config(
+            self.app,
+            host=self.host,
+            port=self.port,
+            log_level="warning",
+            access_log=False,
+            timeout_keep_alive=2,
+            timeout_graceful_shutdown=1,
+        )
+        self._server = _ThreadedUvicornServer(config)
         self._thread: threading.Thread | None = None
 
     @property
@@ -841,26 +844,42 @@ class PlaygroundServer:
         return jpeg
 
     def start(self) -> Self:
-        """Start serving HTTP requests in a background daemon thread."""
+        """Start serving FastAPI HTTP/WebSocket requests in a background daemon thread."""
         if self._thread is not None:
             return self
+        assert self._socket is not None
+        sock = self._socket
         self._thread = threading.Thread(
-            target=self._httpd.serve_forever,
-            kwargs={"poll_interval": 0.1},
-            name="itwalks-playground-http",
+            target=self._server.run,
+            kwargs={"sockets": [sock]},
+            name="itwalks-playground-uvicorn",
             daemon=True,
         )
         self._thread.start()
+        # Wait briefly until uvicorn finishes ASGI startup so immediate requests succeed.
+        deadline = time.monotonic() + 5.0
+        while not self._server.started and time.monotonic() < deadline:
+            if not self._thread.is_alive():
+                break
+            time.sleep(0.01)
         return self
 
     def stop(self) -> None:
-        """Shut down the HTTP server and wake any active MJPEG stream handlers."""
+        """Shut down uvicorn and wake any active MJPEG stream generators."""
         self.hub.close()
-        self._httpd.shutdown()
-        self._httpd.server_close()
+        self._server.should_exit = True
         if self._thread is not None:
-            self._thread.join(timeout=2.0)
+            self._thread.join(timeout=1.5)
+            if self._thread.is_alive():
+                self._server.force_exit = True
+                self._thread.join(timeout=1.5)
             self._thread = None
+        if self._socket is not None:
+            try:
+                self._socket.close()
+            except OSError:
+                pass
+            self._socket = None
 
     def __enter__(self) -> Self:
         return self.start()
