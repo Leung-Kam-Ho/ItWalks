@@ -783,6 +783,42 @@ def test_domain_randomization_action_delay_fifo() -> None:
         env.close()
 
 
+def test_domain_randomization_fixed_action_delay_and_bounds() -> None:
+    """action_delay_min_steps supports exact fixed latency (e.g. 2 steps) and lower-bounded ranges."""
+    base_spec = get_object_spec("laptop")
+    fixed_env = ItWalksEnv(
+        replace(
+            base_spec,
+            domain_randomization=DomainRandomizationConfig(
+                action_delay_min_steps=2, action_delay_steps=2
+            ),
+        )
+    )
+    bounded_env = ItWalksEnv(
+        replace(
+            base_spec,
+            domain_randomization=DomainRandomizationConfig(
+                action_delay_min_steps=1, action_delay_steps=2
+            ),
+        )
+    )
+    try:
+        for seed in range(10):
+            fixed_env.reset(seed=seed)
+            assert fixed_env.domain_randomization_state["action_delay_steps"] == 2
+
+        bounded_seen: set[int] = set()
+        for seed in range(30):
+            bounded_env.reset(seed=seed)
+            d = bounded_env.domain_randomization_state["action_delay_steps"]
+            assert d in (1, 2)
+            bounded_seen.add(d)
+        assert bounded_seen == {1, 2}
+    finally:
+        fixed_env.close()
+        bounded_env.close()
+
+
 @pytest.mark.parametrize("obs_mode", ["imu", "full", "servo_only"])
 def test_domain_randomization_imu_noise_targets_only_imu_channels(obs_mode: str) -> None:
     """imu_noise_std adds Gaussian noise exclusively to gravity_local and ang_vel_local."""

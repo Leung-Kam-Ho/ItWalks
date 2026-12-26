@@ -265,6 +265,14 @@ def bench_cmd(
         "--plot",
         help="Save a multi-panel PNG of per-joint torque-speed envelopes and torque-vs-time waveforms.",
     ),
+    sim2real: bool = typer.Option(
+        False,
+        "--sim2real",
+        help=(
+            "Run the sim-to-real deployment stress matrix (nominal vs. ±15% mass, "
+            "0.6x/1.0x/1.4x friction, 1–2 step latency, 0.02–0.05 IMU noise, and combined stress)."
+        ),
+    ),
 ) -> None:
     """Run headless multi-seed benchmark, servo telemetry, and stability audit."""
     result = benchmark_object(
@@ -282,6 +290,7 @@ def bench_cmd(
         continuous_ratio=continuous_ratio,
         csv_path=csv_path,
         plot_path=plot_path,
+        sim2real=sim2real,
     )
     if json_output:
         typer.echo(json.dumps(result.to_dict(), indent=2, allow_nan=False))

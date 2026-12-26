@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import mujoco
@@ -16,15 +17,22 @@ from itwalks.bench import (
     MAX_EXPLICIT_KP_RATIO,
     MAX_EXPLICIT_KV_RATIO,
     SERVO_PRESETS,
+    Sim2RealConditionSpec,
     audit_implicitfast_stability,
     benchmark_object,
+    default_sim2real_conditions,
     evaluate_joint_feasibility,
     format_benchmark_report,
     resolve_servo_spec,
 )
 from itwalks.cli import app as cli_app
 from itwalks.ppo import PPOConfig, train_ppo
-from itwalks.registry import ActuatorConfig, ObjectSpec, get_object_spec
+from itwalks.registry import (
+    ActuatorConfig,
+    DomainRandomizationConfig,
+    ObjectSpec,
+    get_object_spec,
+)
 from itwalks.scene_builder import build_single_object_model
 from itwalks.urdf_loader import scaffold_urdf_object
 
@@ -597,3 +605,275 @@ def test_desk_lamp_st3215_spec_stability_and_reward_audit() -> None:
     assert res.servo is not None and res.servo.name == "st3215-hs"
     assert "st3215_env_max" in res.extra_info
     assert "base_in_air" in res.extra_info
+
+
+def test_bench_sim2real_default_matrix_and_servo_verdicts() -> None:
+    """--sim2real runs the full 10-condition stress matrix and classifies PASS, WARN, and FAIL."""
+    default_50hz = default_sim2real_conditions(control_dt=0.02)
+    assert [c.name for c in default_50hz] == [
+        "nominal",
+        "mass_minus_15",
+        "mass_plus_15",
+        "friction_0.6x",
+        "friction_1.4x",
+        "latency_1step",
+        "latency_2step",
+        "imu_noise_0.02",
+        "imu_noise_0.05",
+        "combined",
+    ]
+    labels_by_name = {c.name: c.label for c in default_50hz}
+    assert "20ms" in labels_by_name["latency_1step"]
+    assert "40ms" in labels_by_name["latency_2step"]
+
+    default_25hz = {c.name: c.label for c in default_sim2real_conditions(control_dt=0.04)}
+    assert "40ms" in default_25hz["latency_1step"]
+    assert "80ms" in default_25hz["latency_2step"]
+
+    # 1. Oversized servo -> all 10 conditions pass on laptop (--random, deterministic 100% survival).
+    res_pass = benchmark_object(
+        "laptop",
+        seeds=2,
+        steps=10,
+        random_policy=True,
+        stall_torque=200.0,
+        no_load_rpm=1000.0,
+        sim2real=True,
+    )
+    assert res_pass.sim2real is not None
+    matrix = res_pass.sim2real
+    assert matrix.total_count == 10
+    assert matrix.passed_count == 10
+    assert matrix.warn_count == 0
+    assert matrix.failed_count == 0
+    assert matrix.all_passed is True
+    assert matrix.imu_channels_present is True
+    nom = matrix.conditions[0]
+    assert nom.name == "nominal"
+    assert nom.perturbation == {}
+    assert nom.distance_mean == pytest.approx(res_pass.distance.mean)
+    assert nom.max_env_out_pct == pytest.approx(0.0)
+    assert nom.status == "PASS"
+    assert nom.passed is True
+    assert nom.reasons == []
+    # Verify strict JSON serialization (no NaN/Inf).
+    payload = json.loads(json.dumps(res_pass.to_dict(), allow_nan=False))
+    assert payload["sim2real"]["total_count"] == 10
+    assert len(payload["sim2real"]["conditions"]) == 10
+
+    report_pass = format_benchmark_report(res_pass)
+    assert "Sim-to-Real Deployment Stress Matrix (PASS — 10/10 conditions" in report_pass
+    assert "ENV_OUT%" in report_pass
+    assert "Mass -15% (0.85x)" in report_pass
+    assert "Mass +15% (1.15x)" in report_pass
+    assert "Friction 0.6x" in report_pass
+    assert "Friction 1.4x" in report_pass
+    assert "Latency 1 step (20ms)" in report_pass
+    assert "Latency 2 steps (40ms)" in report_pass
+    assert "IMU noise 0.02 std" in report_pass
+    assert "IMU noise 0.05 std" in report_pass
+    assert "Combined stress" in report_pass
+
+    # 2. Tiny servo -> OVERLOAD FAIL with ENV_OUT% > 0.
+    short_conditions = default_50hz[:3]
+    res_fail = benchmark_object(
+        "laptop",
+        seeds=1,
+        steps=10,
+        random_policy=True,
+        stall_torque=0.05,
+        no_load_rpm=5.0,
+        sim2real_conditions=short_conditions,
+    )
+    assert res_fail.sim2real is not None
+    assert res_fail.sim2real.all_passed is False
+    assert res_fail.sim2real.failed_count == 3
+    for cond in res_fail.sim2real.conditions:
+        assert cond.status == "FAIL"
+        assert cond.passed is False
+        assert "overload" in cond.reasons
+        assert cond.max_env_out_pct is not None and cond.max_env_out_pct > 0.0
+    report_fail = format_benchmark_report(res_fail)
+    assert "Sim-to-Real Deployment Stress Matrix (FAIL" in report_fail
+    assert "FAIL (overload)" in report_fail
+
+    # 3. High stall/speed + tiny continuous_ratio -> THERMAL WARN (no overload, ENV_OUT% == 0).
+    res_warn = benchmark_object(
+        "laptop",
+        seeds=1,
+        steps=10,
+        random_policy=True,
+        stall_torque=200.0,
+        no_load_rpm=1000.0,
+        continuous_ratio=0.0001,
+        sim2real_conditions=short_conditions[:2],
+    )
+    assert res_warn.sim2real is not None
+    assert res_warn.sim2real.failed_count == 0
+    assert res_warn.sim2real.warn_count == 2
+    assert res_warn.sim2real.all_passed is False
+    for cond in res_warn.sim2real.conditions:
+        assert cond.status == "WARN"
+        assert cond.passed is False
+        assert cond.reasons == ["thermal"]
+        assert cond.max_env_out_pct == pytest.approx(0.0)
+    report_warn = format_benchmark_report(res_warn)
+    assert "Sim-to-Real Deployment Stress Matrix (WARN" in report_warn
+    assert "WARN (thermal)" in report_warn
+
+
+def test_bench_sim2real_no_servo_servo_only_dr_isolation_and_validation(tmp_path: Path) -> None:
+    """--sim2real handles no-servo mode, servo_only obs_mode, active DR isolation, and invalid args."""
+    # 1. No servo spec: ENV_OUT% is None / '--' and hint is printed.
+    short_conds = [
+        Sim2RealConditionSpec(name="nominal", label="Nominal (1.0x)", category="baseline"),
+        Sim2RealConditionSpec(
+            name="friction_0.6x",
+            label="Friction 0.6x",
+            category="friction",
+            dr_config=DomainRandomizationConfig(friction_scale=(0.6, 0.6)),
+        ),
+    ]
+    res_no_servo = benchmark_object(
+        "laptop",
+        seeds=2,
+        steps=8,
+        random_policy=True,
+        sim2real_conditions=short_conds,
+    )
+    assert res_no_servo.sim2real is not None
+    for c in res_no_servo.sim2real.conditions:
+        assert c.max_env_out_pct is None
+        assert c.servo_status is None
+    report_no_servo = format_benchmark_report(res_no_servo)
+    assert "pass --servo <preset>" in report_no_servo
+
+    # 2. servo_only obs_mode records imu_channels_present=False and prints the note.
+    servo_only_spec = replace(get_object_spec("laptop"), obs_mode="servo_only")
+    res_servo_only = benchmark_object(
+        servo_only_spec,
+        seeds=1,
+        steps=6,
+        random_policy=True,
+        sim2real_conditions=short_conds,
+    )
+    assert res_servo_only.sim2real is not None
+    assert res_servo_only.sim2real.imu_channels_present is False
+    assert "obs_mode='servo_only' has no IMU channels" in format_benchmark_report(res_servo_only)
+
+    # 3. Combining domain_randomization=True (with active spec DR) + sim2real still evaluates an
+    #    unperturbed nominal baseline inside the matrix.
+    dr_spec = replace(
+        get_object_spec("laptop"),
+        domain_randomization=DomainRandomizationConfig(
+            friction_scale=(0.5, 0.5),
+            mass_scale=(1.4, 1.4),
+        ),
+    )
+    res_pure_nom = benchmark_object("laptop", seeds=2, steps=10, random_policy=True)
+    res_dr_plus_s2r = benchmark_object(
+        dr_spec,
+        seeds=2,
+        steps=10,
+        random_policy=True,
+        domain_randomization=True,
+        sim2real_conditions=short_conds,
+    )
+    assert res_dr_plus_s2r.sim2real is not None
+    matrix_nom = res_dr_plus_s2r.sim2real.conditions[0]
+    assert matrix_nom.distance_mean == pytest.approx(res_pure_nom.distance.mean, abs=1e-9)
+    assert matrix_nom.rms_torque == pytest.approx(res_pure_nom.telemetry.rms_torque, abs=1e-9)
+
+    # 4. Survival failure verdict on synthetic terminating reward.
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="s2r_fail_surv", objects_dir=tmp_path)
+    (dest / "reward.py").write_text(
+        """from __future__ import annotations
+
+def compute_reward(ctx):
+    return 1.0, ctx.step_count >= 3, {}
+""",
+        encoding="utf-8",
+    )
+    surv_spec = get_object_spec("s2r_fail_surv", objects_dir=tmp_path)
+    res_surv_fail = benchmark_object(
+        surv_spec,
+        seeds=2,
+        steps=8,
+        random_policy=True,
+        sim2real_conditions=short_conds[:1],
+    )
+    assert res_surv_fail.sim2real is not None
+    assert res_surv_fail.sim2real.conditions[0].status == "FAIL"
+    assert "surv" in res_surv_fail.sim2real.conditions[0].reasons
+
+    # 5. Argument validation.
+    with pytest.raises(ValueError, match="sim2real_conditions"):
+        benchmark_object("laptop", seeds=1, steps=5, random_policy=True, sim2real_conditions=[])
+    with pytest.raises(ValueError, match="sim2real_min_survival"):
+        benchmark_object("laptop", seeds=1, steps=5, random_policy=True, sim2real_min_survival=1.5)
+    with pytest.raises(ValueError, match="sim2real_min_distance_ratio"):
+        benchmark_object(
+            "laptop", seeds=1, steps=5, random_policy=True, sim2real_min_distance_ratio=-0.1
+        )
+
+
+def test_bench_sim2real_cli_table_and_json() -> None:
+    """`itwalks bench --sim2real` works via CLI in both table and --json modes alongside --servo."""
+    runner = CliRunner()
+
+    res_table = runner.invoke(
+        cli_app,
+        [
+            "bench",
+            "desk_lamp",
+            "--random",
+            "--seeds",
+            "1",
+            "--steps",
+            "8",
+            "--servo",
+            "st3215-hs",
+            "--sim2real",
+        ],
+    )
+    assert res_table.exit_code == 0, res_table.output
+    assert "Sim-to-Real Deployment Stress Matrix" in res_table.output
+    assert "Feetech ST3215-HS (12V)" in res_table.output
+    assert "Nominal (1.0x)" in res_table.output
+    assert "Combined stress" in res_table.output
+
+    res_json = runner.invoke(
+        cli_app,
+        [
+            "bench",
+            "laptop",
+            "--random",
+            "--seeds",
+            "1",
+            "--steps",
+            "8",
+            "--servo",
+            "st3215-hs",
+            "--sim2real",
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.output)
+    s2r = payload["sim2real"]
+    assert s2r is not None
+    assert s2r["total_count"] == 10
+    assert s2r["passed_count"] + s2r["warn_count"] + s2r["failed_count"] == 10
+    assert s2r["all_passed"] == (s2r["passed_count"] == 10)
+    assert [c["name"] for c in s2r["conditions"]] == [
+        c.name for c in default_sim2real_conditions()
+    ]
+
+    # Without --sim2real, payload["sim2real"] is None.
+    res_plain = runner.invoke(
+        cli_app,
+        ["bench", "laptop", "--random", "--seeds", "1", "--steps", "6", "--json"],
+    )
+    assert res_plain.exit_code == 0, res_plain.output
+    assert json.loads(res_plain.output)["sim2real"] is None

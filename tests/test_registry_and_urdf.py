@@ -1049,6 +1049,7 @@ def test_domain_randomization_yaml_parsing_and_validation(tmp_path: Path) -> Non
         domain_randomization={
             "friction_scale": [0.6, 1.4],
             "mass_scale": [0.85, 1.15],
+            "action_delay_min_steps": 1,
             "action_delay_steps": 2,
             "imu_noise_std": 0.02,
             "push_interval_steps": 100,
@@ -1063,6 +1064,7 @@ def test_domain_randomization_yaml_parsing_and_validation(tmp_path: Path) -> Non
     assert dr.is_active is True
     assert dr.friction_scale == (0.6, 1.4)
     assert dr.mass_scale == (0.85, 1.15)
+    assert dr.action_delay_min_steps == 1
     assert dr.action_delay_steps == 2
     assert dr.imu_noise_std == pytest.approx(0.02)
     assert dr.push_interval_steps == 100
@@ -1093,6 +1095,9 @@ def test_domain_randomization_yaml_parsing_and_validation(tmp_path: Path) -> Non
         ({"action_delay_steps": -1}, ValueError),
         ({"action_delay_steps": 1.5}, TypeError),
         ({"action_delay_steps": True}, TypeError),
+        ({"action_delay_min_steps": -1, "action_delay_steps": 1}, ValueError),
+        ({"action_delay_min_steps": 2, "action_delay_steps": 1}, ValueError),
+        ({"action_delay_min_steps": True, "action_delay_steps": 1}, TypeError),
         ({"imu_noise_std": -0.01}, ValueError),
         ({"imu_noise_std": float("nan")}, ValueError),
         ({"imu_noise_std": False}, TypeError),

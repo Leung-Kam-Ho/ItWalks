@@ -239,14 +239,17 @@ class ItWalksEnv(gym.Env):
         mass_changed = False
         if dr.friction_scale is not None:
             lo, hi = dr.friction_scale
-            friction_scale = float(self.np_random.uniform(lo, hi))
+            friction_scale = float(lo) if lo == hi else float(self.np_random.uniform(lo, hi))
             self.model.geom_friction[:] = self._nominal_geom_friction * friction_scale
             self._active_friction_scale = friction_scale
             self._dr_dirty = True
 
         if dr.mass_scale is not None and len(self._mass_body_ids) > 0:
             lo, hi = dr.mass_scale
-            scales = self.np_random.uniform(lo, hi, size=len(self._mass_body_ids))
+            if lo == hi:
+                scales = np.full(len(self._mass_body_ids), float(lo), dtype=np.float64)
+            else:
+                scales = self.np_random.uniform(lo, hi, size=len(self._mass_body_ids))
             self.model.body_mass[self._mass_body_ids] = (
                 self._nominal_body_mass[self._mass_body_ids] * scales
             )
@@ -261,7 +264,12 @@ class ItWalksEnv(gym.Env):
             mujoco.mj_setConst(self.model, self.data)
 
         if dr.action_delay_steps > 0:
-            delay = int(self.np_random.integers(0, dr.action_delay_steps + 1))
+            if dr.action_delay_min_steps == dr.action_delay_steps:
+                delay = int(dr.action_delay_steps)
+            else:
+                delay = int(
+                    self.np_random.integers(dr.action_delay_min_steps, dr.action_delay_steps + 1)
+                )
             self._active_action_delay = delay
             self._action_delay_queue = deque(
                 np.zeros(self.act_dim, dtype=np.float32) for _ in range(delay)

@@ -221,6 +221,7 @@ Run a headless multi-seed evaluation, per-joint generalized torque/speed/power t
 | `--continuous-ratio FLOAT` | `0.30` | Continuous thermal torque limit as a fraction of stall torque (`tau_rms <= ratio * tau_stall`) |
 | `--csv PATH` | `None` | Export per-step `(seed, step, time, joint, pos, vel, torque, power, saturated)` rows to CSV |
 | `--plot PATH` | `None` | Render a multi-panel PNG of per-joint torque–speed envelopes and torque-vs-time waveforms |
+| `--sim2real` | `False` | Run the sim-to-real deployment stress matrix (nominal vs. `±15%` mass, `0.6×`/`1.0×`/`1.4×` friction, `1–2` step latency, `0.02–0.05` IMU noise, and combined stress) alongside the chosen `--servo` audit |
 
 **Built-in `--servo` presets** (checked against peak stall torque, no-load speed, linear DC/BLDC envelope `|tau|/tau_stall + |omega|/omega_noload <= 1`, and RMS thermal duty `OK` / `THERMAL WARN` / `OVERLOAD`):
 
@@ -237,6 +238,9 @@ Run a headless multi-seed evaluation, per-joint generalized torque/speed/power t
 ```bash
 # Audit a trained policy against a Feetech ST3215-HS (12V) preset and export envelope PNG + per-step CSV
 uv run itwalks bench desk_lamp_st3215 --servo st3215-hs --plot renders/desk_lamp_st3215_envelope.png --csv renders/desk_lamp_st3215_telemetry.csv
+
+# Run the sim-to-real deployment stress matrix alongside the Feetech ST3215-HS servo audit
+uv run itwalks bench real_desk_lamp --servo st3215-hs --sim2real
 
 # Audit against custom servo limits and emit machine-readable JSON
 uv run itwalks bench desk_lamp --stall-torque 15.0 --no-load-rpm 120 --continuous-ratio 0.30 --json
