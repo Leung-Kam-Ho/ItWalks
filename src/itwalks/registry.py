@@ -83,6 +83,7 @@ class DomainRandomizationConfig:
     friction_scale: tuple[float, float] | None = None
     mass_scale: tuple[float, float] | None = None
     action_delay_steps: int = 0
+    action_delay_min_steps: int = 0
     imu_noise_std: float = 0.0
     push_interval_steps: int = 0
     push_vel_std: float = 0.0
@@ -103,6 +104,14 @@ class DomainRandomizationConfig:
         self.action_delay_steps = _validate_non_negative_int(
             self.action_delay_steps, "domain_randomization.action_delay_steps"
         )
+        self.action_delay_min_steps = _validate_non_negative_int(
+            self.action_delay_min_steps, "domain_randomization.action_delay_min_steps"
+        )
+        if self.action_delay_min_steps > self.action_delay_steps:
+            raise ValueError(
+                "domain_randomization.action_delay_min_steps must be <= action_delay_steps, "
+                f"got {self.action_delay_min_steps} > {self.action_delay_steps}"
+            )
         self.imu_noise_std = _validate_non_negative_float(
             self.imu_noise_std, "domain_randomization.imu_noise_std"
         )
@@ -134,6 +143,7 @@ _DOMAIN_RANDOMIZATION_KEYS = frozenset(
         "friction_scale",
         "mass_scale",
         "action_delay_steps",
+        "action_delay_min_steps",
         "imu_noise_std",
         "push_interval_steps",
         "push_vel_std",
@@ -196,6 +206,7 @@ def _parse_domain_randomization(
         friction_scale=raw.get("friction_scale"),
         mass_scale=raw.get("mass_scale"),
         action_delay_steps=raw.get("action_delay_steps", 0),
+        action_delay_min_steps=raw.get("action_delay_min_steps", 0),
         imu_noise_std=raw.get("imu_noise_std", 0.0),
         push_interval_steps=raw.get("push_interval_steps", 0),
         push_vel_std=raw.get("push_vel_std", 0.0),
