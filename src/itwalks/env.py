@@ -15,6 +15,7 @@ from itwalks.registry import (
     ObjectSpec,
     ObsMode,
     get_object_spec,
+    validate_action_name,
     validate_obs_mode,
     validate_phase_clock_hz,
 )
@@ -54,11 +55,18 @@ class ItWalksEnv(gym.Env):
         pov_body: str | None = None,
         pov_axis: str = "+x",
         pov_fov: float = 70.0,
+        action: str | None = None,
     ) -> None:
         super().__init__()
-        self.spec_obj: ObjectSpec = (
-            get_object_spec(object_spec) if isinstance(object_spec, str) else object_spec
-        )
+        if isinstance(object_spec, str):
+            self.spec_obj: ObjectSpec = get_object_spec(object_spec, action=action)
+        else:
+            if action is not None and validate_action_name(action) != object_spec.action:
+                raise ValueError(
+                    f"Conflicting action={action!r} passed with ObjectSpec(name={object_spec.name!r}, "
+                    f"action={object_spec.action!r})."
+                )
+            self.spec_obj = object_spec
         self.obs_mode: ObsMode = validate_obs_mode(
             obs_mode if obs_mode is not None else self.spec_obj.obs_mode
         )

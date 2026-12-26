@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +15,29 @@ import yaml
 ObsMode = Literal["full", "imu", "servo_only"]
 VALID_OBS_MODES: tuple[ObsMode, ...] = ("full", "imu", "servo_only")
 DEFAULT_PHASE_CLOCK_HZ: tuple[float, float] = (1.0, 2.5)
+ACTIONS_SUBDIR = "actions"
+_ACTION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_DISALLOWED_ACTION_YAML_KEYS = frozenset({"name", "model"})
+
+
+def validate_action_name(action: str) -> str:
+    """Validate an action name for ``objects/<object>/actions/<action>/``."""
+    if not isinstance(action, str):
+        raise TypeError(f"action must be a string, got {type(action).__name__}.")
+    cleaned = action.strip()
+    if not cleaned or cleaned != action or not _ACTION_NAME_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid action name {action!r}. Action names must start with an alphanumeric "
+            "character and contain only letters, digits, underscores, or hyphens."
+        )
+    return cleaned
+
+
+def format_cli_target(object_name: str, action: str | None = None) -> str:
+    """Format an object (and optional ``--action``) for CLI hints and messages."""
+    if action is not None:
+        return f"{object_name} --action {action}"
+    return object_name
 
 
 def validate_obs_mode(obs_mode: str) -> ObsMode:
@@ -221,6 +245,7 @@ class ObjectSpec:
     display_name: str
     caption: str
     format: Literal["urdf", "mjcf"]
+    action: str | None = None
     model_path: Path | None = None
     model_xml: str | None = None
     reward_path: Path | None = None
@@ -248,6 +273,8 @@ class ObjectSpec:
     domain_randomization: DomainRandomizationConfig | None = None
 
     def __post_init__(self) -> None:
+        if self.action is not None:
+            self.action = validate_action_name(self.action)
         self.phase_clock_hz = validate_phase_clock_hz(self.phase_clock_hz)
 
 
@@ -296,16 +323,86 @@ def _parse_actuator(raw: dict) -> ActuatorConfig:
     )
 
 
-def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
-    """Load an ObjectSpec from an object directory containing object.yaml + model.{urdf,xml}."""
+def _is_action_dir(path: Path) -> bool:
+    """Return True if ``path`` is a valid action directory with reward.py or action.yaml."""
+    return (
+        path.is_dir()
+        and _ACTION_NAME_RE.match(path.name) is not None
+        and ((path / "reward.py").is_file() or (path / "action.yaml").is_file())
+    )
+
+
+def list_object_actions(
+    name_or_dir: str | Path,
+    objects_dir: Path | None = None,
+) -> list[str]:
+    """Return sorted action names defined under ``objects/<name>/actions/``."""
+    if isinstance(name_or_dir, Path):
+        obj_dir = name_or_dir
+    else:
+        root = objects_dir or get_objects_dir()
+        obj_dir = root / name_or_dir
+
+    actions_root = obj_dir / ACTIONS_SUBDIR
+    if not actions_root.is_dir():
+        return []
+
+    return [child.name for child in sorted(actions_root.iterdir()) if _is_action_dir(child)]
+
+
+def load_object_from_dir(obj_dir: Path, action: str | None = None) -> ObjectSpec:
+    """Load an ObjectSpec from an object directory containing object.yaml + model.{urdf,xml}.
+
+    When ``action`` is provided, loads ``actions/<action>/`` overrides (optional ``action.yaml``
+    and/or ``reward.py``) merged onto the base ``object.yaml``.
+    """
     cfg_path = obj_dir / "object.yaml"
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Missing object.yaml in {obj_dir}")
 
-    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-    name = str(data.get("name", obj_dir.name))
+    base_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(base_data, dict):
+        raise TypeError(f"object.yaml must be a mapping in {cfg_path}, got {type(base_data).__name__}")
+    name = str(base_data.get("name", obj_dir.name))
 
-    model_file = data.get("model")
+    resolved_action: str | None = None
+    action_dir: Path | None = None
+    action_cfg_path: Path | None = None
+    action_data: dict[str, Any] = {}
+    if action is not None:
+        resolved_action = validate_action_name(action)
+        action_dir = obj_dir / ACTIONS_SUBDIR / resolved_action
+        if not _is_action_dir(action_dir):
+            available = list_object_actions(obj_dir)
+            if available:
+                raise KeyError(
+                    f"Unknown action '{resolved_action}' for object '{name}'. "
+                    f"Available actions: {', '.join(available)}."
+                )
+            raise KeyError(
+                f"Unknown action '{resolved_action}' for object '{name}'. "
+                f"Object '{name}' defines no actions under {obj_dir / ACTIONS_SUBDIR}."
+            )
+        candidate_action_cfg = action_dir / "action.yaml"
+        if candidate_action_cfg.is_file():
+            action_cfg_path = candidate_action_cfg
+            loaded_action = yaml.safe_load(candidate_action_cfg.read_text(encoding="utf-8")) or {}
+            if not isinstance(loaded_action, dict):
+                raise TypeError(
+                    f"action.yaml must be a mapping in {candidate_action_cfg}, "
+                    f"got {type(loaded_action).__name__}"
+                )
+            disallowed = sorted(set(loaded_action.keys()) & _DISALLOWED_ACTION_YAML_KEYS)
+            if disallowed:
+                raise ValueError(
+                    f"action.yaml in {candidate_action_cfg} cannot override "
+                    f"{', '.join(disallowed)}; actions share the parent object's identity and model."
+                )
+            action_data = loaded_action
+
+    data: dict[str, Any] = {**base_data, **action_data}
+
+    model_file = base_data.get("model")
     if model_file:
         model_path = (obj_dir / model_file).resolve()
     elif (obj_dir / "model.urdf").is_file():
@@ -323,15 +420,32 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         else None
     )
 
-    reward_file = data.get("reward")
-    if reward_file:
-        reward_path: Path | None = (obj_dir / reward_file).resolve()
-        if not reward_path.is_file():
-            raise FileNotFoundError(f"Configured reward file not found: {reward_path}")
-    elif (obj_dir / "reward.py").is_file():
-        reward_path = (obj_dir / "reward.py").resolve()
+    reward_path: Path | None = None
+    if action_dir is not None:
+        if "reward" in action_data:
+            action_reward_file = action_data["reward"]
+            if action_reward_file is not None:
+                reward_path = (action_dir / str(action_reward_file)).resolve()
+                if not reward_path.is_file():
+                    raise FileNotFoundError(f"Configured action reward file not found: {reward_path}")
+        elif (action_dir / "reward.py").is_file():
+            reward_path = (action_dir / "reward.py").resolve()
+        else:
+            base_reward_file = base_data.get("reward")
+            if base_reward_file:
+                reward_path = (obj_dir / base_reward_file).resolve()
+                if not reward_path.is_file():
+                    raise FileNotFoundError(f"Configured reward file not found: {reward_path}")
+            elif (obj_dir / "reward.py").is_file():
+                reward_path = (obj_dir / "reward.py").resolve()
     else:
-        reward_path = None
+        reward_file = base_data.get("reward")
+        if reward_file:
+            reward_path = (obj_dir / reward_file).resolve()
+            if not reward_path.is_file():
+                raise FileNotFoundError(f"Configured reward file not found: {reward_path}")
+        elif (obj_dir / "reward.py").is_file():
+            reward_path = (obj_dir / "reward.py").resolve()
 
     actuators = [_parse_actuator(a) for a in data.get("actuators", [])]
     obs_mode = validate_obs_mode(str(data.get("obs_mode", "imu")))
@@ -343,8 +457,23 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         if phase_clock_raw is not None
         else DEFAULT_PHASE_CLOCK_HZ
     )
+    dr_source_path = (
+        action_cfg_path
+        if action_cfg_path is not None and "domain_randomization" in action_data
+        else cfg_path
+    )
     domain_randomization = _parse_domain_randomization(
-        data.get("domain_randomization"), cfg_path
+        data.get("domain_randomization"), dr_source_path
+    )
+    envs_source_path = (
+        action_cfg_path
+        if action_cfg_path is not None and "default_envs" in action_data
+        else cfg_path
+    )
+    hidden_source_path = (
+        action_cfg_path
+        if action_cfg_path is not None and "default_hidden_dim" in action_data
+        else cfg_path
     )
 
     return ObjectSpec(
@@ -352,6 +481,7 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         display_name=str(data.get("display_name", name.replace("_", " ").title())),
         caption=str(data.get("caption", "trying its best to walk")),
         format=fmt,
+        action=resolved_action,
         model_path=model_path,
         reward_path=reward_path,
         spawn_z=float(data.get("spawn_z", 0.5)),
@@ -366,8 +496,10 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         ),
         self_collision=bool(data.get("self_collision", False)),
         default_steps=int(data.get("default_steps", 250_000)),
-        default_envs=_parse_optional_positive_int(data, "default_envs", cfg_path),
-        default_hidden_dim=_parse_optional_positive_int(data, "default_hidden_dim", cfg_path),
+        default_envs=_parse_optional_positive_int(data, "default_envs", envs_source_path),
+        default_hidden_dim=_parse_optional_positive_int(
+            data, "default_hidden_dim", hidden_source_path
+        ),
         frame_skip=int(data.get("frame_skip", 5)),
         episode_steps=int(data.get("episode_steps", 500)),
         obs_mode=obs_mode,
@@ -396,16 +528,27 @@ def list_objects(objects_dir: Path | None = None) -> list[ObjectSpec]:
     return specs
 
 
-def get_object_spec(name: str, objects_dir: Path | None = None) -> ObjectSpec:
-    """Resolve an object by directory name, or dynamically build `random_blob_<seed>`."""
+def get_object_spec(
+    name: str,
+    objects_dir: Path | None = None,
+    action: str | None = None,
+) -> ObjectSpec:
+    """Resolve an object by directory name (with optional action), or build `random_blob_<seed>`."""
     root = objects_dir or get_objects_dir()
     candidate = root / name
     if candidate.is_dir() and (candidate / "object.yaml").is_file():
-        return load_object_from_dir(candidate)
+        return load_object_from_dir(candidate, action=action)
 
     if name.startswith("random_blob_"):
         seed_str = name.removeprefix("random_blob_")
         if seed_str.isdigit():
+            if action is not None:
+                validated_action = validate_action_name(action)
+                raise KeyError(
+                    f"Unknown action '{validated_action}' for procedural object '{name}'. "
+                    f"Save the blob first with `itwalks generate-blob --seed {seed_str}` "
+                    f"and add `objects/{name}/{ACTIONS_SUBDIR}/{validated_action}/`."
+                )
             from itwalks.blob_generator import build_random_blob_spec
 
             return build_random_blob_spec(seed=int(seed_str))

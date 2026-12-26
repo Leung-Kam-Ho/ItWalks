@@ -598,6 +598,33 @@ def compute_reward(ctx: RewardContext):
 - **Available on `ctx` (`RewardContext`)**: `pos`, `prev_pos`, `forward_vel`, `lateral_vel`, `action`, `prev_action`, `upright`, `heading_cos`, `root_rot`, `joint_pos`, `joint_vel`, `step_count`, `dt`, `start_x`, `train_progress` (`0.0 → 1.0` during fresh PPO training, `1.0` during eval/bench/`--resume`), plus raw `model`, `data`, `obj_slice`, and `spec`.
 - **Return formats**: `float` (reward only), `(reward, terminated)`, or `(reward, terminated, extra_info)`.
 
+#### Multiple Named Actions per Object (`actions/<action>/`)
+
+To train multiple distinct behaviors on the same physical model without duplicating its URDF/meshes, add an `actions/<action>/` subfolder inside `objects/<object>/`:
+
+```text
+objects/real_desk_lamp/
+├── model.urdf
+├── object.yaml              # shared model, actuators, spawn, obs_mode
+├── reward.py                # optional default action (backwards compatible)
+└── actions/
+    ├── hop/
+    │   ├── reward.py        # action-specific compute_reward(ctx)
+    │   └── action.yaml      # optional overrides (caption, phase_clock_hz, default_steps, domain_randomization, ...)
+    └── wave/
+        └── reward.py
+```
+
+Pass `--action <name>` to train, evaluate, benchmark, render, audit collisions, or export each action independently (saved to `checkpoints/<object>/<action>/` and `exports/<object>/<action>/`):
+
+```bash
+uv run itwalks list
+uv run itwalks train real_desk_lamp --action hop
+uv run itwalks bench real_desk_lamp --action hop --servo st3215-hs
+uv run itwalks render real_desk_lamp --action hop
+uv run itwalks export real_desk_lamp --action hop
+```
+
 ---
 
 ## Development & Tests
