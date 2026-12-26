@@ -12,27 +12,52 @@ from __future__ import annotations
 import asyncio
 import io
 import math
+import os
 import socket
+import tempfile
 import threading
 import time
+import warnings
 import webbrowser
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Self
 
 import mujoco
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from PIL import Image
 from pydantic import BaseModel
 
 from itwalks.env import ItWalksEnv
+from itwalks.ppo import (
+    ActorCritic,
+    RunningMeanStd,
+    default_checkpoint_path,
+    load_policy,
+    resolve_checkpoint_phase_clock_hz,
+    select_policy_action,
+    warn_on_ctrlrange_drift,
+)
+from itwalks.registry import ObsMode, validate_obs_mode
 from itwalks.scene_builder import (
+    compute_object_observation,
+    describe_observation_layout,
     extract_actuator_labels,
     extract_ctrlrange,
+    map_normalized_action,
     set_neutral_actuator_ctrl,
 )
 from itwalks.servo import (
@@ -49,6 +74,7 @@ DEFAULT_PLAYGROUND_WIDTH = 960
 DEFAULT_PLAYGROUND_HEIGHT = 600
 DEFAULT_PLAYGROUND_FPS = 30
 DEFAULT_JPEG_QUALITY = 82
+MAX_POLICY_UPLOAD_BYTES = 100 * 1024 * 1024
 
 CameraPreset = Literal["3/4", "front", "side", "back", "top"]
 CAMERA_PRESETS: tuple[CameraPreset, ...] = ("3/4", "front", "side", "back", "top")
@@ -147,6 +173,28 @@ class CameraState:
         }
 
 
+@dataclass(frozen=True)
+class LoadedPolicy:
+    """Validated PPO checkpoint loaded into a ``PlaygroundSession``."""
+
+    agent: ActorCritic
+    obs_rms: RunningMeanStd
+    obs_mode: ObsMode
+    phase_clock_hz: tuple[float, float]
+    obs_dim: int
+    act_dim: int
+    hidden_dim: int
+    label: str
+    path: str
+    source: Literal["path", "upload"]
+    ckpt_object_name: str | None = None
+    action: str | None = None
+    mean_distance: float | None = None
+    mean_return: float | None = None
+    global_step: int | None = None
+    warnings: tuple[str, ...] = ()
+
+
 class PlaygroundSession:
     """Thread-safe interactive MuJoCo sandbox session for any registered ItWalks object."""
 
@@ -159,6 +207,9 @@ class PlaygroundSession:
         fps: int = DEFAULT_PLAYGROUND_FPS,
         servo: str | ServoSpec | None = None,
         seed: int = 0,
+        checkpoint_path: str | Path | None = None,
+        checkpoint_dir: str | Path | None = None,
+        stochastic: bool = False,
     ) -> None:
         if width < 64 or height < 64:
             raise ValueError(f"Viewport size must be at least 64x64; got {width}x{height}.")
@@ -196,7 +247,21 @@ class PlaygroundSession:
         self._step_count: int = 0
         self._closed: bool = False
 
+        self._policy: LoadedPolicy | None = None
+        self._policy_active: bool = False
+        self._stochastic: bool = bool(stochastic)
+        self._policy_prev_action = np.zeros(len(self.joint_specs), dtype=np.float32)
+        self._policy_step_count: int = 0
+        self._policy_lease_deadline: float | None = None
+
         self.reset(seed=self.seed)
+
+        if checkpoint_path is not None:
+            self.load_policy_checkpoint(checkpoint_path)
+        elif checkpoint_dir is not None:
+            auto_ckpt = default_checkpoint_path(self.env.spec_obj.name, checkpoint_dir)
+            if auto_ckpt.is_file():
+                self.load_policy_checkpoint(auto_ckpt)
 
     def _build_joint_specs(self) -> tuple[JointSliderSpec, ...]:
         model = self.env.model
@@ -272,6 +337,247 @@ class PlaygroundSession:
         with self._lock:
             return self._targets.copy()
 
+    @property
+    def policy(self) -> LoadedPolicy | None:
+        with self._lock:
+            return self._policy
+
+    @property
+    def policy_active(self) -> bool:
+        with self._lock:
+            return self._policy_active
+
+    @property
+    def stochastic(self) -> bool:
+        with self._lock:
+            return self._stochastic
+
+    def _sync_prev_action_from_targets_locked(self) -> np.ndarray:
+        return np.array(
+            [
+                ctrl_to_normalized(float(self._targets[spec.index]), spec.ctrl_low, spec.ctrl_high)
+                for spec in self.joint_specs
+            ],
+            dtype=np.float32,
+        )
+
+    def _sync_targets_to_current_joints_locked(self) -> None:
+        """Hold current physical joint angles for position actuators (neutral otherwise)."""
+        data = self.env.data
+        for spec in self.joint_specs:
+            if spec.is_position and spec.binding is not None:
+                raw_q = float(data.qpos[spec.binding.qpos_adr])
+                if math.isfinite(raw_q):
+                    self._targets[spec.index] = clamp_ctrl(raw_q, spec.ctrl_low, spec.ctrl_high)
+                else:
+                    self._targets[spec.index] = spec.neutral
+            else:
+                self._targets[spec.index] = spec.neutral
+        if len(self.env.obj_slice.actuator_ids) > 0:
+            data.ctrl[self.env.obj_slice.actuator_ids] = self._targets
+            if not self._unstable:
+                mujoco.mj_forward(self.env.model, data)
+
+    def _release_policy_locked(self) -> None:
+        if self._policy_active:
+            self._policy_active = False
+            self._policy_lease_deadline = None
+            self._sync_targets_to_current_joints_locked()
+
+    def load_policy_checkpoint(
+        self,
+        checkpoint_path: str | Path,
+        *,
+        label: str | None = None,
+        source: Literal["path", "upload"] = "path",
+    ) -> dict[str, Any]:
+        """Load and validate a `.pt` PPO checkpoint for hold-to-run closed-loop execution."""
+        path = Path(checkpoint_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Policy checkpoint not found: {path}")
+
+        try:
+            agent, obs_rms, ckpt_meta = load_policy(path, device="cpu")
+        except Exception as exc:
+            raise ValueError(f"Failed to load policy checkpoint '{label or path}': {exc}") from exc
+
+        obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
+        phase_clock_hz = resolve_checkpoint_phase_clock_hz(ckpt_meta)
+        ckpt_act_dim = int(agent.actor_logstd.shape[1])
+        expected_act_dim = len(self.joint_specs)
+        if ckpt_act_dim != expected_act_dim:
+            raise ValueError(
+                f"Checkpoint act_dim ({ckpt_act_dim}) does not match object "
+                f"'{self.env.spec_obj.name}' act_dim ({expected_act_dim})."
+            )
+
+        obs_layout = describe_observation_layout(
+            obs_mode, len(self.env.obj_slice.joint_qpos_adrs), expected_act_dim
+        )
+        env_obs_dim = sum(int(entry["size"]) for entry in obs_layout)
+        ckpt_obs_dim = int(obs_rms.mean.shape[0])
+        if ckpt_obs_dim != env_obs_dim and ckpt_obs_dim + 4 != env_obs_dim:
+            raise ValueError(
+                f"Checkpoint obs_dim ({ckpt_obs_dim}) for obs_mode='{obs_mode}' does not match "
+                f"object '{self.env.spec_obj.name}' obs_dim ({env_obs_dim})."
+            )
+
+        display_path = label if (source == "upload" and label is not None) else str(path)
+        display_label = label if label is not None else path.name
+
+        warning_messages: list[str] = []
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UserWarning)
+            warn_on_ctrlrange_drift(
+                ckpt_meta,
+                extract_ctrlrange(self.env.obj_slice),
+                object_name=self.env.spec_obj.name,
+                checkpoint_path=display_path,
+                actuator_labels=extract_actuator_labels(self.env.model, self.env.obj_slice),
+                stacklevel=2,
+            )
+        for item in caught:
+            msg = str(item.message)
+            warning_messages.append(msg)
+            warnings.warn(msg, UserWarning, stacklevel=2)
+
+        if "imu_body" in ckpt_meta:
+            ckpt_imu_body = ckpt_meta.get("imu_body")
+            if ckpt_imu_body != self.env.spec_obj.imu_body:
+                imu_msg = (
+                    f"[ItWalks] Checkpoint '{display_path}' was trained with "
+                    f"imu_body={ckpt_imu_body!r}, but '{self.env.spec_obj.name}' uses "
+                    f"imu_body={self.env.spec_obj.imu_body!r}."
+                )
+                warning_messages.append(imu_msg)
+                warnings.warn(imu_msg, UserWarning, stacklevel=2)
+
+        raw_mean_dist = ckpt_meta.get("mean_distance")
+        raw_mean_ret = ckpt_meta.get("mean_return")
+        raw_global_step = ckpt_meta.get("global_step")
+
+        loaded = LoadedPolicy(
+            agent=agent,
+            obs_rms=obs_rms,
+            obs_mode=obs_mode,
+            phase_clock_hz=phase_clock_hz,
+            obs_dim=ckpt_obs_dim,
+            act_dim=ckpt_act_dim,
+            hidden_dim=int(ckpt_meta.get("hidden_dim", 128)),
+            label=display_label,
+            path=display_path,
+            source=source,
+            ckpt_object_name=(
+                str(ckpt_meta["object_name"]) if ckpt_meta.get("object_name") is not None else None
+            ),
+            action=str(ckpt_meta["action"]) if ckpt_meta.get("action") is not None else None,
+            mean_distance=(
+                float(raw_mean_dist)
+                if raw_mean_dist is not None and math.isfinite(float(raw_mean_dist))
+                else None
+            ),
+            mean_return=(
+                float(raw_mean_ret)
+                if raw_mean_ret is not None and math.isfinite(float(raw_mean_ret))
+                else None
+            ),
+            global_step=int(raw_global_step) if raw_global_step is not None else None,
+            warnings=tuple(warning_messages),
+        )
+
+        with self._lock:
+            self._release_policy_locked()
+            self._policy = loaded
+            self._policy_step_count = 0
+            self._policy_prev_action = self._sync_prev_action_from_targets_locked()
+            return self.get_state()
+
+    def load_policy_bytes(
+        self,
+        payload: bytes,
+        *,
+        filename: str = "uploaded.pt",
+    ) -> dict[str, Any]:
+        """Load a `.pt` checkpoint from raw bytes (e.g. browser file upload)."""
+        if not payload:
+            raise ValueError("Uploaded policy file is empty.")
+        if len(payload) > MAX_POLICY_UPLOAD_BYTES:
+            raise ValueError(
+                f"Uploaded policy exceeds maximum size of {MAX_POLICY_UPLOAD_BYTES // (1024 * 1024)} MB."
+            )
+        clean_name = Path(filename or "uploaded.pt").name or "uploaded.pt"
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tmp:
+                tmp.write(payload)
+                tmp_path = tmp.name
+            return self.load_policy_checkpoint(tmp_path, label=clean_name, source="upload")
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def unload_policy(self) -> dict[str, Any]:
+        """Unload any currently loaded policy checkpoint."""
+        with self._lock:
+            self._release_policy_locked()
+            self._policy = None
+            self._policy_step_count = 0
+            self._policy_prev_action = np.zeros(len(self.joint_specs), dtype=np.float32)
+            return self.get_state()
+
+    def set_stochastic(self, stochastic: bool) -> dict[str, Any]:
+        """Switch between deterministic mean actions and stochastic sampling."""
+        with self._lock:
+            self._stochastic = bool(stochastic)
+            return self.get_state()
+
+    def set_policy_active(
+        self,
+        active: bool,
+        *,
+        resume_if_paused: bool = False,
+        lease_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Press (``active=True``) or release (``active=False``) hold-to-run policy execution.
+
+        On press (inactive -> active), ``prev_action`` is synced from the current actuator targets
+        and the local policy phase clock starts at ``0.0`` seconds.
+        On release (active -> inactive), inference stops immediately and position actuator slider
+        targets sync to the object's current joint angles so servos hold smoothly without jumping.
+        """
+        with self._lock:
+            if active:
+                if self._policy is None:
+                    raise ValueError("No policy checkpoint is loaded.")
+                if self._unstable:
+                    raise ValueError(
+                        "Simulation is unstable; reset the object before running a policy."
+                    )
+                if lease_seconds is not None:
+                    ls = float(lease_seconds)
+                    if not math.isfinite(ls) or ls <= 0.0:
+                        raise ValueError(
+                            f"lease_seconds must be positive finite; got {lease_seconds!r}."
+                        )
+                    deadline: float | None = time.monotonic() + ls
+                else:
+                    deadline = None
+
+                if resume_if_paused and self._paused:
+                    self._paused = False
+
+                if not self._policy_active:
+                    self._policy_prev_action = self._sync_prev_action_from_targets_locked()
+                    self._policy_step_count = 0
+                    self._policy_active = True
+                self._policy_lease_deadline = deadline
+            else:
+                self._release_policy_locked()
+            return self.get_state()
+
     def _sync_camera_to_env(self, *, snap_lookat: bool = False) -> None:
         cam = self.env._camera
         cam.azimuth = float(self.camera_state.azimuth)
@@ -298,12 +604,18 @@ class PlaygroundSession:
             mujoco.mj_forward(self.env.model, self.env.data)
             self._step_count = 0
             self._unstable = False
+            self._policy_active = False
+            self._policy_lease_deadline = None
+            self._policy_step_count = 0
+            self._policy_prev_action = self._sync_prev_action_from_targets_locked()
             self._sync_camera_to_env(snap_lookat=True)
             return self.get_state()
 
     def zero_joints(self) -> dict[str, Any]:
         """Reset all joint slider targets to their clamped neutral (0.0) values."""
         with self._lock:
+            self._policy_active = False
+            self._policy_lease_deadline = None
             for spec in self.joint_specs:
                 self._targets[spec.index] = spec.neutral
             if len(self.env.obj_slice.actuator_ids) > 0:
@@ -318,6 +630,8 @@ class PlaygroundSession:
                 raise IndexError(
                     f"Joint index {index} out of range (0..{len(self.joint_specs) - 1})."
                 )
+            self._policy_active = False
+            self._policy_lease_deadline = None
             spec = self.joint_specs[index]
             clamped = clamp_ctrl(value, spec.ctrl_low, spec.ctrl_high)
             self._targets[index] = clamped
@@ -331,6 +645,8 @@ class PlaygroundSession:
                 raise ValueError(
                     f"Expected {len(self.joint_specs)} joint targets, got {len(targets)}."
                 )
+            self._policy_active = False
+            self._policy_lease_deadline = None
             clamped = np.array(
                 [
                     clamp_ctrl(val, spec.ctrl_low, spec.ctrl_high)
@@ -465,13 +781,47 @@ class PlaygroundSession:
     def step_once(self, *, force: bool = False) -> bool:
         """Advance MuJoCo physics by one control step (``env.dt``).
 
+        When hold-to-run policy execution is active, computes a fresh closed-loop observation
+        (using the loaded checkpoint's ``obs_mode``, ``obs_rms``, and local ``phase_clock_hz``),
+        infers the next action via ``select_policy_action``, maps it into actuator ``ctrlrange``,
+        and keeps slider targets synced live.
+
         Returns ``True`` when physics advanced, ``False`` if paused or unstable.
         """
         with self._lock:
+            if (
+                self._policy_active
+                and self._policy_lease_deadline is not None
+                and time.monotonic() > self._policy_lease_deadline
+            ):
+                self._release_policy_locked()
+
             if self._closed or self._unstable:
                 return False
             if self._paused and not force:
                 return False
+
+            if self._policy_active and self._policy is not None:
+                phase_time = float(self._policy_step_count) * float(self.env.dt)
+                obs = compute_object_observation(
+                    self.env.model,
+                    self.env.data,
+                    self.env.obj_slice,
+                    self._policy_prev_action,
+                    obs_mode=self._policy.obs_mode,
+                    phase_clock_hz=self._policy.phase_clock_hz,
+                    phase_time=phase_time,
+                )
+                action = select_policy_action(
+                    self._policy.agent,
+                    self._policy.obs_rms,
+                    obs,
+                    stochastic=self._stochastic,
+                )
+                ctrl = map_normalized_action(self.env.obj_slice, action)
+                self._targets[:] = ctrl
+                self._policy_prev_action = action.astype(np.float32, copy=True)
+                self._policy_step_count += 1
 
             if len(self.env.obj_slice.actuator_ids) > 0:
                 self.env.data.ctrl[self.env.obj_slice.actuator_ids] = self._targets
@@ -498,6 +848,8 @@ class PlaygroundSession:
             if unstable:
                 self._unstable = True
                 self._paused = True
+                self._policy_active = False
+                self._policy_lease_deadline = None
                 return False
 
             self._step_count += 1
@@ -578,6 +930,53 @@ class PlaygroundSession:
                 )
                 joints_payload.append(entry)
 
+            policy_payload: dict[str, Any]
+            if self._policy is not None:
+                p = self._policy
+                policy_payload = {
+                    "loaded": True,
+                    "active": self._policy_active,
+                    "stochastic": self._stochastic,
+                    "label": p.label,
+                    "path": p.path,
+                    "source": p.source,
+                    "object_name": p.ckpt_object_name,
+                    "action": p.action,
+                    "obs_mode": p.obs_mode,
+                    "obs_dim": p.obs_dim,
+                    "act_dim": p.act_dim,
+                    "hidden_dim": p.hidden_dim,
+                    "phase_clock_hz": [float(p.phase_clock_hz[0]), float(p.phase_clock_hz[1])],
+                    "mean_distance": p.mean_distance,
+                    "mean_return": p.mean_return,
+                    "global_step": p.global_step,
+                    "step_count": self._policy_step_count,
+                    "phase_time": float(self._policy_step_count) * float(self.env.dt),
+                    "warnings": list(p.warnings),
+                }
+            else:
+                policy_payload = {
+                    "loaded": False,
+                    "active": False,
+                    "stochastic": self._stochastic,
+                    "label": None,
+                    "path": None,
+                    "source": None,
+                    "object_name": None,
+                    "action": None,
+                    "obs_mode": None,
+                    "obs_dim": None,
+                    "act_dim": None,
+                    "hidden_dim": None,
+                    "phase_clock_hz": None,
+                    "mean_distance": None,
+                    "mean_return": None,
+                    "global_step": None,
+                    "step_count": 0,
+                    "phase_time": 0.0,
+                    "warnings": [],
+                }
+
             return {
                 "object_name": self.env.spec_obj.name,
                 "display_name": self.env.spec_obj.display_name,
@@ -595,6 +994,7 @@ class PlaygroundSession:
                 "distance_x": float(pos[0] - self.env.start_x),
                 "upright": upright,
                 "camera": self.camera_state.to_dict(),
+                "policy": policy_payload,
                 "joints": joints_payload,
             }
 
@@ -663,6 +1063,26 @@ class CameraRequest(BaseModel):
     delta_elevation: float | None = None
     zoom_factor: float | None = None
     follow: bool | None = None
+
+
+class PolicyLoadRequest(BaseModel):
+    """Request payload for loading a local `.pt` policy checkpoint by path."""
+
+    path: str
+
+
+class PolicyHoldRequest(BaseModel):
+    """Request payload for starting or stopping hold-to-run policy execution."""
+
+    active: bool
+    resume_if_paused: bool = True
+    lease_seconds: float | None = None
+
+
+class PolicyModeRequest(BaseModel):
+    """Request payload for toggling stochastic vs deterministic policy inference."""
+
+    stochastic: bool
 
 
 def create_playground_app(
@@ -784,6 +1204,80 @@ def create_playground_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _no_store_json(state)
 
+    @app.post("/api/policy/load")
+    def post_policy_load(req: PolicyLoadRequest) -> JSONResponse:
+        try:
+            state = session.load_policy_checkpoint(req.path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.post("/api/policy/upload")
+    async def post_policy_upload(file: UploadFile) -> JSONResponse:
+        payload = await file.read()
+        try:
+            state = await asyncio.to_thread(
+                session.load_policy_bytes,
+                payload,
+                filename=file.filename or "uploaded.pt",
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.post("/api/policy/unload")
+    def post_policy_unload() -> JSONResponse:
+        return _no_store_json(session.unload_policy())
+
+    @app.post("/api/policy/mode")
+    def post_policy_mode(req: PolicyModeRequest) -> JSONResponse:
+        return _no_store_json(session.set_stochastic(req.stochastic))
+
+    @app.post("/api/policy/hold")
+    def post_policy_hold(req: PolicyHoldRequest) -> JSONResponse:
+        try:
+            state = session.set_policy_active(
+                req.active,
+                resume_if_paused=req.resume_if_paused,
+                lease_seconds=req.lease_seconds,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.websocket("/ws/policy")
+    async def ws_policy(websocket: WebSocket) -> None:
+        await websocket.accept()
+        held_by_ws = False
+        try:
+            await websocket.send_json({"type": "state", "state": session.get_state()})
+            while True:
+                msg = await websocket.receive_json()
+                if not isinstance(msg, dict):
+                    continue
+                msg_type = str(msg.get("type", "")).strip().lower()
+                if msg_type == "hold":
+                    active = bool(msg.get("active", False))
+                    resume_if_paused = bool(msg.get("resume_if_paused", True))
+                    try:
+                        state = session.set_policy_active(
+                            active,
+                            resume_if_paused=resume_if_paused,
+                        )
+                        held_by_ws = bool(state["policy"]["active"])
+                        await websocket.send_json({"type": "state", "state": state})
+                    except (TypeError, ValueError) as exc:
+                        await websocket.send_json({"type": "error", "detail": str(exc)})
+                elif msg_type == "ping":
+                    await websocket.send_json({"type": "pong", "state": session.get_state()})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if held_by_ws:
+                session.set_policy_active(False)
+
     return app
 
 
@@ -897,6 +1391,9 @@ class PlaygroundServer:
 def run_playground(
     object_name: str,
     *,
+    checkpoint_path: str | Path | None = None,
+    checkpoint_dir: str | Path = "checkpoints",
+    stochastic: bool = False,
     host: str = DEFAULT_PLAYGROUND_HOST,
     port: int = DEFAULT_PLAYGROUND_PORT,
     width: int = DEFAULT_PLAYGROUND_WIDTH,
@@ -914,6 +1411,9 @@ def run_playground(
         fps=fps,
         servo=servo,
         seed=seed,
+        checkpoint_path=checkpoint_path,
+        checkpoint_dir=checkpoint_dir,
+        stochastic=stochastic,
     )
     server = PlaygroundServer(session, host=host, port=port)
     try:
@@ -929,7 +1429,28 @@ def run_playground(
             f"at {server.url}",
             flush=True,
         )
-        print("[ItWalks Playground] Press Ctrl+C to stop.", flush=True)
+        loaded_policy = session.policy
+        if loaded_policy is not None:
+            mode_label = "stochastic" if session.stochastic else "deterministic"
+            f1, f2 = loaded_policy.phase_clock_hz
+            print(
+                f"[ItWalks Playground] Policy loaded: {loaded_policy.path} "
+                f"(obs_mode={loaded_policy.obs_mode}, phase_clock={f1:g}/{f2:g} Hz, {mode_label})",
+                flush=True,
+            )
+            for warn_msg in loaded_policy.warnings:
+                print(f"[ItWalks Playground] WARNING: {warn_msg}", flush=True)
+            print(
+                "[ItWalks Playground] Hold 'Hold to Run Policy' (or Space) to run closed-loop inference. "
+                "Press Ctrl+C to stop.",
+                flush=True,
+            )
+        else:
+            print(
+                "[ItWalks Playground] Policy: none loaded (pass --checkpoint <path> or load a .pt file in the UI).",
+                flush=True,
+            )
+            print("[ItWalks Playground] Press Ctrl+C to stop.", flush=True)
 
         if open_browser:
             webbrowser.open(server.url)
@@ -1057,6 +1578,7 @@ _PLAYGROUND_HTML = """<!doctype html>
     color: var(--text);
   }
   .pill.live { border-color: #15803d; color: #86efac; }
+  .pill.policy { border-color: #10b981; background: #064e3b; color: #a7f3d0; }
   .pill.paused { border-color: #b45309; color: #fde68a; }
   .pill.unstable { border-color: #b91c1c; color: #fca5a5; }
   main {
@@ -1193,6 +1715,154 @@ _PLAYGROUND_HTML = """<!doctype html>
     padding: 14px;
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
+  }
+  .policy-panel {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    flex-shrink: 0;
+    background: #0f172a;
+  }
+  .policy-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .policy-title-group {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .policy-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--muted);
+  }
+  .policy-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--muted);
+  }
+  .policy-chip.ready { border-color: #0284c7; color: #7dd3fc; background: #0c4a6e; }
+  .policy-chip.running { border-color: #10b981; color: #a7f3d0; background: #064e3b; }
+  .policy-file-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .policy-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .policy-path {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--text);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .policy-badges {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .policy-tags {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .stochastic-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .stochastic-toggle input {
+    accent-color: var(--accent);
+    cursor: pointer;
+    margin: 0;
+  }
+  .policy-banner {
+    display: none;
+    font-size: 11px;
+    line-height: 1.4;
+    padding: 7px 9px;
+    border-radius: 7px;
+    word-break: break-word;
+  }
+  .policy-banner.show { display: block; }
+  .policy-banner.warn {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid #d97706;
+    color: #fde68a;
+  }
+  .policy-banner.err {
+    background: rgba(239, 68, 68, 0.16);
+    border: 1px solid var(--red);
+    color: #fecaca;
+  }
+  .hold-btn {
+    width: 100%;
+    padding: 11px 14px;
+    font-size: 13px;
+    font-weight: 700;
+    border-radius: 9px;
+    background: #1d4ed8;
+    border: 1px solid #3b82f6;
+    color: #eff6ff;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: background 0.08s, border-color 0.08s, transform 0.06s, box-shadow 0.08s;
+  }
+  .hold-btn:hover:not(:disabled) {
+    background: #1e40af;
+    border-color: #60a5fa;
+  }
+  .hold-btn.holding {
+    background: #059669;
+    border-color: #34d399;
+    color: #ecfdf5;
+    transform: translateY(1px);
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.28);
+  }
+  .hold-btn .kbd-hint {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(15, 23, 42, 0.45);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+  }
+  .joints-list.policy-driven .slider-row input[type="range"] {
+    accent-color: var(--green);
   }
   .section-head {
     display: flex;
@@ -1374,8 +2044,38 @@ _PLAYGROUND_HTML = """<!doctype html>
       <div class="sandbox-actions">
         <button id="reset-btn" class="primary" title="Shortcut: R">Reset Object</button>
         <button id="zero-btn" title="Shortcut: Z">Zero / Neutral</button>
-        <button id="pause-btn" title="Shortcut: Space">Pause</button>
+        <button id="pause-btn" title="Shortcut: P">Pause</button>
         <button id="step-btn" disabled title="Advance 1 control step while paused">Step +1</button>
+      </div>
+
+      <div class="policy-panel" id="policy-panel">
+        <div class="policy-head">
+          <div class="policy-title-group">
+            <span class="policy-title">Policy</span>
+            <span class="policy-chip" id="policy-chip">NONE</span>
+          </div>
+          <div class="policy-file-actions">
+            <input id="policy-file-input" type="file" accept=".pt" hidden />
+            <button id="load-policy-btn" class="mini-btn" title="Upload a trained .pt policy checkpoint">Load .pt</button>
+            <button id="unload-policy-btn" class="mini-btn" style="display:none" title="Unload current policy">Unload</button>
+          </div>
+        </div>
+        <div class="policy-meta" id="policy-meta">
+          <div class="policy-path" id="policy-path">No policy loaded — choose a .pt file or pass --checkpoint.</div>
+          <div class="policy-badges" id="policy-badges" style="display:none">
+            <div class="policy-tags" id="policy-tags"></div>
+            <label class="stochastic-toggle" title="Sample actions from policy std instead of deterministic mean">
+              <input type="checkbox" id="stochastic-checkbox" />
+              <span>Stochastic</span>
+            </label>
+          </div>
+        </div>
+        <div class="policy-banner warn" id="policy-warnings"></div>
+        <div class="policy-banner err" id="policy-error"></div>
+        <button id="hold-policy-btn" class="hold-btn" disabled title="Press and hold (or hold Space) to run closed-loop policy">
+          <span id="hold-policy-label">Load a .pt Policy to Run</span>
+          <span class="kbd-hint">Space</span>
+        </button>
       </div>
 
       <div class="section-head">
@@ -1402,6 +2102,18 @@ _PLAYGROUND_HTML = """<!doctype html>
   const stepBtn = document.getElementById("step-btn");
   const followBtn = document.getElementById("follow-btn");
   const canvasWrap = document.getElementById("canvas-wrap");
+  const policyChipEl = document.getElementById("policy-chip");
+  const policyPathEl = document.getElementById("policy-path");
+  const policyBadgesEl = document.getElementById("policy-badges");
+  const policyTagsEl = document.getElementById("policy-tags");
+  const policyWarningsEl = document.getElementById("policy-warnings");
+  const policyErrorEl = document.getElementById("policy-error");
+  const loadPolicyBtn = document.getElementById("load-policy-btn");
+  const unloadPolicyBtn = document.getElementById("unload-policy-btn");
+  const policyFileInput = document.getElementById("policy-file-input");
+  const stochasticCheckbox = document.getElementById("stochastic-checkbox");
+  const holdPolicyBtn = document.getElementById("hold-policy-btn");
+  const holdPolicyLabel = document.getElementById("hold-policy-label");
 
   let builtJointCount = -1;
   let sliderEls = [];
@@ -1409,6 +2121,111 @@ _PLAYGROUND_HTML = """<!doctype html>
   const inflight = new Map();
   const pendingValue = new Map();
   let lastFollow = true;
+  let policyLoaded = false;
+  let simUnstable = false;
+  let isHoldingPolicy = false;
+  let holdHeartbeatId = null;
+  let policyWs = null;
+
+  function showPolicyError(msg) {
+    if (!msg) {
+      policyErrorEl.textContent = "";
+      policyErrorEl.classList.remove("show");
+      return;
+    }
+    policyErrorEl.textContent = msg;
+    policyErrorEl.classList.add("show");
+  }
+
+  function connectPolicyWs() {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${window.location.host}/ws/policy`;
+    try {
+      const ws = new WebSocket(wsUrl);
+      policyWs = ws;
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "state" && msg.state) {
+            renderState(msg.state);
+          } else if (msg.type === "error" && msg.detail) {
+            showPolicyError(msg.detail);
+            isHoldingPolicy = false;
+            clearHoldHeartbeat();
+          }
+        } catch (_) {}
+      };
+      ws.onclose = () => {
+        if (policyWs === ws) policyWs = null;
+        if (isHoldingPolicy) {
+          isHoldingPolicy = false;
+          clearHoldHeartbeat();
+        }
+        setTimeout(connectPolicyWs, 1200);
+      };
+      ws.onerror = () => {
+        try { ws.close(); } catch (_) {}
+      };
+    } catch (_) {}
+  }
+
+  function clearHoldHeartbeat() {
+    if (holdHeartbeatId !== null) {
+      clearInterval(holdHeartbeatId);
+      holdHeartbeatId = null;
+    }
+  }
+
+  async function sendHoldState(active) {
+    if (policyWs && policyWs.readyState === WebSocket.OPEN) {
+      policyWs.send(JSON.stringify({ type: "hold", active, resume_if_paused: true }));
+      return;
+    }
+    const res = await fetch("/api/policy/hold", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        active,
+        resume_if_paused: true,
+        lease_seconds: active ? 1.5 : null,
+      }),
+    });
+    if (res.ok) {
+      renderState(await res.json());
+    } else {
+      try {
+        const err = await res.json();
+        showPolicyError(err.detail || "Failed to toggle policy.");
+      } catch (_) {}
+    }
+  }
+
+  function startPolicyHold() {
+    if (!policyLoaded || simUnstable || isHoldingPolicy) return;
+    showPolicyError("");
+    isHoldingPolicy = true;
+    activeDrag.clear();
+    holdPolicyBtn.classList.add("holding");
+    sendHoldState(true);
+    clearHoldHeartbeat();
+    holdHeartbeatId = setInterval(() => {
+      if (!isHoldingPolicy) {
+        clearHoldHeartbeat();
+        return;
+      }
+      if (!policyWs || policyWs.readyState !== WebSocket.OPEN) {
+        sendHoldState(true);
+      }
+    }, 400);
+  }
+
+  function stopPolicyHold() {
+    if (!isHoldingPolicy) return;
+    isHoldingPolicy = false;
+    clearHoldHeartbeat();
+    holdPolicyBtn.classList.remove("holding");
+    sendHoldState(false);
+  }
 
   async function postJson(url, payload) {
     const res = await fetch(url, {
@@ -1548,10 +2365,22 @@ _PLAYGROUND_HTML = """<!doctype html>
     }
     timePillEl.textContent = `t = ${state.sim_time.toFixed(2)}s`;
 
-    statusPillEl.classList.remove("live", "paused", "unstable");
+    statusPillEl.classList.remove("live", "policy", "paused", "unstable");
+    const pol = state.policy || null;
+    policyLoaded = Boolean(pol && pol.loaded);
+    simUnstable = Boolean(state.unstable);
+    const polActive = Boolean(pol && pol.active);
+    if (!polActive && isHoldingPolicy && simUnstable) {
+      isHoldingPolicy = false;
+      clearHoldHeartbeat();
+    }
+
     if (state.unstable) {
       statusPillEl.textContent = "UNSTABLE (RESET)";
       statusPillEl.classList.add("unstable");
+    } else if (polActive) {
+      statusPillEl.textContent = "POLICY";
+      statusPillEl.classList.add("policy");
     } else if (state.paused) {
       statusPillEl.textContent = "PAUSED";
       statusPillEl.classList.add("paused");
@@ -1559,6 +2388,58 @@ _PLAYGROUND_HTML = """<!doctype html>
       statusPillEl.textContent = "LIVE";
       statusPillEl.classList.add("live");
     }
+
+    // Policy panel state
+    policyChipEl.classList.remove("ready", "running");
+    if (polActive) {
+      policyChipEl.textContent = `RUNNING · ${pol.phase_time.toFixed(1)}s`;
+      policyChipEl.classList.add("running");
+    } else if (policyLoaded) {
+      policyChipEl.textContent = "READY";
+      policyChipEl.classList.add("ready");
+    } else {
+      policyChipEl.textContent = "NONE";
+    }
+
+    unloadPolicyBtn.style.display = policyLoaded ? "inline-block" : "none";
+    if (policyLoaded && pol) {
+      policyPathEl.textContent = pol.path || pol.label || "loaded.pt";
+      policyPathEl.title = pol.path || pol.label || "";
+      policyBadgesEl.style.display = "flex";
+      const hz = pol.phase_clock_hz ? `${pol.phase_clock_hz[0]}/${pol.phase_clock_hz[1]} Hz` : "";
+      const dist = pol.mean_distance != null ? `${pol.mean_distance >= 0 ? "+" : ""}${pol.mean_distance.toFixed(2)}m` : "";
+      const tags = [pol.obs_mode, hz, dist].filter(Boolean);
+      policyTagsEl.innerHTML = tags.map((t) => `<span class="tag">${t}</span>`).join("");
+      stochasticCheckbox.checked = Boolean(pol.stochastic);
+    } else {
+      policyPathEl.textContent = "No policy loaded — choose a .pt file or pass --checkpoint.";
+      policyPathEl.title = "";
+      policyBadgesEl.style.display = "none";
+      policyTagsEl.innerHTML = "";
+      stochasticCheckbox.checked = Boolean(pol && pol.stochastic);
+    }
+
+    const warns = (pol && Array.isArray(pol.warnings)) ? pol.warnings : [];
+    if (warns.length > 0) {
+      policyWarningsEl.textContent = warns.join("\n");
+      policyWarningsEl.classList.add("show");
+    } else {
+      policyWarningsEl.textContent = "";
+      policyWarningsEl.classList.remove("show");
+    }
+
+    holdPolicyBtn.disabled = !policyLoaded || simUnstable;
+    holdPolicyBtn.classList.toggle("holding", polActive || isHoldingPolicy);
+    if (simUnstable) {
+      holdPolicyLabel.textContent = "Reset Object Required";
+    } else if (!policyLoaded) {
+      holdPolicyLabel.textContent = "Load a .pt Policy to Run";
+    } else if (polActive || isHoldingPolicy) {
+      holdPolicyLabel.textContent = "Running Policy… (Release to Hold)";
+    } else {
+      holdPolicyLabel.textContent = "Hold to Run Policy";
+    }
+    jointsListEl.classList.toggle("policy-driven", polActive);
 
     pauseBtn.textContent = state.paused ? "Resume" : "Pause";
     pauseBtn.classList.toggle("warn", state.paused);
@@ -1606,11 +2487,60 @@ _PLAYGROUND_HTML = """<!doctype html>
     }
   }
 
+  // Policy upload / unload / mode / hold-to-run controls
+  loadPolicyBtn.addEventListener("click", () => {
+    policyFileInput.value = "";
+    policyFileInput.click();
+  });
+  policyFileInput.addEventListener("change", async () => {
+    const file = policyFileInput.files && policyFileInput.files[0];
+    if (!file) return;
+    showPolicyError("");
+    const form = new FormData();
+    form.append("file", file, file.name);
+    try {
+      const res = await fetch("/api/policy/upload", { method: "POST", body: form });
+      const data = await res.json();
+      if (!res.ok) {
+        showPolicyError(data.detail || "Failed to load .pt checkpoint.");
+        return;
+      }
+      renderState(data);
+    } catch (err) {
+      showPolicyError(`Upload failed: ${err}`);
+    }
+  });
+  unloadPolicyBtn.addEventListener("click", async () => {
+    stopPolicyHold();
+    showPolicyError("");
+    renderState(await postJson("/api/policy/unload", {}));
+  });
+  stochasticCheckbox.addEventListener("change", async () => {
+    renderState(await postJson("/api/policy/mode", { stochastic: stochasticCheckbox.checked }));
+  });
+
+  holdPolicyBtn.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || holdPolicyBtn.disabled) return;
+    e.preventDefault();
+    try { holdPolicyBtn.setPointerCapture(e.pointerId); } catch (_) {}
+    startPolicyHold();
+  });
+  holdPolicyBtn.addEventListener("pointerup", () => stopPolicyHold());
+  holdPolicyBtn.addEventListener("pointercancel", () => stopPolicyHold());
+  holdPolicyBtn.addEventListener("lostpointercapture", () => stopPolicyHold());
+  holdPolicyBtn.addEventListener("contextmenu", (e) => e.preventDefault());
+  window.addEventListener("blur", () => stopPolicyHold());
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopPolicyHold();
+  });
+
   // Control buttons
   document.getElementById("reset-btn").addEventListener("click", async () => {
+    stopPolicyHold();
     renderState(await postJson("/api/control", { action: "reset" }));
   });
   document.getElementById("zero-btn").addEventListener("click", async () => {
+    stopPolicyHold();
     renderState(await postJson("/api/control", { action: "zero" }));
   });
   pauseBtn.addEventListener("click", async () => {
@@ -1694,30 +2624,44 @@ _PLAYGROUND_HTML = """<!doctype html>
 
   // Keyboard shortcuts
   window.addEventListener("keydown", async (e) => {
-    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) {
-      if (e.code === "Space") {
-        e.preventDefault();
-        renderState(await postJson("/api/control", { action: "toggle_pause" }));
-      }
-      return;
-    }
+    const tag = e.target ? e.target.tagName : "";
+    const isTextInput =
+      tag === "TEXTAREA" ||
+      (tag === "INPUT" && e.target.type !== "range" && e.target.type !== "checkbox");
+    if (isTextInput) return;
+
     if (e.code === "Space") {
       e.preventDefault();
+      if (!e.repeat) startPolicyHold();
+      return;
+    }
+    if (tag === "INPUT") return;
+
+    if (e.key === "p" || e.key === "P") {
       renderState(await postJson("/api/control", { action: "toggle_pause" }));
     } else if (e.key === "r" || e.key === "R") {
+      stopPolicyHold();
       renderState(await postJson("/api/control", { action: "reset" }));
     } else if (e.key === "z" || e.key === "Z") {
+      stopPolicyHold();
       renderState(await postJson("/api/control", { action: "zero" }));
     } else if (e.key >= "1" && e.key <= "5") {
       const presets = ["3/4", "front", "side", "back", "top"];
       renderState(await postJson("/api/camera", { preset: presets[Number(e.key) - 1] }));
     }
   });
+  window.addEventListener("keyup", (e) => {
+    if (e.code === "Space") {
+      e.preventDefault();
+      stopPolicyHold();
+    }
+  });
 
-  // Attach live MJPEG stream after initial page load so browser tab spinners finish cleanly.
+  // Attach live MJPEG stream and policy WebSocket after initial page load so tab spinners finish cleanly.
   window.addEventListener("load", () => {
     const streamEl = document.getElementById("stream");
     if (streamEl) streamEl.src = "/stream.mjpg";
+    connectPolicyWs();
   });
 
   // Periodic telemetry polling
