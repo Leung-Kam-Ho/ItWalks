@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
+import subprocess
 import sys
 import sysconfig
+import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 import imageio.v2 as imageio
 import numpy as np
@@ -24,13 +29,172 @@ from itwalks.ppo import (
     warn_on_ctrlrange_drift,
 )
 from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
-from itwalks.scene_builder import extract_actuator_labels, extract_ctrlrange
+from itwalks.scene_builder import extract_actuator_labels, extract_ctrlrange, parse_pov_axis
 from itwalks.servo import (
     TorqueHudEntry,
     resolve_joint_actuators,
     resolve_servo_spec,
     sample_torque_hud,
 )
+
+DEFAULT_GIF_FPS = 20
+DEFAULT_GIF_WIDTH = 640
+DEFAULT_POV_AXIS = "+x"
+
+
+def compute_pov_pip_size(width: int, height: int) -> tuple[int, int]:
+    """Compute proportional picture-in-picture dimensions for a ``width x height`` frame."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    margin = max(8, min(20, w // 40)) if w >= 160 else max(2, w // 20)
+    frac = 0.27 if w >= 160 else 0.34
+    max_w = max(12, w - 2 * margin - 8)
+    pip_w = max(12, min(max_w, round(w * frac)))
+    max_h = max(12, h - 2 * margin - 8)
+    pip_h = max(12, min(max_h, round(pip_w * h / w)))
+    return int(pip_w), int(pip_h)
+
+
+def _resolve_gif_width(render_width: int, gif_width: int | None) -> int:
+    if gif_width is None:
+        return max(1, min(int(render_width), DEFAULT_GIF_WIDTH))
+    if int(gif_width) < 1:
+        raise ValueError(f"gif_width must be >= 1; got {gif_width!r}.")
+    return int(gif_width)
+
+
+def _resolve_ffmpeg_exe() -> str | None:
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except (ImportError, OSError, RuntimeError):
+        return shutil.which("ffmpeg")
+    return shutil.which("ffmpeg")
+
+
+class _GifWriter:
+    """Streaming optimized-palette GIF writer backed by ffmpeg (with Pillow fallback)."""
+
+    def __init__(
+        self,
+        output_path: Path,
+        *,
+        gif_fps: int,
+        target_width: int,
+    ) -> None:
+        self.output_path = Path(output_path)
+        self.gif_fps = int(gif_fps)
+        self.target_width = int(target_width)
+        self._ffmpeg_exe: str | None = _resolve_ffmpeg_exe()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stack = ExitStack()
+        self._stderr_file: Any = None
+        self._pil_frames: list[Image.Image] = []
+        self._frame_count = 0
+
+    def __enter__(self) -> Self:
+        return self
+
+    def _start_ffmpeg(self, frame_w: int, frame_h: int) -> None:
+        assert self._ffmpeg_exe is not None
+        filters: list[str] = []
+        if self.target_width != frame_w:
+            filters.append(f"scale={self.target_width}:-1:flags=lanczos")
+        prefix_filter = f"{','.join(filters)}," if filters else ""
+        vf = (
+            f"{prefix_filter}split[s0][s1];"
+            "[s0]palettegen=stats_mode=diff[p];"
+            "[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+        )
+        cmd = [
+            self._ffmpeg_exe,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{frame_w}x{frame_h}",
+            "-r",
+            str(self.gif_fps),
+            "-i",
+            "pipe:0",
+            "-vf",
+            vf,
+            "-loop",
+            "0",
+            str(self.output_path),
+        ]
+        self._stderr_file = self._stack.enter_context(tempfile.TemporaryFile())  # noqa: SIM115
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=self._stderr_file,
+        )
+
+    def append_data(self, frame: np.ndarray) -> None:
+        rgb = np.ascontiguousarray(frame, dtype=np.uint8)
+        frame_h, frame_w = int(rgb.shape[0]), int(rgb.shape[1])
+        self._frame_count += 1
+        if self._ffmpeg_exe is not None:
+            if self._proc is None:
+                self._start_ffmpeg(frame_w, frame_h)
+            assert self._proc is not None and self._proc.stdin is not None
+            self._proc.stdin.write(rgb.tobytes())
+        else:
+            img = Image.fromarray(rgb, mode="RGB")
+            if self.target_width != frame_w:
+                scaled_h = max(1, round(frame_h * self.target_width / frame_w))
+                img = img.resize((self.target_width, scaled_h), Image.Resampling.LANCZOS)
+            self._pil_frames.append(img.quantize(colors=256, method=Image.Quantize.MEDIANCUT))
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool:
+        if self._proc is not None:
+            err_text = ""
+            try:
+                if self._proc.stdin is not None and not self._proc.stdin.closed:
+                    self._proc.stdin.close()
+                rc = self._proc.wait()
+            finally:
+                if self._stderr_file is not None:
+                    self._stderr_file.seek(0)
+                    err_text = self._stderr_file.read().decode("utf-8", errors="replace")
+                    self._stderr_file = None
+                self._stack.close()
+                self._proc = None
+            if exc_type is None and rc != 0:
+                raise RuntimeError(
+                    f"ffmpeg GIF export failed (exit {rc}) for {self.output_path}: {err_text.strip()}"
+                )
+        else:
+            self._stack.close()
+            if exc_type is None and self._pil_frames:
+                duration_ms = max(1, round(1000.0 / self.gif_fps))
+                first, *rest = self._pil_frames
+                first.save(
+                    self.output_path,
+                    format="GIF",
+                    save_all=True,
+                    append_images=rest,
+                    duration=duration_ms,
+                    loop=0,
+                    optimize=True,
+                )
+                self._pil_frames.clear()
+        return False
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -303,8 +467,10 @@ def draw_video_overlay(
     leaderboard: list[tuple[str, float]] | None = None,
     torque_hud: list[TorqueHudEntry] | None = None,
     torque_hud_title: str | None = None,
+    pov_frame: np.ndarray | None = None,
+    pov_label: str | None = None,
 ) -> np.ndarray:
-    """Draw clean Threads-video-inspired title, subtitle caption, and optional HUD."""
+    """Draw clean Threads-video-inspired title, subtitle caption, torque HUD, and optional PoV PiP."""
     img = Image.fromarray(frame).convert("RGBA")
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
@@ -375,6 +541,7 @@ def draw_video_overlay(
                 cur_y += lh + layout.line_gap
         title_bottom = py1 + 14
 
+    caption_box: tuple[int, int, int, int] | None = None
     if caption:
         lines = caption.split("\n")
         cap_font_main = _load_font(max(20, h // 24), bold=True)
@@ -400,6 +567,7 @@ def draw_video_overlay(
         box_y1 = int(h * 0.945)
         box_y0 = box_y1 - block_h - 24
         box_x1 = (w + block_w) // 2 + 24
+        caption_box = (box_x0, box_y0, box_x1, box_y1)
 
         draw.rounded_rectangle([box_x0, box_y0, box_x1, box_y1], radius=14, fill=(8, 14, 28, 175))
         cur_y = box_y0 + 12
@@ -521,6 +689,82 @@ def draw_video_overlay(
             val_col = (248, 113, 113, 255) if (util > 1.0 or entry.saturated) else (190, 224, 255, 255)
             draw.text((x1 - pad - (vb[2] - vb[0]), ry + 1), val_str, font=hud_font, fill=val_col)
 
+    if pov_frame is not None:
+        pip_w, pip_h = compute_pov_pip_size(w, h)
+        pip_margin = max(8, min(20, w // 40)) if w >= 160 else max(2, w // 20)
+        pip_gap = max(6, min(14, h // 60))
+        pip_pad = max(3, min(6, w // 200))
+        show_header = h >= 120 and pip_w >= 64
+
+        hdr_h = 0
+        hdr_text = ""
+        hdr_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None
+        dot_r = max(3, min(4, h // 180))
+        if show_header:
+            hdr_font = _load_font(max(11, min(14, h // 48)), bold=True)
+            raw_hdr = f"POV · {pov_label}" if pov_label else "ONBOARD POV"
+            max_hdr_w = max(8, pip_w - (dot_r * 2 + 10))
+            hdr_text = _truncate_text_to_width(draw, raw_hdr, hdr_font, max_hdr_w)
+            _, hdr_th = _text_size(draw, hdr_text or "P", hdr_font)
+            hdr_h = hdr_th + max(4, pip_pad)
+
+        max_inner_h = max(8, h - 2 * pip_margin - 2 * pip_pad - hdr_h)
+        pip_h = min(pip_h, max_inner_h)
+        max_inner_w = max(8, w - 2 * pip_margin - 2 * pip_pad)
+        pip_w = min(pip_w, max_inner_w)
+
+        card_w = pip_w + 2 * pip_pad
+        card_h = pip_h + 2 * pip_pad + hdr_h
+        card_x0 = pip_margin
+        card_x1 = min(w - pip_margin, card_x0 + card_w)
+        card_y1 = h - pip_margin
+        card_y0 = max(pip_margin, card_y1 - card_h)
+
+        if caption_box is not None:
+            cx0, cy0, cx1, cy1 = caption_box
+            horiz_overlap = card_x1 > (cx0 - pip_gap) and card_x0 < (cx1 + pip_gap)
+            vert_overlap = card_y1 > (cy0 - pip_gap) and card_y0 < (cy1 + pip_gap)
+            if horiz_overlap and vert_overlap:
+                min_top = (badge_box[3] + pip_gap) if badge_box is not None else pip_margin
+                lifted_y1 = cy0 - pip_gap
+                lifted_y0 = lifted_y1 - card_h
+                if lifted_y0 >= min_top:
+                    card_y0, card_y1 = lifted_y0, lifted_y1
+                elif lifted_y1 > min_top + 2 * pip_pad + hdr_h + 8:
+                    card_y0 = min_top
+                    card_y1 = lifted_y1
+                    pip_h = max(8, card_y1 - card_y0 - 2 * pip_pad - hdr_h)
+
+        border_w = max(1, min(2, w // 640))
+        draw.rounded_rectangle(
+            [card_x0, card_y0, card_x1, card_y1],
+            radius=max(4, min(10, pip_pad * 2)),
+            fill=(10, 18, 34, 210),
+            outline=(148, 197, 255, 195),
+            width=border_w,
+        )
+
+        if show_header and hdr_font is not None:
+            dot_cx = card_x0 + pip_pad + dot_r + 1
+            dot_cy = card_y0 + pip_pad + (hdr_h - max(4, pip_pad)) // 2 + 1
+            draw.ellipse(
+                [dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r],
+                fill=(239, 68, 68, 255),
+            )
+            draw.text(
+                (dot_cx + dot_r + 6, card_y0 + pip_pad - 1),
+                hdr_text,
+                font=hdr_font,
+                fill=(240, 246, 255, 255),
+            )
+
+        inner_w = max(1, min(pip_w, card_x1 - card_x0 - 2 * pip_pad))
+        inner_h = max(1, min(pip_h, card_y1 - card_y0 - 2 * pip_pad - hdr_h))
+        pov_img = Image.fromarray(np.asarray(pov_frame, dtype=np.uint8)).convert("RGBA")
+        if pov_img.size != (inner_w, inner_h):
+            pov_img = pov_img.resize((inner_w, inner_h), Image.Resampling.LANCZOS)
+        overlay.paste(pov_img, (card_x0 + pip_pad, card_y0 + pip_pad + hdr_h))
+
     composed = Image.alpha_composite(img, overlay).convert("RGB")
     return np.asarray(composed)
 
@@ -544,11 +788,22 @@ def render_object_video(
     torque_hud: bool = False,
     servo: str | None = None,
     stall_torque: float | None = None,
+    gif_fps: int = DEFAULT_GIF_FPS,
+    gif_width: int | None = None,
+    pov_body: str | None = None,
+    pov_axis: str = DEFAULT_POV_AXIS,
 ) -> Path:
-    """Roll out a single object and save an MP4 video with optional caption and torque HUD overlays."""
+    """Roll out a single object and save an MP4 or GIF with optional HUD and onboard PoV PiP."""
+    if gif_fps < 1:
+        raise ValueError(f"gif_fps must be >= 1; got {gif_fps!r}.")
+    if pov_body is not None:
+        parse_pov_axis(pov_axis)
+    out = Path(output_path)
+    is_gif = out.suffix.lower() == ".gif"
+    resolved_gif_width = _resolve_gif_width(width, gif_width) if is_gif else None
+
     servo_spec = resolve_servo_spec(servo=servo, stall_torque=stall_torque)
     spec = get_object_spec(object_name)
-    out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     agent = None
@@ -572,15 +827,19 @@ def render_object_video(
         obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
         phase_clock_hz = resolve_checkpoint_phase_clock_hz(ckpt_meta)
 
-    env = ItWalksEnv(
-        spec,
-        render_mode="rgb_array",
-        render_width=width,
-        render_height=height,
-        obs_mode=obs_mode,
-        phase_clock_hz=phase_clock_hz,
-        domain_randomization=domain_randomization,
-    )
+    env_kwargs: dict[str, Any] = {
+        "render_mode": "rgb_array",
+        "render_width": width,
+        "render_height": height,
+        "obs_mode": obs_mode,
+        "phase_clock_hz": phase_clock_hz,
+        "domain_randomization": domain_randomization,
+    }
+    if pov_body is not None:
+        env_kwargs["pov_body"] = pov_body
+        env_kwargs["pov_axis"] = pov_axis
+
+    env = ItWalksEnv(spec, **env_kwargs)
     if ckpt_meta is not None:
         warn_on_ctrlrange_drift(
             ckpt_meta,
@@ -601,10 +860,22 @@ def render_object_video(
         else:
             hud_title = "JOINT TORQUE (forcerange)"
 
+    pip_size = compute_pov_pip_size(width, height) if pov_body is not None else None
+    pov_label = (
+        pov_body.strip().removeprefix(env.obj_slice.prefix) if pov_body is not None else None
+    )
+
+    writer_ctx: Any
+    if is_gif:
+        assert resolved_gif_width is not None
+        writer_ctx = _GifWriter(out, gif_fps=gif_fps, target_width=resolved_gif_width)
+    else:
+        writer_ctx = imageio.get_writer(out, fps=fps, codec="libx264", quality=8)
+
     frames_written = 0
     final_dist = 0.0
     try:
-        with imageio.get_writer(out, fps=fps, codec="libx264", quality=8) as writer:
+        with writer_ctx as writer:
             for step in range(steps):
                 if agent is not None and obs_rms is not None:
                     action = select_policy_action(agent, obs_rms, obs, stochastic=stochastic)
@@ -617,9 +888,26 @@ def render_object_video(
                 obs, _, terminated, truncated, info = env.step(action)
                 final_dist = float(info.get("distance_x", 0.0))
 
+                if is_gif:
+                    emit_count = 0
+                    while int((frames_written + emit_count) * fps / gif_fps) == step:
+                        emit_count += 1
+                    if emit_count == 0:
+                        env.update_camera()
+                        if terminated or truncated:
+                            break
+                        continue
+                else:
+                    emit_count = 1
+
                 frame = env.render()
                 if frame is not None:
-                    if show_overlay or torque_hud:
+                    pov_frame = (
+                        env.render_pov(pip_size[0], pip_size[1])
+                        if pip_size is not None
+                        else None
+                    )
+                    if show_overlay or torque_hud or pov_frame is not None:
                         hud_entries = (
                             sample_torque_hud(env.data, joint_bindings, servo=servo_spec)
                             if torque_hud
@@ -632,19 +920,28 @@ def render_object_video(
                             badge=f"{final_dist:+.2f}m" if show_overlay else None,
                             torque_hud=hud_entries,
                             torque_hud_title=hud_title,
+                            pov_frame=pov_frame,
+                            pov_label=pov_label,
                         )
-                    writer.append_data(frame)
-                    frames_written += 1
+                    for _ in range(emit_count):
+                        writer.append_data(frame)
+                        frames_written += 1
 
                 if terminated or truncated:
                     break
     finally:
         env.close()
 
-    print(
-        f"[ItWalks] Rendered {frames_written} frames -> {out} "
-        f"(distance: {final_dist:+.2f}m)"
-    )
+    if is_gif:
+        print(
+            f"[ItWalks] Rendered {frames_written} GIF frames ({gif_fps} fps, width={resolved_gif_width}px) "
+            f"-> {out} (distance: {final_dist:+.2f}m)"
+        )
+    else:
+        print(
+            f"[ItWalks] Rendered {frames_written} frames -> {out} "
+            f"(distance: {final_dist:+.2f}m)"
+        )
     return out
 
 

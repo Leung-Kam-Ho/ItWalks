@@ -27,7 +27,12 @@ from itwalks.ppo import (
 )
 from itwalks.race import run_race
 from itwalks.registry import ObsMode, get_objects_dir, list_objects
-from itwalks.render import evaluate_interactive, render_object_video
+from itwalks.render import (
+    DEFAULT_GIF_FPS,
+    DEFAULT_POV_AXIS,
+    evaluate_interactive,
+    render_object_video,
+)
 from itwalks.step_export import (
     DEFAULT_SCALE_MM,
     GeometrySource,
@@ -287,7 +292,10 @@ def bench_cmd(
 @app.command("render")
 def render_cmd(
     object_name: str = typer.Argument(..., help="Object name to render."),
-    out: Path | None = typer.Option(None, help="Output MP4 path (default: renders/<object>.mp4)."),
+    out: Path | None = typer.Option(
+        None,
+        help="Output video path (.mp4 or .gif; default: renders/<object>.mp4).",
+    ),
     checkpoint: Path | None = typer.Option(None, help="Explicit path to a .pt checkpoint."),
     checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
     steps: int = typer.Option(400, help="Number of control steps (50 steps = 1 second)."),
@@ -321,28 +329,58 @@ def render_cmd(
         "--stall-torque",
         help="Custom stall torque reference in N·m for the --torque-hud scale.",
     ),
+    gif_fps: int = typer.Option(
+        DEFAULT_GIF_FPS,
+        "--gif-fps",
+        min=1,
+        help="Target frame rate when exporting a .gif (default: 20).",
+    ),
+    gif_width: int | None = typer.Option(
+        None,
+        "--gif-width",
+        min=1,
+        help="Target width in pixels when exporting a .gif (default: min(width, 640), preserving aspect ratio).",
+    ),
+    pov: str | None = typer.Option(
+        None,
+        "--pov",
+        help="Attach a virtual onboard camera to this body/link and composite a picture-in-picture inset (e.g. cone_shade_1).",
+    ),
+    pov_axis: str = typer.Option(
+        DEFAULT_POV_AXIS,
+        "--pov-axis",
+        help="Local viewing axis of the --pov body (+x, -x, +y, -y, +z, -z, or 'x,y,z' vector; default: +x).",
+    ),
 ) -> None:
-    """Render an MP4 video of a single object walking."""
+    """Render an MP4 or optimized palette GIF of a single object walking."""
     output_path = out if out is not None else Path("renders") / f"{object_name}.mp4"
-    render_object_video(
-        object_name=object_name,
-        output_path=output_path,
-        checkpoint_path=checkpoint,
-        checkpoint_dir=checkpoint_dir,
-        steps=steps,
-        width=width,
-        height=height,
-        title=title,
-        caption=caption,
-        show_overlay=not no_overlay,
-        random_policy=random,
-        stochastic=stochastic,
-        seed=seed,
-        domain_randomization=domain_randomization,
-        torque_hud=torque_hud,
-        servo=servo,
-        stall_torque=stall_torque,
-    )
+    try:
+        render_object_video(
+            object_name=object_name,
+            output_path=output_path,
+            checkpoint_path=checkpoint,
+            checkpoint_dir=checkpoint_dir,
+            steps=steps,
+            width=width,
+            height=height,
+            title=title,
+            caption=caption,
+            show_overlay=not no_overlay,
+            random_policy=random,
+            stochastic=stochastic,
+            seed=seed,
+            domain_randomization=domain_randomization,
+            torque_hud=torque_hud,
+            servo=servo,
+            stall_torque=stall_torque,
+            gif_fps=gif_fps,
+            gif_width=gif_width,
+            pov_body=pov,
+            pov_axis=pov_axis,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 @app.command("race")

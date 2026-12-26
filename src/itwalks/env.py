@@ -51,6 +51,9 @@ class ItWalksEnv(gym.Env):
         obs_mode: ObsMode | None = None,
         phase_clock_hz: tuple[float, float] | None = None,
         domain_randomization: bool | DomainRandomizationConfig | None = None,
+        pov_body: str | None = None,
+        pov_axis: str = "+x",
+        pov_fov: float = 70.0,
     ) -> None:
         super().__init__()
         self.spec_obj: ObjectSpec = (
@@ -66,7 +69,12 @@ class ItWalksEnv(gym.Env):
         self.render_width = render_width
         self.render_height = render_height
 
-        self.model, self.obj_slice = build_single_object_model(self.spec_obj)
+        self.model, self.obj_slice = build_single_object_model(
+            self.spec_obj,
+            pov_body=pov_body,
+            pov_axis=pov_axis,
+            pov_fov=pov_fov,
+        )
         self.data = mujoco.MjData(self.model)
 
         # Snapshot nominal MuJoCo physics parameters so domain randomization can be
@@ -145,6 +153,13 @@ class ItWalksEnv(gym.Env):
         )
 
         self._renderer: mujoco.Renderer | None = None
+        self._pov_renderer: mujoco.Renderer | None = None
+        self._pov_render_size: tuple[int, int] | None = None
+        self._pov_own_geom_ids: np.ndarray = (
+            np.where(self.model.geom_bodyid == self.obj_slice.pov_body_id)[0].astype(np.int32)
+            if self.obj_slice.pov_body_id is not None and self.obj_slice.pov_body_id >= 0
+            else np.empty(0, dtype=np.int32)
+        )
         self._camera = mujoco.MjvCamera()
         self._init_camera()
 
@@ -449,6 +464,12 @@ class ItWalksEnv(gym.Env):
         }
         return obs, reward, terminated, truncated, info
 
+    def update_camera(self) -> None:
+        """Advance the smooth tracking camera lookat target for the current simulation step."""
+        pos = self._root_pos()
+        target = np.array([pos[0], pos[1], max(0.20, min(0.8, pos[2] + 0.12))])
+        self._camera.lookat[:] = 0.85 * self._camera.lookat + 0.15 * target
+
     def render(self) -> np.ndarray | None:
         if self.render_mode != "rgb_array":
             return None
@@ -456,12 +477,43 @@ class ItWalksEnv(gym.Env):
             self._renderer = mujoco.Renderer(
                 self.model, height=self.render_height, width=self.render_width
             )
-        pos = self._root_pos()
-        # Smoothly follow the object along X and Y.
-        target = np.array([pos[0], pos[1], max(0.20, min(0.8, pos[2] + 0.12))])
-        self._camera.lookat[:] = 0.85 * self._camera.lookat + 0.15 * target
+        self.update_camera()
         self._renderer.update_scene(self.data, camera=self._camera)
         return self._renderer.render()
+
+    def render_pov(self, width: int, height: int) -> np.ndarray | None:
+        """Render an RGB frame from the attached onboard PoV camera, if configured."""
+        cam_name = self.obj_slice.pov_camera_name
+        if cam_name is None:
+            return None
+        if width < 1 or height < 1:
+            raise ValueError(f"PoV render dimensions must be positive; got {width}x{height}.")
+
+        target_size = (int(height), int(width))
+        if self._pov_renderer is None or self._pov_render_size != target_size:
+            if self._pov_renderer is not None:
+                self._pov_renderer.close()
+            self._pov_renderer = mujoco.Renderer(self.model, height=target_size[0], width=target_size[1])
+            self._pov_render_size = target_size
+
+        saved_znear = float(self.model.vis.map.znear)
+        own_gids = self._pov_own_geom_ids
+        saved_matids = self.model.geom_matid[own_gids].copy() if own_gids.size > 0 else None
+        saved_alphas = self.model.geom_rgba[own_gids, 3].copy() if own_gids.size > 0 else None
+        try:
+            # Clamp near clipping plane to ~2.5 cm so low onboard cameras do not clip the floor.
+            extent = max(float(self.model.stat.extent), 1.0)
+            self.model.vis.map.znear = min(saved_znear, 0.025 / extent)
+            if own_gids.size > 0:
+                self.model.geom_matid[own_gids] = -1
+                self.model.geom_rgba[own_gids, 3] = 0.0
+            self._pov_renderer.update_scene(self.data, camera=cam_name)
+            return self._pov_renderer.render()
+        finally:
+            self.model.vis.map.znear = saved_znear
+            if own_gids.size > 0 and saved_matids is not None and saved_alphas is not None:
+                self.model.geom_matid[own_gids] = saved_matids
+                self.model.geom_rgba[own_gids, 3] = saved_alphas
 
     def get_ctrlrange(self) -> list[list[float]]:
         """Return effective ``[[ctrl_low, ctrl_high], ...]`` ranges for this object's actuators."""
@@ -475,3 +527,7 @@ class ItWalksEnv(gym.Env):
         if self._renderer is not None:
             self._renderer.close()
             self._renderer = None
+        if self._pov_renderer is not None:
+            self._pov_renderer.close()
+            self._pov_renderer = None
+            self._pov_render_size = None

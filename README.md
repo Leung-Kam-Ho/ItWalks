@@ -246,11 +246,11 @@ uv run itwalks bench desk_lamp --random --seeds 5 --plot renders/desk_lamp_force
 ```
 
 ### `itwalks render <object_name>`
-Render an offscreen MP4 video of a single object walking with optional caption overlays and live torque HUD.
+Render an offscreen MP4 or optimized palette GIF of a single object walking with optional caption overlays, live torque HUD, and onboard camera picture-in-picture (PiP).
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `--out PATH` | `renders/<object>.mp4` | Output MP4 file path |
+| `--out PATH` | `renders/<object>.mp4` | Output video path (`.mp4` or `.gif` for automatic `palettegen`/`paletteuse` GIF export) |
 | `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
 | `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
 | `--steps INT` | `400` | Duration in control steps (`50` steps = `1` second at `50` fps) |
@@ -266,6 +266,10 @@ Render an offscreen MP4 video of a single object walking with optional caption o
 | `--torque-hud` | `False` | Draw live color-coded per-joint torque utilization bars on the video |
 | `--servo TEXT` | `None` | Servo preset for `--torque-hud` reference scale (`st3215-7v4`, `st3215-12v`, `st3215-hs`, `xl430`, `mg996r`, `xm430`; default: actuator `forcerange`) |
 | `--stall-torque FLOAT` | `None` | Custom stall torque reference in N·m for `--torque-hud` scale |
+| `--gif-fps INT` | `20` | Target frame rate when exporting a `.gif` |
+| `--gif-width INT` | `min(width, 640)` | Target width in pixels when exporting a `.gif` (preserves aspect ratio) |
+| `--pov TEXT` | `None` | Attach a virtual onboard MuJoCo camera to `<body_name>` and composite a PiP inset (e.g. `cone_shade_1`) |
+| `--pov-axis TEXT` | `+x` | Local viewing axis of the `--pov` body (`+x`, `-x`, `+y`, `-y`, `+z`, `-z`, or `'x,y,z'` vector) |
 
 **Examples:**
 ```bash
@@ -274,6 +278,9 @@ uv run itwalks render desk_lamp --torque-hud --out renders/desk_lamp_torque_hud.
 
 # Render with live torque bars scaled to a specific physical servo preset (or custom --stall-torque)
 uv run itwalks render desk_lamp_st3215 --torque-hud --servo st3215-hs --out renders/desk_lamp_st3215_torque_hud.mp4
+
+# Export an optimized palette GIF directly with onboard camera PiP inside the lamp shade
+uv run itwalks render real_desk_lamp --pov cone_shade_1 --pov-axis +z --torque-hud --servo st3215-hs --out renders/real_desk_lamp_pov.gif
 ```
 
 ### `itwalks race <object_1> <object_2> [...]`
