@@ -19,11 +19,11 @@ Every mass target, battery offset, and mechanical trade-off below has been check
 
 ### MuJoCo & `st3215-hs` Verification (`10/10` Seeds, 8 s / 400 Steps)
 
-Running a single fresh `uv run itwalks train desk_lamp_st3215` (`1.5M` steps, zero `--resume`) directly on the `735 g` [`model.urdf`](model.urdf) converges cleanly to **`OK / OK / OK`** (`0.0%` envelope violations):
+Training directly on the `735 g` [`model.urdf`](model.urdf) converges cleanly to **`OK / OK / OK`** (`0.0%` saturation, `0.0%` envelope violations), with the current launch-then-tuck [`reward.py`](reward.py) policy reaching **`+2.41 m` / `10.9 cm` lift** (`+3.02 m` over 10 s; `+9.08 m` over 30 s):
 
 | Verified Build Spec (`Base` \| `Lower / Upper / Shade`) | Total (`Base%`) | Base CoM X | 8 s Dist | Peak Clr | Airtime | `lower` / `upper` RMS | `ENV_MAX` | `st3215-hs` Audit |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Repo `model.urdf` (single-run from scratch)** (`450` \| `110 / 105 / 70`) | `735 g` (`61.2%`) | `-18 mm` | `+1.53 m` | `9.6 cm` | `25.7%` | `0.512 / 0.445 N·m` | `0.97` | **`OK / OK / OK`** |
+| **Repo `model.urdf` (current launch-then-tuck policy)** (`450` \| `110 / 105 / 70`) | `735 g` (`61.2%`) | `-18 mm` | **`+2.41 m`** | **`10.9 cm`** | `24.1%` | `0.577 / 0.514 N·m` | `0.96` | **`OK / OK / OK`** |
 | **Real-Lean** (`450` \| `100 / 95 / 65`) | `710 g` (`63.4%`) | `-18 mm` | `+1.74 m` | `10.4 cm` | `24.1%` | `0.528 / 0.475 N·m` | `0.94` | **`OK / OK / OK`** |
 | **Real-HeavyBase** (`500` \| `105 / 100 / 70`) | `775 g` (`64.5%`) | `-20 mm` | `+1.57 m` | `9.7 cm` | `21.8%` | `0.582 / 0.506 N·m` | `0.90` | **`OK / OK / OK`** |
 
