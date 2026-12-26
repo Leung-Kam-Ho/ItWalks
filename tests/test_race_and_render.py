@@ -25,11 +25,12 @@ from itwalks.registry import get_object_spec
 from itwalks.render import (
     _layout_title_pill,
     _load_font,
+    compute_pov_pip_size,
     draw_video_overlay,
     evaluate_interactive,
     render_object_video,
 )
-from itwalks.scene_builder import build_race_model, compute_object_observation
+from itwalks.scene_builder import build_race_model, compute_object_observation, parse_pov_axis
 from itwalks.servo import TorqueHudEntry
 from itwalks.urdf_loader import scaffold_urdf_object
 
@@ -515,3 +516,292 @@ def test_video_overlay_long_title_avoids_badge_and_hud_overlap() -> None:
         )
         assert out.shape == tiny.shape
         assert out.dtype == np.uint8
+
+
+def test_parse_pov_axis_valid_and_invalid() -> None:
+    """parse_pov_axis handles signed cardinal tokens and arbitrary 3D vectors while rejecting bad input."""
+    assert np.allclose(parse_pov_axis("+x"), [1.0, 0.0, 0.0])
+    assert np.allclose(parse_pov_axis("x"), [1.0, 0.0, 0.0])
+    assert np.allclose(parse_pov_axis("-x"), [-1.0, 0.0, 0.0])
+    assert np.allclose(parse_pov_axis("+y"), [0.0, 1.0, 0.0])
+    assert np.allclose(parse_pov_axis("-Y"), [0.0, -1.0, 0.0])
+    assert np.allclose(parse_pov_axis(" +Z "), [0.0, 0.0, 1.0])
+    assert np.allclose(parse_pov_axis("-z"), [0.0, 0.0, -1.0])
+    assert np.allclose(parse_pov_axis("3, 0, 4"), [0.6, 0.0, 0.8])
+
+    for bad in ("", "diagonal", "1,2", "0,0,0", "nan,0,0", "inf,0,0", "1,a,0"):
+        with pytest.raises(ValueError, match="--pov-axis"):
+            parse_pov_axis(bad)
+
+
+def test_pov_camera_attachment_and_render_pov_restores_model_state() -> None:
+    """ItWalksEnv attaches a virtual MuJoCo camera to a target link and restores visual state after render_pov."""
+    plain_env = ItWalksEnv("desk_lamp", render_mode="rgb_array", render_width=160, render_height=90)
+    try:
+        plain_env.reset(seed=0)
+        assert plain_env.obj_slice.pov_camera_name is None
+        assert plain_env.render_pov(80, 45) is None
+    finally:
+        plain_env.close()
+
+    for obj_name, body_name, axis in (
+        ("real_desk_lamp", "cone_shade_1", "+z"),
+        ("desk_lamp", "shade_head", "+x"),
+    ):
+        env = ItWalksEnv(
+            obj_name,
+            render_mode="rgb_array",
+            render_width=160,
+            render_height=90,
+            pov_body=body_name,
+            pov_axis=axis,
+        )
+        try:
+            env.reset(seed=0)
+            assert env.obj_slice.pov_camera_name == "obj_pov_cam"
+            assert env.obj_slice.pov_body_id is not None and env.obj_slice.pov_body_id >= 0
+
+            znear_before = float(env.model.vis.map.znear)
+            matids_before = env.model.geom_matid.copy()
+            rgba_before = env.model.geom_rgba.copy()
+
+            pov_img = env.render_pov(120, 68)
+            assert pov_img is not None
+            assert pov_img.shape == (68, 120, 3)
+            assert pov_img.dtype == np.uint8
+            assert float(pov_img.std()) > 1.0
+
+            assert float(env.model.vis.map.znear) == znear_before
+            assert np.array_equal(env.model.geom_matid, matids_before)
+            assert np.array_equal(env.model.geom_rgba, rgba_before)
+        finally:
+            env.close()
+
+    with pytest.raises(ValueError, match="cone_shade_1"):
+        ItWalksEnv("real_desk_lamp", pov_body="does_not_exist")
+
+    with pytest.raises(ValueError, match="pov_fov"):
+        ItWalksEnv("desk_lamp", pov_body="shade_head", pov_fov=180.0)
+
+
+def test_video_overlay_pov_pip_and_caption_avoidance() -> None:
+    """draw_video_overlay composites PoV PiP cleanly without overlapping badge, HUD, or caption."""
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    base_a = draw_video_overlay(frame, title="Lamp", badge="+0.50m")
+    base_b = draw_video_overlay(frame, title="Lamp", badge="+0.50m", pov_frame=None)
+    assert np.array_equal(base_a, base_b)
+
+    pip_w, pip_h = compute_pov_pip_size(640, 360)
+    pov_img = np.full((pip_h, pip_w, 3), (40, 180, 220), dtype=np.uint8)
+    hud_entries = [TorqueHudEntry(joint="lower_arm_hinge", torque=0.8, limit=2.0, saturated=False)]
+
+    with_pip = draw_video_overlay(
+        frame,
+        title="Lamp",
+        badge="+0.50m",
+        torque_hud=hud_entries,
+        pov_frame=pov_img,
+        pov_label="cone_shade_1",
+    )
+    assert with_pip.shape == frame.shape
+    assert with_pip.dtype == np.uint8
+    # Bottom-left corner contains the PiP inset while top-left badge stays identical.
+    assert not np.array_equal(with_pip[200:, :240, :], base_a[200:, :240, :])
+    assert np.array_equal(with_pip[:80, :120, :], base_a[:80, :120, :])
+
+    # Wide caption at the bottom must not be overwritten by the PiP inset (PiP lifts above it).
+    wide_caption = "Real CAD desk lamp hopping across the arena with onboard camera"
+    cap_only = draw_video_overlay(frame, caption=wide_caption)
+    cap_mask = np.any(cap_only > 0, axis=-1)
+    assert cap_mask.any()
+    cap_and_pip = draw_video_overlay(
+        frame,
+        caption=wide_caption,
+        pov_frame=pov_img,
+        pov_label="cone_shade_1",
+    )
+    assert np.array_equal(cap_and_pip[cap_mask], cap_only[cap_mask])
+    assert np.any(cap_and_pip[~cap_mask] > 0)
+
+    # Mismatched pov_frame dimensions and tiny frames render safely without errors.
+    odd_pov = np.full((37, 53, 3), (220, 120, 60), dtype=np.uint8)
+    for tiny_w, tiny_h in ((320, 180), (64, 64)):
+        tiny = np.zeros((tiny_h, tiny_w, 3), dtype=np.uint8)
+        out = draw_video_overlay(
+            tiny,
+            badge="+0.10m",
+            pov_frame=odd_pov,
+            pov_label="very_long_onboard_camera_link_name_for_truncation_test",
+        )
+        assert out.shape == tiny.shape
+        assert out.dtype == np.uint8
+
+
+def test_render_object_video_gif_export_and_pov_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`itwalks render --out *.gif` exports optimized palette GIFs and supports `--pov` PiP."""
+    import itwalks.render as render_mod
+
+    # 1. Direct GIF export with custom --gif-fps and --gif-width
+    gif_scaled = tmp_path / "scaled.gif"
+    render_object_video(
+        "laptop",
+        output_path=gif_scaled,
+        steps=10,
+        fps=50,
+        width=640,
+        height=360,
+        gif_fps=20,
+        gif_width=320,
+        random_policy=True,
+        seed=0,
+    )
+    assert gif_scaled.is_file() and gif_scaled.stat().st_size > 0
+    with Image.open(gif_scaled) as im:
+        assert im.format == "GIF"
+        assert im.size == (320, 180)
+        assert getattr(im, "n_frames", 1) == 4
+        assert im.info.get("duration") == 50
+        assert im.info.get("loop") == 0
+
+    # 2. Default gif_width caps at 640px without upscaling small renders, and single-step GIF works.
+    gif_small_1step = tmp_path / "one_frame.gif"
+    render_object_video(
+        "laptop",
+        output_path=gif_small_1step,
+        steps=1,
+        fps=50,
+        width=240,
+        height=135,
+        gif_fps=20,
+        random_policy=True,
+        seed=0,
+    )
+    with Image.open(gif_small_1step) as im:
+        assert im.format == "GIF"
+        assert im.size == (240, 135)
+        assert getattr(im, "n_frames", 1) == 1
+
+    # 3. Pillow fallback produces a valid animated GIF when ffmpeg is unavailable.
+    monkeypatch.setattr(render_mod, "_resolve_ffmpeg_exe", lambda: None)
+    gif_pil = tmp_path / "pil_fallback.gif"
+    render_object_video(
+        "laptop",
+        output_path=gif_pil,
+        steps=5,
+        fps=50,
+        width=320,
+        height=180,
+        gif_fps=20,
+        gif_width=160,
+        random_policy=True,
+        seed=0,
+    )
+    with Image.open(gif_pil) as im:
+        assert im.format == "GIF"
+        assert im.size == (160, 90)
+        assert getattr(im, "n_frames", 1) == 2
+        assert im.info.get("duration") == 50
+    monkeypatch.undo()
+
+    # 4. End-to-end CLI: GIF + --pov + --pov-axis + --torque-hud vs plain GIF.
+    runner = CliRunner()
+    plain_gif = tmp_path / "cli_plain.gif"
+    pov_gif = tmp_path / "cli_pov.gif"
+
+    res_plain = runner.invoke(
+        cli_app,
+        [
+            "render",
+            "desk_lamp",
+            "--random",
+            "--steps",
+            "5",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--gif-fps",
+            "10",
+            "--gif-width",
+            "240",
+            "--out",
+            str(plain_gif),
+        ],
+    )
+    assert res_plain.exit_code == 0, res_plain.output
+
+    res_pov = runner.invoke(
+        cli_app,
+        [
+            "render",
+            "desk_lamp",
+            "--random",
+            "--steps",
+            "5",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--pov",
+            "shade_head",
+            "--pov-axis",
+            "+x",
+            "--torque-hud",
+            "--gif-fps",
+            "10",
+            "--gif-width",
+            "240",
+            "--out",
+            str(pov_gif),
+        ],
+    )
+    assert res_pov.exit_code == 0, res_pov.output
+    assert pov_gif.is_file()
+
+    with Image.open(plain_gif) as im_plain, Image.open(pov_gif) as im_pov:
+        assert im_pov.format == "GIF"
+        assert im_pov.size == (240, 135)
+        assert im_pov.info.get("duration") == 100
+        assert not np.array_equal(
+            np.asarray(im_plain.convert("RGB")),
+            np.asarray(im_pov.convert("RGB")),
+        )
+
+    # 5. Invalid --pov body or --pov-axis exits cleanly with helpful error text.
+    res_bad_body = runner.invoke(
+        cli_app,
+        [
+            "render",
+            "desk_lamp",
+            "--random",
+            "--steps",
+            "2",
+            "--pov",
+            "nonexistent_link",
+            "--out",
+            str(tmp_path / "bad_body.gif"),
+        ],
+    )
+    assert res_bad_body.exit_code != 0
+    assert "shade_head" in res_bad_body.output
+
+    res_bad_axis = runner.invoke(
+        cli_app,
+        [
+            "render",
+            "desk_lamp",
+            "--random",
+            "--steps",
+            "2",
+            "--pov",
+            "shade_head",
+            "--pov-axis",
+            "invalid_axis",
+            "--out",
+            str(tmp_path / "bad_axis.gif"),
+        ],
+    )
+    assert res_bad_axis.exit_code != 0
+    assert "--pov-axis" in res_bad_axis.output

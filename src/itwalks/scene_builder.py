@@ -72,6 +72,139 @@ class ObjectSlice:
     actuator_ids: np.ndarray
     ctrl_low: np.ndarray
     ctrl_high: np.ndarray
+    pov_camera_name: str | None = None
+    pov_body_id: int | None = None
+
+
+_POV_AXIS_MAP: dict[str, tuple[float, float, float]] = {
+    "+x": (1.0, 0.0, 0.0),
+    "x": (1.0, 0.0, 0.0),
+    "-x": (-1.0, 0.0, 0.0),
+    "+y": (0.0, 1.0, 0.0),
+    "y": (0.0, 1.0, 0.0),
+    "-y": (0.0, -1.0, 0.0),
+    "+z": (0.0, 0.0, 1.0),
+    "z": (0.0, 0.0, 1.0),
+    "-z": (0.0, 0.0, -1.0),
+}
+
+
+def parse_pov_axis(axis: str) -> np.ndarray:
+    """Parse a PoV viewing axis token (``+x``..``-z``) or ``'x,y,z'`` vector into a unit vector."""
+    raw = axis.strip()
+    key = raw.lower()
+    if key in _POV_AXIS_MAP:
+        return np.array(_POV_AXIS_MAP[key], dtype=np.float64)
+
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) == 3:
+        try:
+            vec = np.array([float(p) for p in parts], dtype=np.float64)
+        except ValueError:
+            vec = None
+        if vec is not None:
+            if not np.all(np.isfinite(vec)):
+                raise ValueError(f"Invalid --pov-axis '{axis}': components must be finite numbers.")
+            norm = float(np.linalg.norm(vec))
+            if norm < 1e-8:
+                raise ValueError(f"Invalid --pov-axis '{axis}': vector must be non-zero.")
+            return vec / norm
+
+    raise ValueError(
+        f"Invalid --pov-axis '{axis}'. Expected one of +x, -x, +y, -y, +z, -z, or a 'x,y,z' vector."
+    )
+
+
+def _compute_pov_camera_quat(rot_body_world: np.ndarray, fwd_local: np.ndarray) -> np.ndarray:
+    """Compute a body-local MuJoCo camera quaternion looking along ``fwd_local`` with upright roll."""
+    fwd = np.asarray(fwd_local, dtype=np.float64)
+    fwd = fwd / float(np.linalg.norm(fwd))
+
+    # Project world +Z into the body's resting frame so the onboard camera is mounted upright.
+    up: np.ndarray | None = None
+    for world_ref in (
+        np.array([0.0, 0.0, 1.0], dtype=np.float64),
+        np.array([1.0, 0.0, 0.0], dtype=np.float64),
+        np.array([0.0, 1.0, 0.0], dtype=np.float64),
+    ):
+        ref_local = rot_body_world.T @ world_ref
+        cand = ref_local - float(np.dot(ref_local, fwd)) * fwd
+        norm = float(np.linalg.norm(cand))
+        if norm > 1e-3:
+            up = cand / norm
+            break
+    assert up is not None
+
+    # MuJoCo cameras look along local -Z with +Y up and +X right.
+    cam_z = -fwd
+    cam_x = np.cross(up, cam_z)
+    cam_x = cam_x / float(np.linalg.norm(cam_x))
+    cam_y = np.cross(cam_z, cam_x)
+    cam_y = cam_y / float(np.linalg.norm(cam_y))
+
+    rot_cam = np.column_stack([cam_x, cam_y, cam_z])
+    quat = np.zeros(4, dtype=np.float64)
+    mujoco.mju_mat2Quat(quat, rot_cam.ravel())
+    return quat
+
+
+def _attach_pov_camera(
+    arena: mujoco.MjSpec,
+    spec: ObjectSpec,
+    prefix: str,
+    pov_body: str,
+    pov_axis: str = "+x",
+    pov_fov: float = 70.0,
+) -> tuple[str, str]:
+    """Attach a fixed onboard MuJoCo camera to ``pov_body`` and return ``(cam_name, full_body_name)``."""
+    body_token = pov_body.strip()
+    if not body_token:
+        raise ValueError("--pov body name must be non-empty.")
+    if not (0.0 < float(pov_fov) < 180.0):
+        raise ValueError(f"pov_fov must be in (0, 180) degrees; got {pov_fov!r}.")
+    fwd_local = parse_pov_axis(pov_axis)
+
+    # Compile once to inspect available bodies and the target body's resting world orientation.
+    probe_model = arena.compile()
+    full_body_name = f"{prefix}{body_token}"
+    body_id = int(mujoco.mj_name2id(probe_model, mujoco.mjtObj.mjOBJ_BODY, full_body_name))
+    if body_id < 0 and body_token.startswith(prefix):
+        alt_id = int(mujoco.mj_name2id(probe_model, mujoco.mjtObj.mjOBJ_BODY, body_token))
+        if alt_id >= 0:
+            full_body_name = body_token
+            body_id = alt_id
+
+    if body_id < 0:
+        available_bodies = [
+            bname.removeprefix(prefix)
+            for bid in range(probe_model.nbody)
+            if (
+                bname := mujoco.mj_id2name(probe_model, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
+            ).startswith(prefix)
+            and bname.removeprefix(prefix) not in ("world",)
+        ]
+        raise ValueError(
+            f"Unknown --pov body '{pov_body}' for object '{spec.name}'. "
+            f"Available bodies: {', '.join(available_bodies)}"
+        )
+
+    probe_data = mujoco.MjData(probe_model)
+    mujoco.mj_resetData(probe_model, probe_data)
+    mujoco.mj_forward(probe_model, probe_data)
+    rot_body_world = probe_data.xmat[body_id].reshape(3, 3)
+    cam_quat = _compute_pov_camera_quat(rot_body_world, fwd_local)
+
+    target_body = arena.body(full_body_name)
+    if target_body is None:
+        raise RuntimeError(f"Failed to locate MjSpec body '{full_body_name}' for --pov camera.")
+
+    cam_name = f"{prefix}pov_cam"
+    cam = target_body.add_camera()
+    cam.name = cam_name
+    cam.pos[:] = [0.0, 0.0, 0.0]
+    cam.quat[:] = cam_quat
+    cam.fovy = float(pov_fov)
+    return cam_name, full_body_name
 
 
 def _add_start_dot(arena: mujoco.MjSpec, name: str, y: float) -> None:
@@ -291,7 +424,13 @@ def warn_on_inverted_imu_body(
     return True
 
 
-def build_single_object_model(spec: ObjectSpec) -> tuple[mujoco.MjModel, ObjectSlice]:
+def build_single_object_model(
+    spec: ObjectSpec,
+    *,
+    pov_body: str | None = None,
+    pov_axis: str = "+x",
+    pov_fov: float = 70.0,
+) -> tuple[mujoco.MjModel, ObjectSlice]:
     """Compile a MuJoCo model containing one object in the standard ItWalks arena."""
     arena = mujoco.MjSpec.from_string(ARENA_XML)
     _add_start_dot(arena, "start_dot_0", y=0.0)
@@ -300,8 +439,25 @@ def build_single_object_model(spec: ObjectSpec) -> tuple[mujoco.MjModel, ObjectS
     prefix = "obj_"
     _attach_object_to_arena(arena, spec, prefix=prefix, lane_y=0.0, collision_layer=None)
 
+    pov_cam_name: str | None = None
+    pov_full_body_name: str | None = None
+    if pov_body is not None:
+        pov_cam_name, pov_full_body_name = _attach_pov_camera(
+            arena,
+            spec,
+            prefix=prefix,
+            pov_body=pov_body,
+            pov_axis=pov_axis,
+            pov_fov=pov_fov,
+        )
+
     model = arena.compile()
     obj_slice = _extract_object_slice(model, spec, prefix=prefix, lane_y=0.0)
+    if pov_cam_name is not None and pov_full_body_name is not None:
+        obj_slice.pov_camera_name = pov_cam_name
+        obj_slice.pov_body_id = int(
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, pov_full_body_name)
+        )
     if obj_slice.imu_body_id != obj_slice.root_body_id:
         warn_on_inverted_imu_body(model, obj_slice, stacklevel=3)
     return model, obj_slice
