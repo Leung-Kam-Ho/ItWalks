@@ -159,10 +159,13 @@ List all registered objects, their format (`urdf` / `mjcf`), training status, an
 | `--checkpoint-dir PATH` | `checkpoints` | Root directory where trained checkpoints are stored |
 
 ### `itwalks playground <object_name>`
-Launch a lightweight local web UI streaming live MuJoCo frames with dynamically generated joint sliders (`[ctrl_low, ctrl_high]`), orbit/zoom camera controls, reset/zero/pause controls, and live joint position & torque readouts. Works on macOS, Linux, and Windows without requiring `mjpython`.
+Launch a lightweight local web UI streaming live MuJoCo frames with dynamically generated joint sliders (`[ctrl_low, ctrl_high]`), orbit/zoom camera controls, reset/zero/pause controls, live joint position & torque readouts, and **hold-to-run `.pt` policy execution** (press & hold **Hold to Run Policy** or `Space` to run closed-loop inference from the current pose, and release to smoothly hold the current joint angles with no snap-back). Auto-loads `checkpoints/<object>/best.pt` if present, or upload any `.pt` file directly from the browser UI. Works on macOS, Linux, and Windows without requiring `mjpython`.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint to load at startup (auto-loads `checkpoints/<object>/best.pt` if present) |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+| `--stochastic` | `False` | Sample actions from policy std instead of deterministic mean while holding to run |
 | `--host HOST` | `127.0.0.1` | Local interface to bind the web server |
 | `--port INT` | `8765` | TCP port (`0` picks an ephemeral port) |
 | `--width INT` / `--height INT` | `960` / `600` | Rendered viewport resolution |
@@ -170,6 +173,22 @@ Launch a lightweight local web UI streaming live MuJoCo frames with dynamically 
 | `--servo PRESET` | `None` | Optional servo preset (e.g. `st3215-hs`, `xl430`) for torque bar limits |
 | `--seed INT` | `0` | Initial reset seed |
 | `--open / --no-open` | `--open` | Automatically open the playground URL in your browser |
+
+**Examples:**
+```bash
+# Auto-load checkpoints/real_desk_lamp/best.pt (if present) with ST3215-HS torque limits
+uv run itwalks playground real_desk_lamp --servo st3215-hs
+
+# Load an explicit action checkpoint and sample stochastically while holding Space / button
+uv run itwalks playground real_desk_lamp --checkpoint checkpoints/real_desk_lamp/nod/best.pt --stochastic
+```
+
+**Sample output (`uv run itwalks playground real_desk_lamp --servo st3215-hs`):**
+```text
+[ItWalks Playground] Serving 'Real CAD desk lamp (ST3215-HS)' (real_desk_lamp, 3 joint(s)) at http://127.0.0.1:8765/
+[ItWalks Playground] Policy loaded: checkpoints/real_desk_lamp/best.pt (obs_mode=imu, phase_clock=1/2 Hz, deterministic)
+[ItWalks Playground] Hold 'Hold to Run Policy' (or Space) to run closed-loop inference. Press Ctrl+C to stop.
+```
 
 ### `itwalks train <object_name>`
 Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-style PPO.
@@ -203,7 +222,7 @@ Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-sty
   uv run itwalks train desk_lamp --steps 500000 --resume --reset-best
   uv run itwalks train real_desk_lamp --init-from checkpoints/desk_lamp_st3215/best.pt
   ```
-  Checkpoints also persist actuator `ctrlrange` values and emit a clear warning during `train --resume` / `--init-from`, `eval`, `bench`, `render`, `race`, and `export` if `object.yaml`'s `ctrlrange` has drifted since training.
+  Checkpoints also persist actuator `ctrlrange` values and emit a clear warning during `train --resume` / `--init-from`, `eval`, `playground`, `bench`, `render`, `race`, and `export` if `object.yaml`'s `ctrlrange` has drifted since training.
 - **Try multiple seeds & wider MLPs**: Different `--seed` values often discover completely different gaits, and `--hidden-dim 256` helps multi-joint objects (`office_chair`, `desk_lamp`, `random_blob_*`).
 
 ### `itwalks eval <object_name>`

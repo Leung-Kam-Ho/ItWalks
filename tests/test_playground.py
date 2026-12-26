@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+import torch
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
@@ -28,7 +31,21 @@ from itwalks.playground import (
     ctrl_to_normalized,
     normalized_to_ctrl,
 )
-from itwalks.scene_builder import extract_actuator_labels, extract_ctrlrange
+from itwalks.ppo import (
+    ActorCritic,
+    PPOConfig,
+    RunningMeanStd,
+    save_checkpoint,
+    select_policy_action,
+)
+from itwalks.registry import ObsMode, get_object_spec
+from itwalks.scene_builder import (
+    compute_object_observation,
+    describe_observation_layout,
+    extract_actuator_labels,
+    extract_ctrlrange,
+    map_normalized_action,
+)
 
 
 def test_slider_mapping_helpers_roundtrip_and_clamping() -> None:
@@ -315,11 +332,14 @@ def test_playground_fastapi_app_testclient_routes() -> None:
         session.close()
 
 
-def test_playground_cli_wires_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_playground_cli_wires_arguments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     captured: dict[str, Any] = {}
 
     def fake_run_playground(**kwargs: Any) -> None:
         captured.update(kwargs)
+
+    ckpt_file = tmp_path / "custom.pt"
+    ckpt_dir = tmp_path / "ckpts"
 
     monkeypatch.setattr("itwalks.cli.run_playground", fake_run_playground)
     runner = CliRunner()
@@ -328,6 +348,11 @@ def test_playground_cli_wires_arguments(monkeypatch: pytest.MonkeyPatch) -> None
         [
             "playground",
             "real_desk_lamp",
+            "--checkpoint",
+            str(ckpt_file),
+            "--checkpoint-dir",
+            str(ckpt_dir),
+            "--stochastic",
             "--host",
             "0.0.0.0",
             "--port",
@@ -348,6 +373,9 @@ def test_playground_cli_wires_arguments(monkeypatch: pytest.MonkeyPatch) -> None
     assert result.exit_code == 0, result.output
     assert captured == {
         "object_name": "real_desk_lamp",
+        "checkpoint_path": ckpt_file,
+        "checkpoint_dir": ckpt_dir,
+        "stochastic": True,
         "host": "0.0.0.0",
         "port": 9123,
         "width": 800,
@@ -367,4 +395,423 @@ def test_playground_render_rgb_shape_and_non_empty() -> None:
         assert rgb.dtype == np.uint8
         assert int(rgb.max()) > int(rgb.min())
     finally:
+        session.close()
+
+
+def _make_test_checkpoint(
+    path: Path,
+    object_name: str = "real_desk_lamp",
+    *,
+    obs_mode: ObsMode = "imu",
+    phase_clock_hz: tuple[float, float] = (1.0, 2.0),
+    hidden_dim: int = 32,
+    ctrlrange: list[list[float]] | None = None,
+    actor_bias: list[float] | None = None,
+    logstd: float = -0.5,
+    legacy_no_phase_clock: bool = False,
+) -> Path:
+    spec = get_object_spec(object_name)
+    probe = PlaygroundSession(object_name, width=64, height=64, seed=0)
+    try:
+        num_joints = len(probe.env.obj_slice.joint_qpos_adrs)
+        act_dim = len(probe.joint_specs)
+        actual_ctrlrange = extract_ctrlrange(probe.env.obj_slice)
+    finally:
+        probe.close()
+
+    layout = describe_observation_layout(obs_mode, num_joints, act_dim)
+    obs_dim = sum(int(entry["size"]) for entry in layout)
+    if legacy_no_phase_clock:
+        obs_dim -= 4
+
+    torch.manual_seed(1234)
+    agent = ActorCritic(obs_dim=obs_dim, act_dim=act_dim, hidden_dim=hidden_dim)
+    with torch.no_grad():
+        agent.actor_logstd.fill_(logstd)
+        if actor_bias is not None:
+            # Force the final linear layer to emit a strong deterministic bias pre-Tanh.
+            final_linear = agent.actor_mean[-2]
+            assert isinstance(final_linear, torch.nn.Linear)
+            final_linear.weight.zero_()
+            final_linear.bias.copy_(torch.tensor(actor_bias, dtype=torch.float32))
+    obs_rms = RunningMeanStd(shape=(obs_dim,))
+    obs_rms.mean[:] = 0.05
+    obs_rms.var[:] = 1.25
+    obs_rms.count = 100.0
+
+    if legacy_no_phase_clock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "object_name": spec.name,
+                "obs_mode": obs_mode,
+                "obs_dim": obs_dim,
+                "act_dim": act_dim,
+                "hidden_dim": hidden_dim,
+                "model_state_dict": agent.state_dict(),
+                "obs_rms": obs_rms.state_dict(),
+                "mean_distance": 1.23,
+            },
+            path,
+        )
+        return path
+
+    cfg = PPOConfig(hidden_dim=hidden_dim, obs_mode=obs_mode)
+    save_checkpoint(
+        path=path,
+        agent=agent,
+        obs_rms=obs_rms,
+        spec=spec,
+        config=cfg,
+        global_step=10_000,
+        mean_distance=1.5,
+        mean_return=42.0,
+        obs_mode=obs_mode,
+        phase_clock_hz=phase_clock_hz,
+        ctrlrange=actual_ctrlrange if ctrlrange is None else ctrlrange,
+    )
+    return path
+
+
+@pytest.mark.parametrize("obs_mode", ["full", "imu", "servo_only"])
+def test_playground_policy_loads_all_obs_modes_and_runs_closed_loop(
+    tmp_path: Path, obs_mode: ObsMode
+) -> None:
+    ckpt = _make_test_checkpoint(
+        tmp_path / f"lamp_{obs_mode}.pt",
+        "real_desk_lamp",
+        obs_mode=obs_mode,
+        phase_clock_hz=(1.0, 2.5),
+    )
+    session = PlaygroundSession(
+        "real_desk_lamp",
+        width=160,
+        height=120,
+        seed=0,
+        checkpoint_path=ckpt,
+    )
+    try:
+        state = session.get_state()
+        assert state["policy"]["loaded"] is True
+        assert state["policy"]["active"] is False
+        assert state["policy"]["obs_mode"] == obs_mode
+        assert state["policy"]["phase_clock_hz"] == [1.0, 2.5]
+        assert state["policy"]["warnings"] == []
+
+        session.set_policy_active(True)
+        for _ in range(5):
+            assert session.step_once()
+        after = session.get_state()
+        assert after["policy"]["active"] is True
+        assert after["policy"]["step_count"] == 5
+        assert after["policy"]["phase_time"] == pytest.approx(5 * session.env.dt)
+    finally:
+        session.close()
+
+
+def test_playground_policy_auto_load_legacy_and_validation(tmp_path: Path) -> None:
+    # Missing auto-load directory starts cleanly with no policy loaded.
+    empty_session = PlaygroundSession(
+        "real_desk_lamp", width=160, height=120, seed=0, checkpoint_dir=tmp_path
+    )
+    try:
+        assert empty_session.policy is None
+        assert empty_session.get_state()["policy"]["loaded"] is False
+        with pytest.raises(ValueError, match="No policy checkpoint"):
+            empty_session.set_policy_active(True)
+    finally:
+        empty_session.close()
+
+    # Auto-load checkpoints/<object>/best.pt when present.
+    auto_best = tmp_path / "real_desk_lamp" / "best.pt"
+    _make_test_checkpoint(auto_best, "real_desk_lamp", obs_mode="imu")
+    auto_session = PlaygroundSession(
+        "real_desk_lamp", width=160, height=120, seed=0, checkpoint_dir=tmp_path
+    )
+    try:
+        assert auto_session.policy is not None
+        assert Path(auto_session.policy.path) == auto_best
+    finally:
+        auto_session.close()
+
+    # Legacy checkpoint without phase_clock_hz, ctrlrange, or trailing 4-dim phase clock loads & runs.
+    legacy_ckpt = _make_test_checkpoint(
+        tmp_path / "legacy.pt",
+        "real_desk_lamp",
+        obs_mode="imu",
+        legacy_no_phase_clock=True,
+    )
+    legacy_session = PlaygroundSession(
+        "real_desk_lamp", width=160, height=120, seed=0, checkpoint_path=legacy_ckpt
+    )
+    try:
+        assert legacy_session.policy is not None
+        assert legacy_session.policy.phase_clock_hz == (1.0, 2.5)
+        legacy_session.set_policy_active(True)
+        assert legacy_session.step_once()
+    finally:
+        legacy_session.close()
+
+    # Missing explicit path raises FileNotFoundError.
+    with pytest.raises(FileNotFoundError, match="not found"):
+        PlaygroundSession(
+            "real_desk_lamp",
+            width=160,
+            height=120,
+            checkpoint_path=tmp_path / "does_not_exist.pt",
+        )
+
+    # Mismatched act_dim (1-joint stapler checkpoint loaded on 3-joint real_desk_lamp) raises ValueError.
+    stapler_ckpt = _make_test_checkpoint(tmp_path / "stapler.pt", "stapler", obs_mode="imu")
+    lamp_session = PlaygroundSession("real_desk_lamp", width=160, height=120, seed=0)
+    try:
+        with pytest.raises(ValueError, match="act_dim"):
+            lamp_session.load_policy_checkpoint(stapler_ckpt)
+    finally:
+        lamp_session.close()
+
+
+def test_playground_ctrlrange_drift_warning_emitted_and_surfaced(tmp_path: Path) -> None:
+    drifted_ckpt = _make_test_checkpoint(
+        tmp_path / "drifted.pt",
+        "real_desk_lamp",
+        obs_mode="imu",
+        ctrlrange=[[-0.5, 0.5], [-0.5, 0.5], [-0.5, 0.5]],
+    )
+    session = PlaygroundSession("real_desk_lamp", width=160, height=120, seed=0)
+    try:
+        with pytest.warns(UserWarning, match="ctrlrange drift"):
+            state = session.load_policy_checkpoint(drifted_ckpt)
+        warnings_list = state["policy"]["warnings"]
+        assert len(warnings_list) >= 1
+        assert any("ctrlrange drift" in msg for msg in warnings_list)
+    finally:
+        session.close()
+
+
+def test_playground_hold_to_run_transitions_phase_clock_prev_action_and_stochastic(
+    tmp_path: Path,
+) -> None:
+    ckpt = _make_test_checkpoint(
+        tmp_path / "lamp_policy.pt",
+        "real_desk_lamp",
+        obs_mode="imu",
+        phase_clock_hz=(1.0, 2.0),
+        logstd=0.2,
+    )
+    session = PlaygroundSession("real_desk_lamp", width=160, height=120, seed=0, checkpoint_path=ckpt)
+    try:
+        # Pose manually and advance sim_time so data.time > 0 before pressing hold.
+        posed_targets = [-0.25, 0.35, -0.4]
+        session.set_targets(posed_targets)
+        for _ in range(12):
+            assert session.step_once()
+        assert session.get_state()["sim_time"] == pytest.approx(12 * session.env.dt)
+
+        expected_prev_action = np.array(
+            [
+                ctrl_to_normalized(val, spec.ctrl_low, spec.ctrl_high)
+                for val, spec in zip(posed_targets, session.joint_specs, strict=True)
+            ],
+            dtype=np.float32,
+        )
+
+        # Press hold: local phase clock starts at 0.0 and prev_action syncs from posed targets.
+        pressed = session.set_policy_active(True)
+        assert pressed["policy"]["active"] is True
+        assert pressed["policy"]["step_count"] == 0
+        assert pressed["policy"]["phase_time"] == pytest.approx(0.0)
+        np.testing.assert_allclose(session._policy_prev_action, expected_prev_action, atol=1e-6)
+
+        # Independently compute the exact first closed-loop policy target before stepping.
+        assert session.policy is not None
+        expected_obs = compute_object_observation(
+            session.env.model,
+            session.env.data,
+            session.env.obj_slice,
+            expected_prev_action,
+            obs_mode="imu",
+            phase_clock_hz=(1.0, 2.0),
+            phase_time=0.0,
+        )
+        expected_action = select_policy_action(
+            session.policy.agent, session.policy.obs_rms, expected_obs, stochastic=False
+        )
+        expected_ctrl = map_normalized_action(session.env.obj_slice, expected_action)
+
+        assert session.step_once()
+        np.testing.assert_allclose(session.targets, expected_ctrl, atol=1e-6)
+        assert session.get_state()["policy"]["step_count"] == 1
+        assert session.get_state()["policy"]["phase_time"] == pytest.approx(session.env.dt)
+
+        # Repeated hold heartbeat while already active must NOT reset the local phase clock.
+        heartbeat = session.set_policy_active(True, lease_seconds=5.0)
+        assert heartbeat["policy"]["step_count"] == 1
+        assert heartbeat["policy"]["phase_time"] == pytest.approx(session.env.dt)
+
+        # Stochastic mode produces sampled actions differing from deterministic mean.
+        session.set_stochastic(True)
+        assert session.stochastic is True
+        torch.manual_seed(999)
+        obs_before = compute_object_observation(
+            session.env.model,
+            session.env.data,
+            session.env.obj_slice,
+            session._policy_prev_action,
+            obs_mode="imu",
+            phase_clock_hz=(1.0, 2.0),
+            phase_time=float(session.env.dt),
+        )
+        det_ctrl = map_normalized_action(
+            session.env.obj_slice,
+            select_policy_action(
+                session.policy.agent, session.policy.obs_rms, obs_before, stochastic=False
+            ),
+        )
+        assert session.step_once()
+        assert not np.allclose(session.targets, det_ctrl, atol=1e-4)
+
+        # Lease timeout automatically releases policy on next step_once.
+        session.set_policy_active(True, lease_seconds=0.005)
+        time.sleep(0.02)
+        assert session.step_once()
+        assert session.policy_active is False
+    finally:
+        session.close()
+
+
+def test_playground_release_handoff_syncs_sliders_to_current_joints_without_jump(
+    tmp_path: Path,
+) -> None:
+    # Strong positive bias drives all joints toward their upper ctrl limits while held.
+    ckpt = _make_test_checkpoint(
+        tmp_path / "strong_bias.pt",
+        "real_desk_lamp",
+        obs_mode="imu",
+        actor_bias=[4.0, 4.0, 4.0],
+    )
+    session = PlaygroundSession("real_desk_lamp", width=160, height=120, seed=0, checkpoint_path=ckpt)
+    try:
+        # Pose manually at negative angles (stale pre-hold slider pose).
+        stale_pose = [-0.45, -0.35, -0.40]
+        session.set_targets(stale_pose)
+        for _ in range(15):
+            assert session.step_once()
+
+        # Hold policy briefly so commanded targets jump toward ctrl_high while physical joints are mid-flight.
+        session.set_policy_active(True)
+        for _ in range(4):
+            assert session.step_once()
+
+        state_while_held = session.get_state()
+        steps_before_release = state_while_held["policy"]["step_count"]
+        assert steps_before_release == 4
+        qpos_at_release = [j["position"] for j in state_while_held["joints"]]
+        cmd_at_release = [j["target"] for j in state_while_held["joints"]]
+
+        # Verify commanded policy targets are well ahead of current physical angles and far from stale pose.
+        assert any(abs(c - q) > 0.15 for c, q in zip(cmd_at_release, qpos_at_release, strict=True))
+        assert any(abs(q - s) > 0.05 for q, s in zip(qpos_at_release, stale_pose, strict=True))
+
+        # Release: policy stops immediately and slider targets sync to current joint angles.
+        released = session.set_policy_active(False)
+        assert released["policy"]["active"] is False
+        for spec, j, q_rel in zip(
+            session.joint_specs, released["joints"], qpos_at_release, strict=True
+        ):
+            expected_hold = clamp_ctrl(q_rel, spec.ctrl_low, spec.ctrl_high)
+            assert j["target"] == pytest.approx(expected_hold, abs=1e-5)
+
+        # Subsequent physics steps must not run policy inference or jump back to stale sliders.
+        assert session.step_once()
+        after_release = session.get_state()
+        assert after_release["policy"]["step_count"] == steps_before_release
+        for j, q_rel, s_stale in zip(
+            after_release["joints"], qpos_at_release, stale_pose, strict=True
+        ):
+            # Target stays at the held angle rather than snapping back to stale_pose.
+            assert abs(j["target"] - q_rel) < 1e-4
+            if abs(q_rel - s_stale) > 0.05:
+                assert abs(j["target"] - s_stale) > 0.05
+    finally:
+        session.close()
+
+
+def test_playground_policy_http_and_websocket_endpoints(tmp_path: Path) -> None:
+    ckpt = _make_test_checkpoint(tmp_path / "upload_me.pt", "real_desk_lamp", obs_mode="imu")
+    session = PlaygroundSession("real_desk_lamp", width=160, height=120, seed=0)
+    hub = _FrameHub()
+    try:
+        client = TestClient(create_playground_app(session, hub))
+
+        # HTML includes Hold to Run Policy button and policy endpoints.
+        html = client.get("/").text
+        assert "Hold to Run Policy" in html
+        assert "/api/policy/upload" in html
+        assert "/ws/policy" in html
+
+        # Holding without a loaded policy returns 400.
+        assert client.post("/api/policy/hold", json={"active": True}).status_code == 400
+
+        # Invalid upload returns 400.
+        bad_up = client.post(
+            "/api/policy/upload",
+            files={"file": ("broken.pt", b"not-a-torch-checkpoint", "application/octet-stream")},
+        )
+        assert bad_up.status_code == 400
+
+        # Valid .pt upload succeeds and populates policy metadata.
+        up_res = client.post(
+            "/api/policy/upload",
+            files={"file": ("upload_me.pt", ckpt.read_bytes(), "application/octet-stream")},
+        )
+        assert up_res.status_code == 200
+        up_state = up_res.json()
+        assert up_state["policy"]["loaded"] is True
+        assert up_state["policy"]["source"] == "upload"
+        assert up_state["policy"]["label"] == "upload_me.pt"
+
+        # Toggle stochastic mode.
+        mode_res = client.post("/api/policy/mode", json={"stochastic": True})
+        assert mode_res.status_code == 200
+        assert mode_res.json()["policy"]["stochastic"] is True
+
+        # Load by path (and 404 for missing path).
+        assert client.post("/api/policy/load", json={"path": str(tmp_path / "missing.pt")}).status_code == 404
+        load_res = client.post("/api/policy/load", json={"path": str(ckpt)})
+        assert load_res.status_code == 200
+        assert load_res.json()["policy"]["source"] == "path"
+
+        # HTTP hold automatically resumes a paused session when resume_if_paused=True.
+        client.post("/api/control", json={"action": "pause"})
+        assert session.paused is True
+        hold_res = client.post("/api/policy/hold", json={"active": True, "resume_if_paused": True})
+        assert hold_res.status_code == 200
+        assert hold_res.json()["paused"] is False
+        assert hold_res.json()["policy"]["active"] is True
+        assert session.step_once()
+
+        rel_res = client.post("/api/policy/hold", json={"active": False})
+        assert rel_res.status_code == 200
+        assert rel_res.json()["policy"]["active"] is False
+
+        # WebSocket hold automatically releases when client disconnects unexpectedly.
+        with client.websocket_connect("/ws/policy") as ws:
+            init_msg = ws.receive_json()
+            assert init_msg["type"] == "state"
+            ws.send_json({"type": "hold", "active": True})
+            held_msg = ws.receive_json()
+            assert held_msg["type"] == "state"
+            assert held_msg["state"]["policy"]["active"] is True
+            assert session.policy_active is True
+            assert session.step_once()
+        # Upon exiting context (disconnect), server releases the hold automatically.
+        assert session.policy_active is False
+
+        # Unload policy cleanly.
+        unload_res = client.post("/api/policy/unload")
+        assert unload_res.status_code == 200
+        assert unload_res.json()["policy"]["loaded"] is False
+    finally:
+        hub.close()
         session.close()

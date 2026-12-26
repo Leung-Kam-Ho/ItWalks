@@ -579,6 +579,7 @@ def compute_object_observation(
     prev_action: np.ndarray,
     obs_mode: ObsMode = "imu",
     phase_clock_hz: tuple[float, float] | None = None,
+    phase_time: float | None = None,
 ) -> np.ndarray:
     """Compute the standardized yaw-invariant RL observation vector for an object.
 
@@ -598,7 +599,7 @@ def compute_object_observation(
     # Multi-frequency phase clock (default 1.0 Hz & 2.5 Hz; configurable via phase_clock_hz)
     # lets deterministic policies sustain rhythmic shaking, rocking, and hopping gaits instead
     # of getting stuck at a static fixed point or relying on Gaussian exploration noise.
-    t = float(data.time)
+    t = float(data.time) if phase_time is None else float(phase_time)
     phase_clock = np.array(
         [
             np.sin(2.0 * np.pi * f1 * t),

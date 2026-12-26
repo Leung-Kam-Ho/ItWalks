@@ -803,6 +803,21 @@ def playground_cmd(
     object_name: str = typer.Argument(
         ..., help="Object name to open in the interactive web playground (e.g. real_desk_lamp)."
     ),
+    checkpoint: Path | None = typer.Option(
+        None,
+        "--checkpoint",
+        help="Explicit path to a .pt policy checkpoint (auto-loads checkpoints/<object>/best.pt if present).",
+    ),
+    checkpoint_dir: Path = typer.Option(
+        Path("checkpoints"),
+        "--checkpoint-dir",
+        help="Root directory used to auto-locate <object>/best.pt.",
+    ),
+    stochastic: bool = typer.Option(
+        False,
+        "--stochastic",
+        help="Sample actions from policy std instead of deterministic mean while holding to run.",
+    ),
     host: str = typer.Option(
         DEFAULT_PLAYGROUND_HOST,
         "--host",
@@ -846,10 +861,13 @@ def playground_cmd(
         help="Automatically open the playground URL in your default browser.",
     ),
 ) -> None:
-    """Launch an interactive web-based MuJoCo playground with dynamic joint sliders."""
+    """Launch an interactive web-based MuJoCo playground with dynamic joint sliders and hold-to-run policy."""
     try:
         run_playground(
             object_name=object_name,
+            checkpoint_path=checkpoint,
+            checkpoint_dir=checkpoint_dir,
+            stochastic=stochastic,
             host=host,
             port=port,
             width=width,
