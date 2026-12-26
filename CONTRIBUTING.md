@@ -10,9 +10,10 @@ We love weird non-walking objects! Adding a new object to `objects/` takes just 
    ```
    This creates `objects/my_object/model.urdf` and `objects/my_object/object.yaml`.
 
-2. **Audit mass, CoM, and IMU orientation**, then check the physics with a quick preview render:
+2. **Audit mass, CoM, IMU orientation, and STL clearances**, then check the physics with a quick preview render:
    ```bash
    uv run itwalks inspect-urdf my_object
+   uv run itwalks check-collision my_object --random --check-limits
    uv run itwalks render my_object --random --steps 150
    ```
 
@@ -22,9 +23,10 @@ We love weird non-walking objects! Adding a new object to `objects/` takes just 
    - `actuators`: Keep `forcerange` physically plausible for the object's mass so PPO discovers real emergent locomotion instead of launching into orbit!
    - `caption`: A short, funny one-liner describing how it moves.
 
-4. **Test training & run the test suite**:
+4. **Test training, verify trained policy clearances, & run the test suite**:
    ```bash
    uv run itwalks train my_object --steps 100000 --envs 8
+   uv run itwalks check-collision my_object   # auto-loads checkpoints/my_object/best.pt
    uv run pytest -v
    uv run ruff check src tests
    ```
