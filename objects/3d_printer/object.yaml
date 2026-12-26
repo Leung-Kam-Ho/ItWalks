@@ -5,4 +5,5 @@ model: model.xml
 spawn_z: 0.02
 default_steps: 250000
 ctrl_cost_weight: 0.0002
+action_rate_cost_weight: 0.002
 camera_distance: 2.0
