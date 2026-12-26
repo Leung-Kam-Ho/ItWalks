@@ -4,14 +4,14 @@ Ties locomotion to the observable 1.0 Hz phase clock in ``obs`` and strictly
 forbids non-base floor contacts (so the lamp can never rest or crawl on its
 shade like a worm), structuring every second into one cohesive squash-and-stretch
 hop cycle around the balanced Z-stance URDF (``q = [0, 0, 0]``):
-  - ``0.00–0.22 s`` (crouch / anticipation): keep the circular base planted
+  - ``0.00–0.19 s`` (crouch / anticipation): keep the circular base planted
     flat on the floor while coiling smoothly into a springy Z-crouch.
-  - ``0.22–0.54 s`` (launch & parabolic flight): spring upward and forward in
+  - ``0.19–0.595 s`` (launch & parabolic flight): spring upward and forward in
     one buoyant, level airborne arc tracking a single parabolic height profile
-    (suppressing choppy double-hops).
-  - ``0.54–0.68 s`` (cushioned landing follow-through): touch down flat without
+    (suppressing choppy double-hops and takeoff rim-scraping).
+  - ``0.595–0.715 s`` (cushioned landing follow-through): touch down flat without
     a secondary bounce while flexing the elbow softly to absorb landing shock.
-  - ``0.68–1.00 s`` (alert settle & forward scan): rise smoothly back into the
+  - ``0.715–1.00 s`` (alert settle & forward scan): rise smoothly back into the
     poised Luxo Jr. stance on the flat base while pitching the bulb/camera
     straight forward along ``+X`` until calm before the next crouch.
 
@@ -27,13 +27,13 @@ import numpy as np
 from itwalks.rewards import RewardContext
 
 GAIT_PERIOD_SEC = 1.0         # Matches the 1.0 Hz phase clock in compute_object_observation
-CROUCH_PHASE_END = 0.22       # Grounded anticipation crouch [0.00, 0.22)
-HOP_PHASE_END = 0.54          # Single parabolic launch + flight [0.22, 0.54)
-LAND_PHASE_END = 0.68         # Cushioned follow-through touchdown [0.54, 0.68)
-# Alert upright settle window is [0.68, 1.00)
+CROUCH_PHASE_END = 0.19       # Grounded anticipation crouch [0.00, 0.19)
+HOP_PHASE_END = 0.595         # Single buoyant parabolic launch + flight [0.19, 0.595)
+LAND_PHASE_END = 0.715        # Cushioned follow-through touchdown [0.595, 0.715)
+# Alert upright settle window is [0.715, 1.00)
 
-TARGET_HOP_CLEARANCE = 0.140  # meters: buoyant apex clearance above rest (~15.4 cm base_z)
-TARGET_HOP_VEL = 1.00         # m/s: lively, graceful forward hop speed
+TARGET_HOP_CLEARANCE = 0.290  # meters: bold buoyant apex clearance above rest (~30.4 cm base_z)
+TARGET_HOP_VEL = 1.95         # m/s: athletic, poised forward hop speed
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
@@ -164,19 +164,27 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     torque_sq = float(np.mean(np.square(torques))) if torques.size > 0 else 0.0
 
     q = ctx.joint_pos
+    # Curriculum factor: 0.0 during initial hop discovery, ramps smoothly to 1.0 (always 1.0 at eval).
+    curr = float(np.clip((ctx.train_progress - 0.15) / 0.25, 0.0, 1.0))
 
     if phase < CROUCH_PHASE_END:
-        # Phase 1: Grounded anticipation crouch ("squash & aim") — stay planted and coil smoothly.
-        u = min(1.0, phase / (CROUCH_PHASE_END * 0.85))
+        # Phase 1: Grounded anticipation crouch ("squash & aim") — stay planted flat and coil.
+        u = min(1.0, phase / CROUCH_PHASE_END)
         q_target = (1.0 - u) * Q_STAND + u * Q_CROUCH
-        crouch_pose_bonus = _pose_reward(q, q_target, scale=1.15)
-        if base_in_contact and clearance < 0.012:
-            grounded_term = 0.80
+        crouch_pose_bonus = _pose_reward(q, q_target, scale=1.25)
+        if base_in_contact and clearance < 0.008:
+            grounded_term = 1.00
+        elif not base_in_contact:
+            # Strictly forbid any micro-unweighting or early liftoff during crouch.
+            grounded_term = -(4.00 + 8.00 * curr)
         else:
-            # Strictly prevent early liftoff before the hop window opens.
-            grounded_term = -2.50 * min(1.0, max(0.25, clearance / 0.025))
-        flat_bonus = 0.70 * max(0.0, upright)
-        slide_cost = 0.65 * abs(base_vx) + 0.50 * max(0.0, base_vz)
+            grounded_term = -(3.00 + 1.00 * curr) * min(1.0, max(0.35, clearance / 0.020))
+        flat_bonus = 0.85 * max(0.0, upright) - (2.50 + 1.50 * curr) * max(0.0, pitch_sin - 0.08)
+        slide_cost = (
+            0.75 * abs(base_vx)
+            + (0.65 + 0.65 * curr) * max(0.0, base_vz)
+            + curr * 0.03 * min(joint_vel_sq, 30.0)
+        )
         phase_reward = crouch_pose_bonus + grounded_term + flat_bonus - slide_cost
 
     elif phase < HOP_PHASE_END:
@@ -184,84 +192,122 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         u = (phase - CROUCH_PHASE_END) / (HOP_PHASE_END - CROUCH_PHASE_END)
         target_clear = TARGET_HOP_CLEARANCE * 4.0 * u * (1.0 - u)
 
-        # Dense upward takeoff push during the first 35% of the hop window.
-        takeoff_bonus = 1.40 * min(max(0.0, base_vz), 1.4) if u < 0.35 else 0.0
+        # Dense upward takeoff push during the first 30% of the hop window.
+        takeoff_bonus = 2.80 * min(max(0.0, base_vz), 3.0) if u < 0.30 else 0.0
 
         # Broad linear parabolic arc tracking peaking at u=0.5 (single clean arc).
-        arc_track = 2.25 * max(0.0, 1.0 - abs(clearance - target_clear) / 0.125)
+        arc_track = 2.30 * max(0.0, 1.0 - abs(clearance - target_clear) / 0.21)
 
-        # Reward true airborne forward flight during the core arc [0.20, 0.80].
-        in_core_flight = 0.20 <= u <= 0.80
+        # Dense monotonic clearance gradient to reward bold vertical lift.
+        lift_grad = 6.80 * min(clearance, TARGET_HOP_CLEARANCE) / TARGET_HOP_CLEARANCE
+
+        # Reward true airborne forward flight during the core arc [0.12, 0.90].
+        in_core_flight = 0.12 <= u <= 0.90
         air_bonus = (
-            1.40 if (in_core_flight and base_in_air and clearance > 0.025 and base_vx > 0.25) else 0.0
+            2.10 if (in_core_flight and base_in_air and clearance > 0.030 and base_vx > 0.30) else 0.0
         )
 
-        # Reward forward base velocity (amplified while airborne so it hops rather than scoots).
+        # Reward forward base velocity (strongly air-gated so it leaps rather than scoots).
         capped_vx = min(base_vx, TARGET_HOP_VEL)
         overspeed = max(0.0, base_vx - TARGET_HOP_VEL)
         air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.025)
         if capped_vx >= 0.0:
-            vel_reward = 5.0 * capped_vx * (0.25 + 0.75 * air_gate) - 1.5 * overspeed
+            vel_reward = 6.8 * capped_vx * (0.15 + 0.85 * air_gate) - 0.5 * overspeed
         else:
             vel_reward = 2.0 * capped_vx
 
-        # Keep the base gracefully poised in mid-air (allow gentle dynamic pitch <= ~14 deg).
-        excess_pitch_cost = 1.55 * max(0.0, pitch_sin - 0.25)
-        phase_reward = takeoff_bonus + arc_track + air_bonus + vel_reward - excess_pitch_cost
+        # Prevent rim-scraping during takeoff (base center high while tilted edge touches floor).
+        rim_scrape_cost = (
+            curr * 8.0 * max(0.0, clearance - 0.040) / 0.040 if base_in_contact else 0.0
+        )
+
+        # Keep the base gracefully poised in mid-air (smooth pitch barrier).
+        excess_pitch_cost = (
+            2.50 * max(0.0, pitch_sin - 0.28)
+            + curr * 28.0 * (max(0.0, pitch_sin - 0.45) ** 2)
+        )
+        phase_reward = (
+            takeoff_bonus
+            + arc_track
+            + lift_grad
+            + air_bonus
+            + vel_reward
+            - rim_scrape_cost
+            - excess_pitch_cost
+        )
 
     elif phase < LAND_PHASE_END:
         # Phase 3: Cushioned follow-through landing ("absorb") — touch down flat and flex softly.
         if base_in_contact and clearance < 0.012:
-            land_ground = 1.25
+            land_ground = 1.40
+        elif not base_in_contact:
+            land_ground = -(3.50 + 5.50 * curr)
         else:
-            land_ground = -2.50 * min(1.0, max(0.25, clearance / 0.025))
-        flat_bonus = 1.15 * max(0.0, upright)
-        cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.55)
+            land_ground = -3.00 * min(1.0, max(0.30, clearance / 0.025))
+        flat_bonus = 1.25 * max(0.0, upright)
+        cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.65)
         absorb_cost = (
-            0.70 * abs(base_vx)
-            + 0.65 * max(0.0, base_vz)
-            + 0.35 * abs(pitch_rate)
-            + 0.40 * abs(roll_rate)
-            + 0.40 * abs(yaw_rate)
+            0.75 * abs(base_vx)
+            + 0.70 * max(0.0, base_vz)
+            + 0.40 * abs(pitch_rate)
+            + 0.45 * abs(roll_rate)
+            + 0.45 * abs(yaw_rate)
         )
         phase_reward = land_ground + flat_bonus + cushion_pose_bonus - absorb_cost
 
     else:
-        # Phase 4: Alert upright Luxo Jr. settle [0.68, 1.00) — calm & scan forward (+X).
+        # Phase 4: Alert upright Luxo Jr. settle [0.715, 1.00) — calm & scan forward (+X).
         if base_in_contact and clearance < 0.010:
-            grounded_bonus = 1.00
+            grounded_bonus = 1.15
+        elif not base_in_contact:
+            grounded_bonus = -(3.50 + 6.50 * curr)
         else:
-            grounded_bonus = -2.20 * min(1.0, max(0.25, clearance / 0.025))
-        flat_bonus = 1.25 * max(0.0, upright)
-        stand_pose_bonus = _pose_reward(q, Q_STAND, scale=1.30)
+            grounded_bonus = -2.80 * min(1.0, max(0.30, clearance / 0.025))
+        flat_bonus = 1.35 * max(0.0, upright)
+        stand_pose_bonus = _pose_reward(q, Q_STAND, scale=1.55)
         # Aim the bulb/camera straight forward along +X while stopped/waiting.
-        gaze_forward_bonus = 1.60 * max(0.0, bulb_fwd_cos) - 0.40 * abs(float(bulb_dir[2]))
+        gaze_forward_bonus = 2.60 * max(0.0, bulb_fwd_cos) - 0.80 * abs(float(bulb_dir[2]))
         stillness_cost = (
-            0.75 * abs(base_vx)
-            + 0.30 * abs(fwd_vel)
+            0.80 * abs(base_vx)
+            + 0.35 * abs(fwd_vel)
             + 0.45 * abs(pitch_rate)
             + 0.45 * abs(roll_rate)
             + 0.45 * abs(yaw_rate)
-            + 0.12 * min(joint_vel_sq, 20.0)
-            + 0.90 * action_rate_sq
+            + 0.14 * min(joint_vel_sq, 20.0)
+            + 0.95 * action_rate_sq
         )
         phase_reward = (
             grounded_bonus + flat_bonus + stand_pose_bonus + gaze_forward_bonus - stillness_cost
         )
 
     # 2. Upright survival, straight heading, and anti-wobble penalties.
-    alive_reward = 0.0 if fallen else 0.85
-    upright_reward = 0.45 * max(0.0, upright)
+    alive_reward = -(12.0 + 6.0 * curr) if fallen else 1.00
+    upright_barrier = curr * (
+        26.0 * max(0.0, 0.86 - upright) + 90.0 * (max(0.0, 0.82 - upright) ** 2)
+    )
+    upright_reward = 0.50 * max(0.0, upright) - upright_barrier
     heading_reward = 0.25 * max(0.0, yaw_cos)
-    roll_cost = 1.40 * roll_sin + 0.20 * abs(roll_rate)
+    roll_cost = 1.50 * roll_sin + 0.22 * abs(roll_rate)
     yaw_cost = 0.25 * abs(yaw_rate)
     lateral_cost = 0.20 * abs(float(ctx.pos[1])) + 0.25 * abs(float(ctx.lateral_vel))
 
     # 3. Always-on hardware/servo protection (silky smooth actions, bounded speeds & torque).
     ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
-    action_rate_cost = ctx.spec.action_rate_cost_weight * action_rate_sq
-    joint_vel_cost = 0.020 * min(joint_vel_sq, 40.0)
-    torque_cost = 0.005 * torque_sq
+    act_delta_abs = np.abs(ctx.action - ctx.prev_action) if ctx.action.size > 0 else np.empty(0)
+    action_spike_cost = (
+        curr * 4.5 * float(np.sum(np.square(np.maximum(0.0, act_delta_abs - 0.60))))
+        if act_delta_abs.size > 0
+        else 0.0
+    )
+    action_rate_cost = ctx.spec.action_rate_cost_weight * action_rate_sq + action_spike_cost
+    v_excess = np.maximum(0.0, np.abs(ctx.joint_vel) - 11.5) if ctx.joint_vel.size > 0 else np.empty(0)
+    speed_barrier = (
+        curr * (0.55 * float(np.sum(v_excess)) + 0.18 * float(np.sum(np.square(v_excess))))
+        if v_excess.size > 0
+        else 0.0
+    )
+    joint_vel_cost = 0.015 * min(joint_vel_sq, 50.0) + speed_barrier
+    torque_cost = 0.0035 * torque_sq
 
     reward = float(
         phase_reward

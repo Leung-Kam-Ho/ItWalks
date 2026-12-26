@@ -18,12 +18,12 @@ import numpy as np
 from itwalks.rewards import RewardContext
 
 GAIT_PERIOD_SEC = 1.0         # Matches 1.0 Hz primary phase clock ([1.0, 2.0] Hz)
-CROUCH_PHASE_END = 0.21       # Grounded anticipation crouch [0.00, 0.21)
-HOP_PHASE_END = 0.58          # Extended buoyant parabolic launch + flight [0.21, 0.58)
-LAND_PHASE_END = 0.70         # Cushioned follow-through touchdown [0.58, 0.70)
+CROUCH_PHASE_END = 0.17       # Crisp coiled anticipation crouch [0.00, 0.17)
+HOP_PHASE_END = 0.60          # High-arc parabolic launch + flight [0.17, 0.60)
+LAND_PHASE_END = 0.72         # Cushioned follow-through touchdown [0.60, 0.72)
 
-TARGET_HOP_CLEARANCE = 0.140  # meters: full Pixar apex matching desk_lamp_st3215
-TARGET_HOP_VEL = 1.40         # m/s: brisk forward hop speed target
+TARGET_HOP_CLEARANCE = 0.250  # meters: high-arc Pixar apex target
+TARGET_HOP_VEL = 2.20         # m/s: brisk forward hop speed target
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay pointed along +X
@@ -33,6 +33,9 @@ BASE_REST_Z = 0.014           # meters: base_link origin z when silicone foot si
 ST3215_STALL_TORQUE = 1.96
 ST3215_NOLOAD_RAD_S = 106.0 * 2.0 * math.pi / 60.0  # 11.1003 rad/s
 ST3215_CONT_TORQUE = 0.30 * ST3215_STALL_TORQUE     # 0.588 N·m
+# Per-joint thermal priority: tighter discipline on thermally bottlenecked lower_arm,
+# freer vertical whip impulse on upper_arm (which has spare RMS headroom).
+JOINT_THERM_WEIGHTS = np.array([1.82, 0.55, 0.50], dtype=np.float64)
 
 # Local unit vector along cone_shade_1's open mouth / bulb optical axis.
 BULB_AXIS_LOCAL = np.array([0.0, 0.0, 1.0], dtype=np.float64)
@@ -48,11 +51,13 @@ BASE_BODY_NAMES = (
 )
 
 # Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad)
-# tuned so the head/camera aims level forward (+X) throughout crouch, hop, land, and settle.
-Q_STAND = np.array([-0.04, -0.14, -1.12], dtype=np.float64)
-Q_CROUCH = np.array([-0.12, 0.34, -1.35], dtype=np.float64)
-Q_HOP = np.array([-0.06, -0.72, -0.45], dtype=np.float64)
-Q_LAND = np.array([-0.08, 0.14, -1.18], dtype=np.float64)
+# tuned for ultra-low static gravity torque at rest, deep spring coil at crouch, explosive launch,
+# high-clearance mid-air tuck, and level forward gaze (+X).
+Q_STAND = np.array([-0.12, 0.55, -1.55], dtype=np.float64)
+Q_CROUCH = np.array([-0.25, 0.70, -1.58], dtype=np.float64)
+Q_HOP = np.array([-0.08, -1.08, -0.45], dtype=np.float64)
+Q_TUCK = np.array([0.35, 0.65, -1.55], dtype=np.float64)
+Q_LAND = np.array([-0.10, 0.45, -1.48], dtype=np.float64)
 POSE_WEIGHTS = np.array([0.65, 1.35, 0.75], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, frozenset[int], int, int]] = {}
@@ -166,15 +171,24 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     if abs_torques.size > 0 and abs_jvel.size == abs_torques.size:
         env_util = abs_torques / ST3215_STALL_TORQUE + abs_jvel / ST3215_NOLOAD_RAD_S
         max_env_util = float(np.max(env_util))
-        env_soft = np.maximum(0.0, env_util - 0.86)
-        env_hard = np.maximum(0.0, env_util - 0.92)
-        speed_excess = np.maximum(0.0, abs_jvel - 9.4)
+        # Tighter envelope & speed safety buffer during noisy floor-impact touchdown (phase >= 0.48)
+        # while allowing crisp 0.945 launch utilization during repeatable push-off, plus a
+        # universal ceiling above 0.955 so transient spikes never cross 1.00 on any seed.
+        env_soft_thr = 0.895 if phase < 0.48 else 0.82
+        env_hard_thr = 0.945 if phase < 0.48 else 0.87
+        speed_thr = 9.9 if phase < 0.48 else 6.8
+        env_soft = np.maximum(0.0, env_util - env_soft_thr)
+        env_hard = np.maximum(0.0, env_util - env_hard_thr)
+        env_ceil = np.maximum(0.0, env_util - 0.955)
+        speed_excess = np.maximum(0.0, abs_jvel - speed_thr)
 
         early_cost = min(2.2, float(8.0 * np.sum(env_hard) + 2.0 * np.sum(speed_excess)))
         raw_strict = float(
-            14.0 * np.sum(np.square(np.minimum(env_soft, 0.4)))
-            + 120.0 * np.sum(env_hard)
-            + 16.0 * np.sum(speed_excess)
+            26.0 * np.sum(np.square(np.minimum(env_soft, 0.4)))
+            + 230.0 * np.sum(env_hard)
+            + 250.0 * np.sum(env_ceil)
+            + 1200.0 * np.sum(np.square(np.minimum(env_ceil, 0.4)))
+            + 24.0 * np.sum(speed_excess)
         )
         mid_strict = (
             raw_strict
@@ -184,10 +198,28 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         strict_cost = (1.0 - strict_uncap) * mid_strict + strict_uncap * raw_strict
         servo_env_cost = (1.0 - curr) * early_cost + curr * strict_cost
 
-        thermal_excess = np.maximum(0.0, abs_torques - 0.47)
+        jw = JOINT_THERM_WEIGHTS if abs_torques.size == JOINT_THERM_WEIGHTS.size else 1.0
+        # Phase-aware, joint-weighted thermal shaping: favor high-power moderate-torque launch
+        # impulse while keeping flight, touchdown, crouch, and settle ultra low-torque (RMS <= 0.588).
+        if 0.10 <= phase <= 0.34:
+            thermal_excess = np.maximum(0.0, abs_torques - 0.65)
+            strict_therm = 1.55 * float(
+                np.sum(jw * np.square(np.minimum(thermal_excess, 1.8)))
+            ) + 0.18 * float(np.sum(jw * np.square(torques)))
+        elif 0.34 < phase < 0.48:
+            thermal_excess = np.maximum(0.0, abs_torques - 0.30)
+            strict_therm = 2.80 * float(
+                np.sum(jw * np.square(np.minimum(thermal_excess, 1.8)))
+            ) + 0.35 * float(np.sum(jw * np.square(torques)))
+        else:
+            thermal_excess = np.maximum(0.0, abs_torques - 0.22)
+            strict_therm = 5.00 * float(
+                np.sum(jw * np.square(np.minimum(thermal_excess, 1.8)))
+            ) + 0.68 * float(np.sum(jw * np.square(torques)))
+
         early_therm = min(0.8, 0.35 * float(np.sum(np.square(np.minimum(thermal_excess, 1.5)))))
-        strict_therm = 3.20 * float(np.sum(np.square(np.minimum(thermal_excess, 1.8))))
-        thermal_cost = (1.0 - curr) * early_therm + curr * strict_therm
+        sat_guard = 6.0 * float(np.sum(np.square(np.maximum(0.0, abs_torques - 1.70))))
+        thermal_cost = (1.0 - curr) * early_therm + curr * (strict_therm + sat_guard)
     else:
         max_env_util = 0.0
         servo_env_cost = 0.0
@@ -198,40 +230,57 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     if phase < CROUCH_PHASE_END:
         u = min(1.0, phase / (CROUCH_PHASE_END * 0.85))
         q_target = (1.0 - u) * Q_STAND + u * Q_CROUCH
-        crouch_pose_bonus = _pose_reward(q, q_target, scale=1.15)
+        crouch_pose_bonus = _pose_reward(q, q_target, scale=1.40)
         if base_in_contact and clearance < 0.012:
-            grounded_term = 0.80
+            grounded_term = 0.90
         else:
-            grounded_term = -2.20 * min(1.0, max(0.25, clearance / 0.025))
-        flat_bonus = 0.70 * max(0.0, upright)
-        slide_cost = 0.65 * abs(base_vx) + 0.50 * max(0.0, base_vz)
+            grounded_term = -3.40 * min(1.0, max(0.30, clearance / 0.025))
+        flat_bonus = 0.75 * max(0.0, upright)
+        slide_cost = 0.70 * abs(base_vx) + (0.65 if phase < 0.13 else 0.30) * max(0.0, base_vz)
         phase_reward = crouch_pose_bonus + grounded_term + flat_bonus - slide_cost
 
     elif phase < HOP_PHASE_END:
         u = (phase - CROUCH_PHASE_END) / (HOP_PHASE_END - CROUCH_PHASE_END)
         target_clear = TARGET_HOP_CLEARANCE * 4.0 * u * (1.0 - u)
 
-        takeoff_bonus = 2.20 * min(max(0.0, base_vz), 1.45) if u < 0.36 else 0.0
-        arc_track = 2.40 * max(0.0, 1.0 - abs(clearance - target_clear) / 0.120)
-        lift_grad = 3.00 * min(clearance, TARGET_HOP_CLEARANCE) / TARGET_HOP_CLEARANCE
+        takeoff_bonus = 12.50 * min(max(0.0, base_vz), 2.50) if u < 0.34 else 0.0
+        arc_track = 2.00 * max(0.0, 1.0 - abs(clearance - target_clear) / 0.180)
+        lift_grad = (
+            35.00 * min(clearance, TARGET_HOP_CLEARANCE) / TARGET_HOP_CLEARANCE
+            + 38.00 * min(max(0.0, clearance - 0.120), 0.130) / 0.130
+        )
 
-        in_core_flight = 0.14 <= u <= 0.86
+        in_core_flight = 0.10 <= u <= 0.90
         air_bonus = (
-            2.20
-            if (in_core_flight and base_in_air and clearance > 0.016 and base_vx > 0.15)
+            3.80
+            if (in_core_flight and base_in_air and clearance > 0.020 and base_vx > 0.15)
             else 0.0
         )
 
         capped_vx = min(base_vx, TARGET_HOP_VEL)
         overspeed = max(0.0, base_vx - TARGET_HOP_VEL)
         air_gate = 1.0 if base_in_air else min(1.0, clearance / 0.022)
+        ground_vel_floor = 0.28 - 0.16 * curr
         if capped_vx >= 0.0:
-            vel_reward = 11.0 * capped_vx * (0.28 + 0.72 * air_gate) - 1.5 * overspeed
+            vel_reward = (
+                13.0 * capped_vx * (ground_vel_floor + (1.0 - ground_vel_floor) * air_gate)
+                - 1.5 * overspeed
+            )
         else:
             vel_reward = 2.0 * capped_vx
 
-        stretch_bonus = _pose_reward(q, Q_HOP, scale=2.20) if (0.10 <= u <= 0.80) else 0.0
-        excess_pitch_cost = (1.60 + curr * 2.00) * max(0.0, pitch_sin - 0.26)
+        # Reward explosive vertical stretch during launch ascent, crisp mid-air tuck around apex
+        # to lift the heavy base higher, and gentle pre-land posture hint in late descent.
+        if 0.02 <= u <= 0.26:
+            stretch_bonus = _pose_reward(q, Q_HOP, scale=1.50)
+        elif 0.32 <= u <= 0.72:
+            q_mid = (1.0 - curr) * Q_HOP + curr * Q_TUCK
+            stretch_bonus = _pose_reward(q, q_mid, scale=1.60)
+        elif u > 0.72:
+            stretch_bonus = _pose_reward(q, Q_LAND, scale=0.65)
+        else:
+            stretch_bonus = 0.0
+        excess_pitch_cost = (1.20 + curr * 1.60) * max(0.0, pitch_sin - 0.34)
         phase_reward = (
             takeoff_bonus
             + arc_track
@@ -265,7 +314,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             grounded_bonus = -2.00 * min(1.0, max(0.25, clearance / 0.025))
         flat_bonus = 1.25 * max(0.0, upright)
         stand_pose_bonus = _pose_reward(q, Q_STAND, scale=1.40)
-        gaze_forward_bonus = 2.60 * max(0.0, bulb_fwd_cos) - 1.40 * abs(float(bulb_dir[2]))
+        gaze_forward_bonus = 3.20 * max(0.0, bulb_fwd_cos) - 1.60 * abs(float(bulb_dir[2]))
         stillness_cost = (
             0.75 * abs(base_vx)
             + 0.30 * abs(fwd_vel)
@@ -281,22 +330,31 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
 
     fall_pen = -18.0 - 82.0 * curr
     alive_reward = fall_pen if fallen else (1.50 + 0.90 * curr)
-    upright_reward = 0.45 * max(0.0, upright) - curr * min(3.5, 16.0 * max(0.0, 0.905 - upright))
-    heading_reward = 0.25 * max(0.0, yaw_cos)
+    upright_floor = 0.86 if phase < HOP_PHASE_END else 0.905
+    upright_reward = 0.45 * max(0.0, upright) - curr * min(
+        3.5, 16.0 * max(0.0, upright_floor - upright)
+    )
+    heading_reward = 0.90 * max(0.0, yaw_cos)
     # Continuous all-phase forward camera stabilization so an onboard camera always sees ahead (+X).
     camera_horizon_reward = (
-        1.20 * max(0.0, bulb_fwd_cos) - 0.90 * abs(float(bulb_dir[2]))
+        2.60 * max(0.0, bulb_fwd_cos) - 1.50 * abs(float(bulb_dir[2]))
         if phase < LAND_PHASE_END
         else 0.0
     )
-    roll_cost = 1.40 * roll_sin + 0.20 * abs(roll_rate)
-    yaw_cost = 0.25 * abs(yaw_rate)
-    lateral_cost = 0.20 * abs(float(ctx.pos[1])) + 0.25 * abs(float(ctx.lateral_vel))
+    roll_cost = 1.50 * roll_sin + 0.22 * abs(roll_rate)
+    yaw_cost = 0.65 * abs(yaw_rate)
+    lateral_cost = 0.35 * abs(float(ctx.pos[1])) + 0.35 * abs(float(ctx.lateral_vel))
 
     ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
     action_rate_cost = ctx.spec.action_rate_cost_weight * action_rate_sq
     joint_vel_cost = 0.022 * min(joint_vel_sq, 40.0)
     torque_cost = 0.14 * torque_sq
+    # Soft safety guard keeping joints well inside the verified 0-STL-collision envelope.
+    self_coll_guard = (
+        4.0 * max(0.0, float(q[0]) - 0.72) + 4.0 * max(0.0, float(q[2]) - 0.15)
+        if q.size >= 3
+        else 0.0
+    )
 
     reward = float(
         phase_reward
@@ -313,6 +371,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         - torque_cost
         - servo_env_cost
         - thermal_cost
+        - self_coll_guard
     )
     return (
         reward,
