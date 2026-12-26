@@ -159,12 +159,13 @@ List all registered objects, their format (`urdf` / `mjcf`), training status, an
 | `--checkpoint-dir PATH` | `checkpoints` | Root directory where trained checkpoints are stored |
 
 ### `itwalks playground <object_name>`
-Launch a lightweight local web UI streaming live MuJoCo frames with dynamically generated joint sliders (`[ctrl_low, ctrl_high]`), orbit/zoom camera controls, reset/zero/pause controls, live joint position & torque readouts, and **hold-to-run `.pt` policy execution** (press & hold **Hold to Run Policy** or `Space` to run closed-loop inference from the current pose, and release to smoothly hold the current joint angles with no snap-back). Auto-loads `checkpoints/<object>/best.pt` if present, or upload any `.pt` file directly from the browser UI. Works on macOS, Linux, and Windows without requiring `mjpython`.
+Launch a lightweight local web UI streaming live MuJoCo frames with dynamically generated joint sliders (`[ctrl_low, ctrl_high]`), orbit/zoom camera controls (`Shift+1`–`Shift+5`), reset/zero/pause controls (`R`/`Z`/`P`), live joint position & torque readouts, and **multi-action hold-to-run `.pt` policy execution**. Automatically discovers `checkpoints/<object>/best.pt` plus every trained action under `checkpoints/<object>/<action>/best.pt` (and any extra `--policy name=path.pt` flags or browser `.pt` uploads), rendering one hold-to-run button per action (hotkeys `1`–`9` or `Space`). Switch actions live mid-simulation without resetting the MuJoCo world — each action uses its own `obs_mode`, `obs_rms`, and `phase_clock_hz`, resets `prev_action` and its local phase clock cleanly on transition, and syncs sliders to current joint angles on release with no snap-back. Works on macOS, Linux, and Windows without requiring `mjpython`.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint to load at startup (auto-loads `checkpoints/<object>/best.pt` if present) |
-| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+| `--checkpoint PATH` | auto-discover | Explicit path to a single `.pt` checkpoint to load instead of auto-discovering |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-discover `<object>/best.pt` and `<object>/<action>/best.pt` |
+| `--policy NAME=PATH` | `None` | Extra named `.pt` policy button (`repeatable`, e.g. `--policy wave=checkpoints/wave.pt`; overrides matching auto-discovered names) |
 | `--stochastic` | `False` | Sample actions from policy std instead of deterministic mean while holding to run |
 | `--host HOST` | `127.0.0.1` | Local interface to bind the web server |
 | `--port INT` | `8765` | TCP port (`0` picks an ephemeral port) |
@@ -176,18 +177,21 @@ Launch a lightweight local web UI streaming live MuJoCo frames with dynamically 
 
 **Examples:**
 ```bash
-# Auto-load checkpoints/real_desk_lamp/best.pt (if present) with ST3215-HS torque limits
+# Auto-discover all trained actions under checkpoints/real_desk_lamp/ with ST3215-HS torque limits
 uv run itwalks playground real_desk_lamp --servo st3215-hs
 
-# Load an explicit action checkpoint and sample stochastically while holding Space / button
-uv run itwalks playground real_desk_lamp --checkpoint checkpoints/real_desk_lamp/nod/best.pt --stochastic
+# Add extra named checkpoints alongside auto-discovered actions (hold keys 1-9 or Space)
+uv run itwalks playground real_desk_lamp --policy zero_shot=checkpoints/desk_lamp_st3215/best.pt --stochastic
 ```
 
 **Sample output (`uv run itwalks playground real_desk_lamp --servo st3215-hs`):**
 ```text
 [ItWalks Playground] Serving 'Real CAD desk lamp (ST3215-HS)' (real_desk_lamp, 3 joint(s)) at http://127.0.0.1:8765/
-[ItWalks Playground] Policy loaded: checkpoints/real_desk_lamp/best.pt (obs_mode=imu, phase_clock=1/2 Hz, deterministic)
-[ItWalks Playground] Hold 'Hold to Run Policy' (or Space) to run closed-loop inference. Press Ctrl+C to stop.
+[ItWalks Playground] Loaded 3 policies (deterministic):
+  [1] default   <- checkpoints/real_desk_lamp/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+  [2] hop_back  <- checkpoints/real_desk_lamp/hop_back/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+  [3] nod       <- checkpoints/real_desk_lamp/nod/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+[ItWalks Playground] Hold any action button (keys 1-3 or Space) to run closed-loop inference. Press Ctrl+C to stop.
 ```
 
 ### `itwalks train <object_name>`

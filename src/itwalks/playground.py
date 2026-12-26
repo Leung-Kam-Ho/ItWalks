@@ -19,7 +19,7 @@ import threading
 import time
 import warnings
 import webbrowser
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -51,7 +51,12 @@ from itwalks.ppo import (
     select_policy_action,
     warn_on_ctrlrange_drift,
 )
-from itwalks.registry import ObsMode, validate_obs_mode
+from itwalks.registry import (
+    ObsMode,
+    list_object_actions,
+    validate_action_name,
+    validate_obs_mode,
+)
 from itwalks.scene_builder import (
     compute_object_observation,
     describe_observation_layout,
@@ -173,6 +178,70 @@ class CameraState:
         }
 
 
+def parse_policy_overrides(raw_policies: Sequence[str] | None) -> list[tuple[str, Path]]:
+    """Parse repeatable ``NAME=PATH`` CLI ``--policy`` entries into ``[(name, Path), ...]``."""
+    if not raw_policies:
+        return []
+    parsed: list[tuple[str, Path]] = []
+    for raw in raw_policies:
+        if "=" not in raw:
+            raise ValueError(
+                f"Invalid --policy value {raw!r}. "
+                "Expected NAME=PATH (e.g. --policy hop=checkpoints/obj/hop/best.pt)."
+            )
+        raw_name, raw_path = raw.split("=", 1)
+        name = raw_name.strip()
+        path_str = raw_path.strip()
+        if not name:
+            raise ValueError(f"Invalid --policy value {raw!r}: policy name must be non-empty.")
+        if not path_str:
+            raise ValueError(f"Invalid --policy value {raw!r}: checkpoint path must be non-empty.")
+        parsed.append((name, Path(path_str)))
+    return parsed
+
+
+def discover_object_checkpoints(
+    object_name: str,
+    checkpoint_dir: str | Path = "checkpoints",
+) -> list[tuple[str, Path]]:
+    """Discover default and named-action ``.pt`` checkpoints under ``checkpoint_dir/<object>/``.
+
+    Returns an ordered list of ``(policy_name, checkpoint_path)`` pairs: ``"default"`` first
+    when ``best.pt`` or ``latest.pt`` exists at the object root, followed by alphabetically
+    sorted action names containing ``best.pt`` or ``latest.pt``.
+    """
+    base = Path(checkpoint_dir) / object_name
+    discovered: list[tuple[str, Path]] = []
+    if not base.is_dir():
+        return discovered
+
+    default_ckpt = default_checkpoint_path(object_name, checkpoint_dir)
+    if default_ckpt.is_file():
+        discovered.append(("default", default_ckpt))
+
+    action_names: set[str] = set()
+    try:
+        action_names.update(list_object_actions(object_name))
+    except (FileNotFoundError, KeyError, ValueError):
+        pass
+
+    for child in sorted(base.iterdir(), key=lambda p: p.name):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        try:
+            validated = validate_action_name(child.name)
+        except ValueError:
+            continue
+        action_names.add(validated)
+
+    for action_name in sorted(action_names):
+        action_ckpt = default_checkpoint_path(object_name, checkpoint_dir, action=action_name)
+        if action_ckpt.is_file():
+            discovered.append((action_name, action_ckpt))
+
+    return discovered
+
+
 @dataclass(frozen=True)
 class LoadedPolicy:
     """Validated PPO checkpoint loaded into a ``PlaygroundSession``."""
@@ -187,6 +256,7 @@ class LoadedPolicy:
     label: str
     path: str
     source: Literal["path", "upload"]
+    name: str = "default"
     ckpt_object_name: str | None = None
     action: str | None = None
     mean_distance: float | None = None
@@ -209,6 +279,7 @@ class PlaygroundSession:
         seed: int = 0,
         checkpoint_path: str | Path | None = None,
         checkpoint_dir: str | Path | None = None,
+        policies: Sequence[tuple[str, str | Path]] | Mapping[str, str | Path] | None = None,
         stochastic: bool = False,
     ) -> None:
         if width < 64 or height < 64:
@@ -247,8 +318,9 @@ class PlaygroundSession:
         self._step_count: int = 0
         self._closed: bool = False
 
-        self._policy: LoadedPolicy | None = None
-        self._policy_active: bool = False
+        self._policies: dict[str, LoadedPolicy] = {}
+        self._selected_policy_name: str | None = None
+        self._active_policy_name: str | None = None
         self._stochastic: bool = bool(stochastic)
         self._policy_prev_action = np.zeros(len(self.joint_specs), dtype=np.float32)
         self._policy_step_count: int = 0
@@ -259,9 +331,31 @@ class PlaygroundSession:
         if checkpoint_path is not None:
             self.load_policy_checkpoint(checkpoint_path)
         elif checkpoint_dir is not None:
-            auto_ckpt = default_checkpoint_path(self.env.spec_obj.name, checkpoint_dir)
-            if auto_ckpt.is_file():
-                self.load_policy_checkpoint(auto_ckpt)
+            for action_name, auto_ckpt in discover_object_checkpoints(
+                self.env.spec_obj.name, checkpoint_dir
+            ):
+                try:
+                    self.load_policy_checkpoint(
+                        auto_ckpt,
+                        name=action_name,
+                        select=(self._selected_policy_name is None),
+                    )
+                except ValueError as exc:
+                    warnings.warn(
+                        f"[ItWalks] Skipping incompatible auto-discovered checkpoint "
+                        f"'{auto_ckpt}' for action '{action_name}': {exc}",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+
+        if policies is not None:
+            policy_items = list(policies.items()) if isinstance(policies, Mapping) else list(policies)
+            for policy_name, policy_path in policy_items:
+                self.load_policy_checkpoint(
+                    policy_path,
+                    name=policy_name,
+                    select=(self._selected_policy_name is None),
+                )
 
     def _build_joint_specs(self) -> tuple[JointSliderSpec, ...]:
         model = self.env.model
@@ -340,12 +434,23 @@ class PlaygroundSession:
     @property
     def policy(self) -> LoadedPolicy | None:
         with self._lock:
-            return self._policy
+            key = self._active_policy_name or self._selected_policy_name
+            return self._policies.get(key) if key is not None else None
+
+    @property
+    def policies(self) -> dict[str, LoadedPolicy]:
+        with self._lock:
+            return dict(self._policies)
+
+    @property
+    def active_policy_name(self) -> str | None:
+        with self._lock:
+            return self._active_policy_name
 
     @property
     def policy_active(self) -> bool:
         with self._lock:
-            return self._policy_active
+            return self._active_policy_name is not None
 
     @property
     def stochastic(self) -> bool:
@@ -379,19 +484,47 @@ class PlaygroundSession:
                 mujoco.mj_forward(self.env.model, data)
 
     def _release_policy_locked(self) -> None:
-        if self._policy_active:
-            self._policy_active = False
+        if self._active_policy_name is not None:
+            self._active_policy_name = None
             self._policy_lease_deadline = None
             self._sync_targets_to_current_joints_locked()
+
+    def _infer_policy_name(
+        self,
+        path: Path,
+        *,
+        explicit_name: str | None,
+        label: str | None,
+        source: Literal["path", "upload"],
+        ckpt_action: str | None,
+    ) -> str:
+        if explicit_name is not None:
+            cleaned = explicit_name.strip()
+            if not cleaned:
+                raise ValueError("Policy name must be non-empty.")
+            return cleaned
+        if ckpt_action:
+            return ckpt_action
+        if source == "upload":
+            stem = Path(label or path.name).stem.strip()
+            return stem or "uploaded"
+        if path.stem in ("best", "latest"):
+            parent_name = path.parent.name.strip()
+            if not parent_name or parent_name == self.env.spec_obj.name:
+                return "default"
+            return parent_name
+        return path.stem.strip() or "default"
 
     def load_policy_checkpoint(
         self,
         checkpoint_path: str | Path,
         *,
+        name: str | None = None,
         label: str | None = None,
         source: Literal["path", "upload"] = "path",
+        select: bool = True,
     ) -> dict[str, Any]:
-        """Load and validate a `.pt` PPO checkpoint for hold-to-run closed-loop execution."""
+        """Load and validate a `.pt` PPO checkpoint into the session's policy registry."""
         path = Path(checkpoint_path)
         if not path.is_file():
             raise FileNotFoundError(f"Policy checkpoint not found: {path}")
@@ -424,6 +557,14 @@ class PlaygroundSession:
 
         display_path = label if (source == "upload" and label is not None) else str(path)
         display_label = label if label is not None else path.name
+        ckpt_action = str(ckpt_meta["action"]) if ckpt_meta.get("action") is not None else None
+        policy_name = self._infer_policy_name(
+            path,
+            explicit_name=name,
+            label=label,
+            source=source,
+            ckpt_action=ckpt_action,
+        )
 
         warning_messages: list[str] = []
         with warnings.catch_warnings(record=True) as caught:
@@ -467,10 +608,11 @@ class PlaygroundSession:
             label=display_label,
             path=display_path,
             source=source,
+            name=policy_name,
             ckpt_object_name=(
                 str(ckpt_meta["object_name"]) if ckpt_meta.get("object_name") is not None else None
             ),
-            action=str(ckpt_meta["action"]) if ckpt_meta.get("action") is not None else None,
+            action=ckpt_action,
             mean_distance=(
                 float(raw_mean_dist)
                 if raw_mean_dist is not None and math.isfinite(float(raw_mean_dist))
@@ -486,10 +628,14 @@ class PlaygroundSession:
         )
 
         with self._lock:
-            self._release_policy_locked()
-            self._policy = loaded
-            self._policy_step_count = 0
-            self._policy_prev_action = self._sync_prev_action_from_targets_locked()
+            if self._active_policy_name == policy_name:
+                self._release_policy_locked()
+            self._policies[policy_name] = loaded
+            if select or self._selected_policy_name is None:
+                self._selected_policy_name = policy_name
+            if self._active_policy_name is None:
+                self._policy_step_count = 0
+                self._policy_prev_action = self._sync_prev_action_from_targets_locked()
             return self.get_state()
 
     def load_policy_bytes(
@@ -497,6 +643,7 @@ class PlaygroundSession:
         payload: bytes,
         *,
         filename: str = "uploaded.pt",
+        name: str | None = None,
     ) -> dict[str, Any]:
         """Load a `.pt` checkpoint from raw bytes (e.g. browser file upload)."""
         if not payload:
@@ -511,7 +658,13 @@ class PlaygroundSession:
             with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tmp:
                 tmp.write(payload)
                 tmp_path = tmp.name
-            return self.load_policy_checkpoint(tmp_path, label=clean_name, source="upload")
+            return self.load_policy_checkpoint(
+                tmp_path,
+                name=name,
+                label=clean_name,
+                source="upload",
+                select=True,
+            )
         finally:
             if tmp_path is not None:
                 try:
@@ -519,13 +672,26 @@ class PlaygroundSession:
                 except OSError:
                     pass
 
-    def unload_policy(self) -> dict[str, Any]:
-        """Unload any currently loaded policy checkpoint."""
+    def unload_policy(self, name: str | None = None) -> dict[str, Any]:
+        """Unload a single named policy (or all loaded policies when ``name`` is ``None``)."""
         with self._lock:
-            self._release_policy_locked()
-            self._policy = None
-            self._policy_step_count = 0
-            self._policy_prev_action = np.zeros(len(self.joint_specs), dtype=np.float32)
+            if name is None:
+                self._release_policy_locked()
+                self._policies.clear()
+                self._selected_policy_name = None
+                self._policy_step_count = 0
+                self._policy_prev_action = np.zeros(len(self.joint_specs), dtype=np.float32)
+            else:
+                if name not in self._policies:
+                    raise ValueError(f"Unknown policy {name!r}.")
+                if self._active_policy_name == name:
+                    self._release_policy_locked()
+                del self._policies[name]
+                if self._selected_policy_name == name:
+                    self._selected_policy_name = next(iter(self._policies), None)
+                if not self._policies:
+                    self._policy_step_count = 0
+                    self._policy_prev_action = np.zeros(len(self.joint_specs), dtype=np.float32)
             return self.get_state()
 
     def set_stochastic(self, stochastic: bool) -> dict[str, Any]:
@@ -538,24 +704,39 @@ class PlaygroundSession:
         self,
         active: bool,
         *,
+        name: str | None = None,
         resume_if_paused: bool = False,
         lease_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Press (``active=True``) or release (``active=False``) hold-to-run policy execution.
 
-        On press (inactive -> active), ``prev_action`` is synced from the current actuator targets
-        and the local policy phase clock starts at ``0.0`` seconds.
-        On release (active -> inactive), inference stops immediately and position actuator slider
-        targets sync to the object's current joint angles so servos hold smoothly without jumping.
+        On press or when switching directly from one policy to another mid-simulation:
+        ``prev_action`` is synced from the current actuator targets and the active policy's local
+        phase clock starts cleanly at ``0.0`` seconds without resetting the MuJoCo world.
+        On release (matching the currently active policy or ``name=None``), inference stops
+        immediately and position actuator slider targets sync to the object's current joint angles
+        so servos hold smoothly without jumping.
         """
         with self._lock:
             if active:
-                if self._policy is None:
+                if not self._policies:
                     raise ValueError("No policy checkpoint is loaded.")
                 if self._unstable:
                     raise ValueError(
                         "Simulation is unstable; reset the object before running a policy."
                     )
+                if name is not None:
+                    if name not in self._policies:
+                        avail = ", ".join(self._policies.keys())
+                        raise ValueError(f"Unknown policy {name!r}. Available policies: {avail}.")
+                    target_name = name
+                else:
+                    target_name = (
+                        self._active_policy_name
+                        or self._selected_policy_name
+                        or next(iter(self._policies))
+                    )
+
                 if lease_seconds is not None:
                     ls = float(lease_seconds)
                     if not math.isfinite(ls) or ls <= 0.0:
@@ -569,13 +750,15 @@ class PlaygroundSession:
                 if resume_if_paused and self._paused:
                     self._paused = False
 
-                if not self._policy_active:
+                if self._active_policy_name != target_name:
                     self._policy_prev_action = self._sync_prev_action_from_targets_locked()
                     self._policy_step_count = 0
-                    self._policy_active = True
+                    self._active_policy_name = target_name
+                    self._selected_policy_name = target_name
                 self._policy_lease_deadline = deadline
             else:
-                self._release_policy_locked()
+                if name is None or self._active_policy_name == name:
+                    self._release_policy_locked()
             return self.get_state()
 
     def _sync_camera_to_env(self, *, snap_lookat: bool = False) -> None:
@@ -604,7 +787,7 @@ class PlaygroundSession:
             mujoco.mj_forward(self.env.model, self.env.data)
             self._step_count = 0
             self._unstable = False
-            self._policy_active = False
+            self._active_policy_name = None
             self._policy_lease_deadline = None
             self._policy_step_count = 0
             self._policy_prev_action = self._sync_prev_action_from_targets_locked()
@@ -614,7 +797,7 @@ class PlaygroundSession:
     def zero_joints(self) -> dict[str, Any]:
         """Reset all joint slider targets to their clamped neutral (0.0) values."""
         with self._lock:
-            self._policy_active = False
+            self._active_policy_name = None
             self._policy_lease_deadline = None
             for spec in self.joint_specs:
                 self._targets[spec.index] = spec.neutral
@@ -630,7 +813,7 @@ class PlaygroundSession:
                 raise IndexError(
                     f"Joint index {index} out of range (0..{len(self.joint_specs) - 1})."
                 )
-            self._policy_active = False
+            self._active_policy_name = None
             self._policy_lease_deadline = None
             spec = self.joint_specs[index]
             clamped = clamp_ctrl(value, spec.ctrl_low, spec.ctrl_high)
@@ -645,7 +828,7 @@ class PlaygroundSession:
                 raise ValueError(
                     f"Expected {len(self.joint_specs)} joint targets, got {len(targets)}."
                 )
-            self._policy_active = False
+            self._active_policy_name = None
             self._policy_lease_deadline = None
             clamped = np.array(
                 [
@@ -790,7 +973,7 @@ class PlaygroundSession:
         """
         with self._lock:
             if (
-                self._policy_active
+                self._active_policy_name is not None
                 and self._policy_lease_deadline is not None
                 and time.monotonic() > self._policy_lease_deadline
             ):
@@ -801,27 +984,32 @@ class PlaygroundSession:
             if self._paused and not force:
                 return False
 
-            if self._policy_active and self._policy is not None:
-                phase_time = float(self._policy_step_count) * float(self.env.dt)
-                obs = compute_object_observation(
-                    self.env.model,
-                    self.env.data,
-                    self.env.obj_slice,
-                    self._policy_prev_action,
-                    obs_mode=self._policy.obs_mode,
-                    phase_clock_hz=self._policy.phase_clock_hz,
-                    phase_time=phase_time,
-                )
-                action = select_policy_action(
-                    self._policy.agent,
-                    self._policy.obs_rms,
-                    obs,
-                    stochastic=self._stochastic,
-                )
-                ctrl = map_normalized_action(self.env.obj_slice, action)
-                self._targets[:] = ctrl
-                self._policy_prev_action = action.astype(np.float32, copy=True)
-                self._policy_step_count += 1
+            if self._active_policy_name is not None:
+                active_policy = self._policies.get(self._active_policy_name)
+                if active_policy is None:
+                    self._active_policy_name = None
+                    self._policy_lease_deadline = None
+                else:
+                    phase_time = float(self._policy_step_count) * float(self.env.dt)
+                    obs = compute_object_observation(
+                        self.env.model,
+                        self.env.data,
+                        self.env.obj_slice,
+                        self._policy_prev_action,
+                        obs_mode=active_policy.obs_mode,
+                        phase_clock_hz=active_policy.phase_clock_hz,
+                        phase_time=phase_time,
+                    )
+                    action = select_policy_action(
+                        active_policy.agent,
+                        active_policy.obs_rms,
+                        obs,
+                        stochastic=self._stochastic,
+                    )
+                    ctrl = map_normalized_action(self.env.obj_slice, action)
+                    self._targets[:] = ctrl
+                    self._policy_prev_action = action.astype(np.float32, copy=True)
+                    self._policy_step_count += 1
 
             if len(self.env.obj_slice.actuator_ids) > 0:
                 self.env.data.ctrl[self.env.obj_slice.actuator_ids] = self._targets
@@ -848,7 +1036,7 @@ class PlaygroundSession:
             if unstable:
                 self._unstable = True
                 self._paused = True
-                self._policy_active = False
+                self._active_policy_name = None
                 self._policy_lease_deadline = None
                 return False
 
@@ -930,12 +1118,43 @@ class PlaygroundSession:
                 )
                 joints_payload.append(entry)
 
+            policies_payload: list[dict[str, Any]] = []
+            for idx, (pname, p) in enumerate(self._policies.items()):
+                hotkey = str(idx + 1) if idx < 9 else None
+                policies_payload.append(
+                    {
+                        "name": pname,
+                        "hotkey": hotkey,
+                        "active": self._active_policy_name == pname,
+                        "selected": (self._active_policy_name or self._selected_policy_name) == pname,
+                        "label": p.label,
+                        "path": p.path,
+                        "source": p.source,
+                        "object_name": p.ckpt_object_name,
+                        "action": p.action,
+                        "obs_mode": p.obs_mode,
+                        "obs_dim": p.obs_dim,
+                        "act_dim": p.act_dim,
+                        "hidden_dim": p.hidden_dim,
+                        "phase_clock_hz": [float(p.phase_clock_hz[0]), float(p.phase_clock_hz[1])],
+                        "mean_distance": p.mean_distance,
+                        "mean_return": p.mean_return,
+                        "global_step": p.global_step,
+                        "warnings": list(p.warnings),
+                    }
+                )
+
+            primary_key = self._active_policy_name or self._selected_policy_name
+            primary_policy = self._policies.get(primary_key) if primary_key is not None else None
             policy_payload: dict[str, Any]
-            if self._policy is not None:
-                p = self._policy
+            if primary_policy is not None:
+                p = primary_policy
                 policy_payload = {
                     "loaded": True,
-                    "active": self._policy_active,
+                    "active": self._active_policy_name is not None,
+                    "name": p.name,
+                    "active_name": self._active_policy_name,
+                    "selected_name": self._selected_policy_name,
                     "stochastic": self._stochastic,
                     "label": p.label,
                     "path": p.path,
@@ -958,6 +1177,9 @@ class PlaygroundSession:
                 policy_payload = {
                     "loaded": False,
                     "active": False,
+                    "name": None,
+                    "active_name": None,
+                    "selected_name": None,
                     "stochastic": self._stochastic,
                     "label": None,
                     "path": None,
@@ -995,6 +1217,7 @@ class PlaygroundSession:
                 "upright": upright,
                 "camera": self.camera_state.to_dict(),
                 "policy": policy_payload,
+                "policies": policies_payload,
                 "joints": joints_payload,
             }
 
@@ -1069,12 +1292,20 @@ class PolicyLoadRequest(BaseModel):
     """Request payload for loading a local `.pt` policy checkpoint by path."""
 
     path: str
+    name: str | None = None
+
+
+class PolicyUnloadRequest(BaseModel):
+    """Request payload for unloading a single named policy (or all policies)."""
+
+    name: str | None = None
 
 
 class PolicyHoldRequest(BaseModel):
     """Request payload for starting or stopping hold-to-run policy execution."""
 
     active: bool
+    name: str | None = None
     resume_if_paused: bool = True
     lease_seconds: float | None = None
 
@@ -1207,7 +1438,7 @@ def create_playground_app(
     @app.post("/api/policy/load")
     def post_policy_load(req: PolicyLoadRequest) -> JSONResponse:
         try:
-            state = session.load_policy_checkpoint(req.path)
+            state = session.load_policy_checkpoint(req.path, name=req.name)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
@@ -1215,21 +1446,26 @@ def create_playground_app(
         return _no_store_json(state)
 
     @app.post("/api/policy/upload")
-    async def post_policy_upload(file: UploadFile) -> JSONResponse:
+    async def post_policy_upload(file: UploadFile, name: str | None = None) -> JSONResponse:
         payload = await file.read()
         try:
             state = await asyncio.to_thread(
                 session.load_policy_bytes,
                 payload,
                 filename=file.filename or "uploaded.pt",
+                name=name,
             )
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _no_store_json(state)
 
     @app.post("/api/policy/unload")
-    def post_policy_unload() -> JSONResponse:
-        return _no_store_json(session.unload_policy())
+    def post_policy_unload(req: PolicyUnloadRequest | None = None) -> JSONResponse:
+        try:
+            state = session.unload_policy(name=req.name if req is not None else None)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
 
     @app.post("/api/policy/mode")
     def post_policy_mode(req: PolicyModeRequest) -> JSONResponse:
@@ -1240,6 +1476,7 @@ def create_playground_app(
         try:
             state = session.set_policy_active(
                 req.active,
+                name=req.name,
                 resume_if_paused=req.resume_if_paused,
                 lease_seconds=req.lease_seconds,
             )
@@ -1250,7 +1487,7 @@ def create_playground_app(
     @app.websocket("/ws/policy")
     async def ws_policy(websocket: WebSocket) -> None:
         await websocket.accept()
-        held_by_ws = False
+        held_policy_by_ws: str | None = None
         try:
             await websocket.send_json({"type": "state", "state": session.get_state()})
             while True:
@@ -1260,13 +1497,20 @@ def create_playground_app(
                 msg_type = str(msg.get("type", "")).strip().lower()
                 if msg_type == "hold":
                     active = bool(msg.get("active", False))
+                    raw_name = msg.get("name")
+                    policy_name = str(raw_name) if raw_name is not None else None
                     resume_if_paused = bool(msg.get("resume_if_paused", True))
                     try:
                         state = session.set_policy_active(
                             active,
+                            name=policy_name,
                             resume_if_paused=resume_if_paused,
                         )
-                        held_by_ws = bool(state["policy"]["active"])
+                        active_name = state["policy"]["active_name"]
+                        if active:
+                            held_policy_by_ws = active_name
+                        elif active_name is None or policy_name == held_policy_by_ws:
+                            held_policy_by_ws = None
                         await websocket.send_json({"type": "state", "state": state})
                     except (TypeError, ValueError) as exc:
                         await websocket.send_json({"type": "error", "detail": str(exc)})
@@ -1275,8 +1519,8 @@ def create_playground_app(
         except WebSocketDisconnect:
             pass
         finally:
-            if held_by_ws:
-                session.set_policy_active(False)
+            if held_policy_by_ws is not None:
+                session.set_policy_active(False, name=held_policy_by_ws)
 
     return app
 
@@ -1393,6 +1637,7 @@ def run_playground(
     *,
     checkpoint_path: str | Path | None = None,
     checkpoint_dir: str | Path = "checkpoints",
+    policies: Sequence[tuple[str, str | Path]] | Mapping[str, str | Path] | None = None,
     stochastic: bool = False,
     host: str = DEFAULT_PLAYGROUND_HOST,
     port: int = DEFAULT_PLAYGROUND_PORT,
@@ -1413,6 +1658,7 @@ def run_playground(
         seed=seed,
         checkpoint_path=checkpoint_path,
         checkpoint_dir=checkpoint_dir,
+        policies=policies,
         stochastic=stochastic,
     )
     server = PlaygroundServer(session, host=host, port=port)
@@ -1429,25 +1675,48 @@ def run_playground(
             f"at {server.url}",
             flush=True,
         )
-        loaded_policy = session.policy
-        if loaded_policy is not None:
-            mode_label = "stochastic" if session.stochastic else "deterministic"
+        loaded_policies = session.policies
+        mode_label = "stochastic" if session.stochastic else "deterministic"
+        if len(loaded_policies) == 1:
+            loaded_policy = next(iter(loaded_policies.values()))
             f1, f2 = loaded_policy.phase_clock_hz
             print(
-                f"[ItWalks Playground] Policy loaded: {loaded_policy.path} "
+                f"[ItWalks Playground] Policy loaded: {loaded_policy.name} <- {loaded_policy.path} "
                 f"(obs_mode={loaded_policy.obs_mode}, phase_clock={f1:g}/{f2:g} Hz, {mode_label})",
                 flush=True,
             )
             for warn_msg in loaded_policy.warnings:
                 print(f"[ItWalks Playground] WARNING: {warn_msg}", flush=True)
             print(
-                "[ItWalks Playground] Hold 'Hold to Run Policy' (or Space) to run closed-loop inference. "
+                "[ItWalks Playground] Hold 'Hold to Run Policy' (key 1 or Space) to run closed-loop inference. "
+                "Press Ctrl+C to stop.",
+                flush=True,
+            )
+        elif len(loaded_policies) > 1:
+            print(
+                f"[ItWalks Playground] Loaded {len(loaded_policies)} policies ({mode_label}):",
+                flush=True,
+            )
+            max_name_len = max(len(pname) for pname in loaded_policies)
+            for idx, (pname, pol) in enumerate(loaded_policies.items()):
+                hotkey_tag = f"[{idx + 1}]" if idx < 9 else "[ ]"
+                f1, f2 = pol.phase_clock_hz
+                print(
+                    f"  {hotkey_tag} {pname:<{max_name_len}}  <- {pol.path} "
+                    f"(obs_mode={pol.obs_mode}, phase_clock={f1:g}/{f2:g} Hz)",
+                    flush=True,
+                )
+                for warn_msg in pol.warnings:
+                    print(f"      WARNING: {warn_msg}", flush=True)
+            max_key = min(len(loaded_policies), 9)
+            print(
+                f"[ItWalks Playground] Hold any action button (keys 1-{max_key} or Space) to run closed-loop inference. "
                 "Press Ctrl+C to stop.",
                 flush=True,
             )
         else:
             print(
-                "[ItWalks Playground] Policy: none loaded (pass --checkpoint <path> or load a .pt file in the UI).",
+                "[ItWalks Playground] Policy: none loaded (pass --checkpoint / --policy or load a .pt file in the UI).",
                 flush=True,
             )
             print("[ItWalks Playground] Press Ctrl+C to stop.", flush=True)
@@ -1861,6 +2130,72 @@ _PLAYGROUND_HTML = """<!doctype html>
     background: rgba(15, 23, 42, 0.45);
     border: 1px solid rgba(255, 255, 255, 0.22);
   }
+  .policy-actions-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .policy-actions-grid.single-action {
+    grid-template-columns: 1fr;
+  }
+  .action-hold-btn {
+    width: 100%;
+    padding: 9px 10px;
+    border-radius: 9px;
+    background: #1e3a8a;
+    border: 1px solid #3b82f6;
+    color: #eff6ff;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    text-align: left;
+    transition: background 0.08s, border-color 0.08s, transform 0.06s, box-shadow 0.08s;
+  }
+  .action-hold-btn:hover:not(:disabled) {
+    background: #1d4ed8;
+    border-color: #60a5fa;
+  }
+  .action-hold-btn.selected:not(.holding) {
+    border-color: var(--accent);
+    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35);
+  }
+  .action-hold-btn.holding {
+    background: #059669;
+    border-color: #34d399;
+    color: #ecfdf5;
+    transform: translateY(1px);
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.28);
+  }
+  .action-btn-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .action-btn-name {
+    font-size: 12px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .action-btn-sub {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    color: rgba(226, 232, 240, 0.8);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .action-warn-dot {
+    color: #fbbf24;
+    font-weight: 700;
+    margin-left: 3px;
+  }
   .joints-list.policy-driven .slider-row input[type="range"] {
     accent-color: var(--green);
   }
@@ -2026,11 +2361,11 @@ _PLAYGROUND_HTML = """<!doctype html>
       <div class="cam-bar">
         <div class="cam-group">
           <span class="cam-label">Camera</span>
-          <button data-preset="3/4" title="Shortcut: 1">3/4</button>
-          <button data-preset="front" title="Shortcut: 2">Front</button>
-          <button data-preset="side" title="Shortcut: 3">Side</button>
-          <button data-preset="back" title="Shortcut: 4">Back</button>
-          <button data-preset="top" title="Shortcut: 5">Top</button>
+          <button data-preset="3/4" title="Shortcut: Shift+1">3/4</button>
+          <button data-preset="front" title="Shortcut: Shift+2">Front</button>
+          <button data-preset="side" title="Shortcut: Shift+3">Side</button>
+          <button data-preset="back" title="Shortcut: Shift+4">Back</button>
+          <button data-preset="top" title="Shortcut: Shift+5">Top</button>
         </div>
         <div class="cam-group">
           <button id="zoom-in-btn" title="Zoom in">Zoom +</button>
@@ -2051,17 +2386,17 @@ _PLAYGROUND_HTML = """<!doctype html>
       <div class="policy-panel" id="policy-panel">
         <div class="policy-head">
           <div class="policy-title-group">
-            <span class="policy-title">Policy</span>
+            <span class="policy-title">Policies</span>
             <span class="policy-chip" id="policy-chip">NONE</span>
           </div>
           <div class="policy-file-actions">
             <input id="policy-file-input" type="file" accept=".pt" hidden />
             <button id="load-policy-btn" class="mini-btn" title="Upload a trained .pt policy checkpoint">Load .pt</button>
-            <button id="unload-policy-btn" class="mini-btn" style="display:none" title="Unload current policy">Unload</button>
+            <button id="unload-policy-btn" class="mini-btn" style="display:none" title="Unload all policies">Clear</button>
           </div>
         </div>
         <div class="policy-meta" id="policy-meta">
-          <div class="policy-path" id="policy-path">No policy loaded — choose a .pt file or pass --checkpoint.</div>
+          <div class="policy-path" id="policy-path">No policy loaded — choose a .pt file or pass --checkpoint / --policy.</div>
           <div class="policy-badges" id="policy-badges" style="display:none">
             <div class="policy-tags" id="policy-tags"></div>
             <label class="stochastic-toggle" title="Sample actions from policy std instead of deterministic mean">
@@ -2072,10 +2407,12 @@ _PLAYGROUND_HTML = """<!doctype html>
         </div>
         <div class="policy-banner warn" id="policy-warnings"></div>
         <div class="policy-banner err" id="policy-error"></div>
-        <button id="hold-policy-btn" class="hold-btn" disabled title="Press and hold (or hold Space) to run closed-loop policy">
-          <span id="hold-policy-label">Load a .pt Policy to Run</span>
-          <span class="kbd-hint">Space</span>
-        </button>
+        <div class="policy-actions-grid single-action" id="policy-actions-grid">
+          <button id="hold-policy-btn" class="hold-btn" disabled title="Press and hold (or hold Space) to run closed-loop policy">
+            <span id="hold-policy-label">Load a .pt Policy to Run</span>
+            <span class="kbd-hint">Space</span>
+          </button>
+        </div>
       </div>
 
       <div class="section-head">
@@ -2112,8 +2449,7 @@ _PLAYGROUND_HTML = """<!doctype html>
   const unloadPolicyBtn = document.getElementById("unload-policy-btn");
   const policyFileInput = document.getElementById("policy-file-input");
   const stochasticCheckbox = document.getElementById("stochastic-checkbox");
-  const holdPolicyBtn = document.getElementById("hold-policy-btn");
-  const holdPolicyLabel = document.getElementById("hold-policy-label");
+  const policyActionsGrid = document.getElementById("policy-actions-grid");
 
   let builtJointCount = -1;
   let sliderEls = [];
@@ -2123,7 +2459,10 @@ _PLAYGROUND_HTML = """<!doctype html>
   let lastFollow = true;
   let policyLoaded = false;
   let simUnstable = false;
-  let isHoldingPolicy = false;
+  let loadedPolicies = [];
+  let builtPolicySig = "";
+  let actionButtonMap = new Map();
+  let heldPolicyName = null;
   let holdHeartbeatId = null;
   let policyWs = null;
 
@@ -2150,15 +2489,15 @@ _PLAYGROUND_HTML = """<!doctype html>
             renderState(msg.state);
           } else if (msg.type === "error" && msg.detail) {
             showPolicyError(msg.detail);
-            isHoldingPolicy = false;
+            heldPolicyName = null;
             clearHoldHeartbeat();
           }
         } catch (_) {}
       };
       ws.onclose = () => {
         if (policyWs === ws) policyWs = null;
-        if (isHoldingPolicy) {
-          isHoldingPolicy = false;
+        if (heldPolicyName !== null) {
+          heldPolicyName = null;
           clearHoldHeartbeat();
         }
         setTimeout(connectPolicyWs, 1200);
@@ -2176,9 +2515,9 @@ _PLAYGROUND_HTML = """<!doctype html>
     }
   }
 
-  async function sendHoldState(active) {
+  async function sendHoldState(active, name = null) {
     if (policyWs && policyWs.readyState === WebSocket.OPEN) {
-      policyWs.send(JSON.stringify({ type: "hold", active, resume_if_paused: true }));
+      policyWs.send(JSON.stringify({ type: "hold", active, name, resume_if_paused: true }));
       return;
     }
     const res = await fetch("/api/policy/hold", {
@@ -2186,6 +2525,7 @@ _PLAYGROUND_HTML = """<!doctype html>
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         active,
+        name,
         resume_if_paused: true,
         lease_seconds: active ? 1.5 : null,
       }),
@@ -2200,31 +2540,106 @@ _PLAYGROUND_HTML = """<!doctype html>
     }
   }
 
-  function startPolicyHold() {
-    if (!policyLoaded || simUnstable || isHoldingPolicy) return;
+  function startPolicyHold(name = null) {
+    if (!policyLoaded || simUnstable) return;
+    const targetName = name || (loadedPolicies.find((p) => p.selected)?.name ?? loadedPolicies[0]?.name ?? null);
+    if (!targetName) return;
+    if (heldPolicyName === targetName) return;
     showPolicyError("");
-    isHoldingPolicy = true;
+    heldPolicyName = targetName;
     activeDrag.clear();
-    holdPolicyBtn.classList.add("holding");
-    sendHoldState(true);
+    for (const [pname, btn] of actionButtonMap.entries()) {
+      btn.classList.toggle("holding", pname === targetName);
+    }
+    sendHoldState(true, targetName);
     clearHoldHeartbeat();
     holdHeartbeatId = setInterval(() => {
-      if (!isHoldingPolicy) {
+      if (heldPolicyName === null) {
         clearHoldHeartbeat();
         return;
       }
       if (!policyWs || policyWs.readyState !== WebSocket.OPEN) {
-        sendHoldState(true);
+        sendHoldState(true, heldPolicyName);
       }
     }, 400);
   }
 
-  function stopPolicyHold() {
-    if (!isHoldingPolicy) return;
-    isHoldingPolicy = false;
+  function stopPolicyHold(name = null) {
+    if (heldPolicyName === null) return;
+    if (name !== null && heldPolicyName !== name) return;
+    const releaseName = heldPolicyName;
+    heldPolicyName = null;
     clearHoldHeartbeat();
-    holdPolicyBtn.classList.remove("holding");
-    sendHoldState(false);
+    for (const btn of actionButtonMap.values()) {
+      btn.classList.remove("holding");
+    }
+    sendHoldState(false, releaseName);
+  }
+
+  function wireHoldButton(btn, policyName) {
+    btn.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || btn.disabled) return;
+      e.preventDefault();
+      try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+      startPolicyHold(policyName);
+    });
+    btn.addEventListener("pointerup", () => stopPolicyHold(policyName));
+    btn.addEventListener("pointercancel", () => stopPolicyHold(policyName));
+    btn.addEventListener("lostpointercapture", () => stopPolicyHold(policyName));
+    btn.addEventListener("contextmenu", (e) => e.preventDefault());
+  }
+
+  function buildPolicyButtons(policies) {
+    policyActionsGrid.innerHTML = "";
+    actionButtonMap = new Map();
+    if (!policies || policies.length === 0) {
+      policyActionsGrid.className = "policy-actions-grid single-action";
+      const btn = document.createElement("button");
+      btn.id = "hold-policy-btn";
+      btn.className = "hold-btn";
+      btn.disabled = true;
+      btn.title = "Press and hold (or hold Space) to run closed-loop policy";
+      btn.innerHTML = '<span id="hold-policy-label">Load a .pt Policy to Run</span><span class="kbd-hint">Space</span>';
+      policyActionsGrid.appendChild(btn);
+      return;
+    }
+    if (policies.length === 1) {
+      const p = policies[0];
+      policyActionsGrid.className = "policy-actions-grid single-action";
+      const btn = document.createElement("button");
+      btn.id = "hold-policy-btn";
+      btn.className = "hold-btn";
+      btn.dataset.policyName = p.name;
+      btn.title = `Press and hold (or hold 1 / Space) to run '${p.name}'`;
+      const baseText = p.name === "default" ? "Hold to Run Policy" : `Hold: ${p.name}`;
+      btn.innerHTML = `<span class="action-btn-label">${baseText}</span><span class="kbd-hint">1 / Space</span>`;
+      wireHoldButton(btn, p.name);
+      policyActionsGrid.appendChild(btn);
+      actionButtonMap.set(p.name, btn);
+      return;
+    }
+
+    policyActionsGrid.className = "policy-actions-grid";
+    for (const p of policies) {
+      const btn = document.createElement("button");
+      btn.className = "action-hold-btn";
+      btn.dataset.policyName = p.name;
+      const keyLabel = p.hotkey ? p.hotkey : "·";
+      const hz = p.phase_clock_hz ? `${p.phase_clock_hz[0]}/${p.phase_clock_hz[1]}Hz` : "";
+      const warnDot = p.warnings && p.warnings.length > 0 ? '<span class="action-warn-dot" title="Checkpoint warning">!</span>' : "";
+      btn.title = `Hold to run '${p.name}' (${p.obs_mode}, ${hz})${p.hotkey ? ` — Hotkey: ${p.hotkey}` : ""}`;
+      btn.innerHTML = `
+        <div class="action-btn-top">
+          <span class="action-btn-name"></span>
+          <span class="kbd-hint">${keyLabel}</span>
+        </div>
+        <div class="action-btn-sub">${p.obs_mode}${hz ? " · " + hz : ""}${warnDot}</div>
+      `;
+      btn.querySelector(".action-btn-name").textContent = p.name;
+      wireHoldButton(btn, p.name);
+      policyActionsGrid.appendChild(btn);
+      actionButtonMap.set(p.name, btn);
+    }
   }
 
   async function postJson(url, payload) {
@@ -2367,11 +2782,13 @@ _PLAYGROUND_HTML = """<!doctype html>
 
     statusPillEl.classList.remove("live", "policy", "paused", "unstable");
     const pol = state.policy || null;
+    loadedPolicies = Array.isArray(state.policies) ? state.policies : [];
     policyLoaded = Boolean(pol && pol.loaded);
     simUnstable = Boolean(state.unstable);
     const polActive = Boolean(pol && pol.active);
-    if (!polActive && isHoldingPolicy && simUnstable) {
-      isHoldingPolicy = false;
+    const activeName = pol && pol.active_name ? pol.active_name : null;
+    if (!polActive && heldPolicyName !== null && simUnstable) {
+      heldPolicyName = null;
       clearHoldHeartbeat();
     }
 
@@ -2379,7 +2796,7 @@ _PLAYGROUND_HTML = """<!doctype html>
       statusPillEl.textContent = "UNSTABLE (RESET)";
       statusPillEl.classList.add("unstable");
     } else if (polActive) {
-      statusPillEl.textContent = "POLICY";
+      statusPillEl.textContent = activeName ? `POLICY · ${activeName}` : "POLICY";
       statusPillEl.classList.add("policy");
     } else if (state.paused) {
       statusPillEl.textContent = "PAUSED";
@@ -2390,12 +2807,21 @@ _PLAYGROUND_HTML = """<!doctype html>
     }
 
     // Policy panel state
+    const policySig = loadedPolicies
+      .map((p) => `${p.name}|${p.hotkey}|${p.obs_mode}|${(p.phase_clock_hz || []).join(",")}|${(p.warnings || []).length}`)
+      .join(";");
+    if (policySig !== builtPolicySig) {
+      builtPolicySig = policySig;
+      buildPolicyButtons(loadedPolicies);
+    }
+
     policyChipEl.classList.remove("ready", "running");
     if (polActive) {
-      policyChipEl.textContent = `RUNNING · ${pol.phase_time.toFixed(1)}s`;
+      const nameTag = activeName && loadedPolicies.length > 1 ? `${activeName} · ` : "";
+      policyChipEl.textContent = `RUNNING · ${nameTag}${pol.phase_time.toFixed(1)}s`;
       policyChipEl.classList.add("running");
     } else if (policyLoaded) {
-      policyChipEl.textContent = "READY";
+      policyChipEl.textContent = loadedPolicies.length > 1 ? `${loadedPolicies.length} READY` : "READY";
       policyChipEl.classList.add("ready");
     } else {
       policyChipEl.textContent = "NONE";
@@ -2408,36 +2834,54 @@ _PLAYGROUND_HTML = """<!doctype html>
       policyBadgesEl.style.display = "flex";
       const hz = pol.phase_clock_hz ? `${pol.phase_clock_hz[0]}/${pol.phase_clock_hz[1]} Hz` : "";
       const dist = pol.mean_distance != null ? `${pol.mean_distance >= 0 ? "+" : ""}${pol.mean_distance.toFixed(2)}m` : "";
-      const tags = [pol.obs_mode, hz, dist].filter(Boolean);
+      const tags = [pol.name, pol.obs_mode, hz, dist].filter(Boolean);
       policyTagsEl.innerHTML = tags.map((t) => `<span class="tag">${t}</span>`).join("");
       stochasticCheckbox.checked = Boolean(pol.stochastic);
     } else {
-      policyPathEl.textContent = "No policy loaded — choose a .pt file or pass --checkpoint.";
+      policyPathEl.textContent = "No policy loaded — choose a .pt file or pass --checkpoint / --policy.";
       policyPathEl.title = "";
       policyBadgesEl.style.display = "none";
       policyTagsEl.innerHTML = "";
       stochasticCheckbox.checked = Boolean(pol && pol.stochastic);
     }
 
-    const warns = (pol && Array.isArray(pol.warnings)) ? pol.warnings : [];
-    if (warns.length > 0) {
-      policyWarningsEl.textContent = warns.join("\n");
+    const allWarns = [];
+    if (loadedPolicies.length > 1) {
+      for (const p of loadedPolicies) {
+        for (const w of (p.warnings || [])) {
+          allWarns.push(`[${p.name}] ${w}`);
+        }
+      }
+    } else if (pol && Array.isArray(pol.warnings)) {
+      allWarns.push(...pol.warnings);
+    }
+    if (allWarns.length > 0) {
+      policyWarningsEl.textContent = allWarns.join("\n");
       policyWarningsEl.classList.add("show");
     } else {
       policyWarningsEl.textContent = "";
       policyWarningsEl.classList.remove("show");
     }
 
-    holdPolicyBtn.disabled = !policyLoaded || simUnstable;
-    holdPolicyBtn.classList.toggle("holding", polActive || isHoldingPolicy);
-    if (simUnstable) {
-      holdPolicyLabel.textContent = "Reset Object Required";
-    } else if (!policyLoaded) {
-      holdPolicyLabel.textContent = "Load a .pt Policy to Run";
-    } else if (polActive || isHoldingPolicy) {
-      holdPolicyLabel.textContent = "Running Policy… (Release to Hold)";
-    } else {
-      holdPolicyLabel.textContent = "Hold to Run Policy";
+    for (const p of loadedPolicies) {
+      const btn = actionButtonMap.get(p.name);
+      if (!btn) continue;
+      btn.disabled = simUnstable;
+      const isThisHeld = (polActive && activeName === p.name) || heldPolicyName === p.name;
+      btn.classList.toggle("holding", isThisHeld);
+      btn.classList.toggle("selected", Boolean(p.selected));
+      if (loadedPolicies.length === 1) {
+        const lbl = btn.querySelector(".action-btn-label");
+        if (lbl) {
+          if (simUnstable) {
+            lbl.textContent = "Reset Object Required";
+          } else if (isThisHeld) {
+            lbl.textContent = "Running Policy… (Release to Hold)";
+          } else {
+            lbl.textContent = p.name === "default" ? "Hold to Run Policy" : `Hold: ${p.name}`;
+          }
+        }
+      }
     }
     jointsListEl.classList.toggle("policy-driven", polActive);
 
@@ -2519,16 +2963,6 @@ _PLAYGROUND_HTML = """<!doctype html>
     renderState(await postJson("/api/policy/mode", { stochastic: stochasticCheckbox.checked }));
   });
 
-  holdPolicyBtn.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || holdPolicyBtn.disabled) return;
-    e.preventDefault();
-    try { holdPolicyBtn.setPointerCapture(e.pointerId); } catch (_) {}
-    startPolicyHold();
-  });
-  holdPolicyBtn.addEventListener("pointerup", () => stopPolicyHold());
-  holdPolicyBtn.addEventListener("pointercancel", () => stopPolicyHold());
-  holdPolicyBtn.addEventListener("lostpointercapture", () => stopPolicyHold());
-  holdPolicyBtn.addEventListener("contextmenu", (e) => e.preventDefault());
   window.addEventListener("blur", () => stopPolicyHold());
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopPolicyHold();
@@ -2623,6 +3057,14 @@ _PLAYGROUND_HTML = """<!doctype html>
   }, { passive: false });
 
   // Keyboard shortcuts
+  function digitHotkeyIndex(code) {
+    if (code && code.startsWith("Digit") && code.length === 6) {
+      const n = Number(code[5]);
+      if (n >= 1 && n <= 9) return n - 1;
+    }
+    return -1;
+  }
+
   window.addEventListener("keydown", async (e) => {
     const tag = e.target ? e.target.tagName : "";
     const isTextInput =
@@ -2635,6 +3077,22 @@ _PLAYGROUND_HTML = """<!doctype html>
       if (!e.repeat) startPolicyHold();
       return;
     }
+    const dIdx = digitHotkeyIndex(e.code);
+    if (dIdx >= 0 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.shiftKey) {
+        if (dIdx < 5) {
+          e.preventDefault();
+          const presets = ["3/4", "front", "side", "back", "top"];
+          renderState(await postJson("/api/camera", { preset: presets[dIdx] }));
+        }
+        return;
+      }
+      if (dIdx < loadedPolicies.length) {
+        e.preventDefault();
+        if (!e.repeat) startPolicyHold(loadedPolicies[dIdx].name);
+        return;
+      }
+    }
     if (tag === "INPUT") return;
 
     if (e.key === "p" || e.key === "P") {
@@ -2645,15 +3103,17 @@ _PLAYGROUND_HTML = """<!doctype html>
     } else if (e.key === "z" || e.key === "Z") {
       stopPolicyHold();
       renderState(await postJson("/api/control", { action: "zero" }));
-    } else if (e.key >= "1" && e.key <= "5") {
-      const presets = ["3/4", "front", "side", "back", "top"];
-      renderState(await postJson("/api/camera", { preset: presets[Number(e.key) - 1] }));
     }
   });
   window.addEventListener("keyup", (e) => {
     if (e.code === "Space") {
       e.preventDefault();
       stopPolicyHold();
+      return;
+    }
+    const dIdx = digitHotkeyIndex(e.code);
+    if (dIdx >= 0 && dIdx < loadedPolicies.length) {
+      stopPolicyHold(loadedPolicies[dIdx].name);
     }
   });
 
