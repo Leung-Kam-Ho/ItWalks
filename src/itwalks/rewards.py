@@ -80,7 +80,8 @@ def load_reward_fn(spec: ObjectSpec) -> RewardFn:
             f"Reward file not found for object '{spec.name}': {reward_path}"
         )
 
-    module_name = f"itwalks_object_reward_{spec.name}"
+    action_suffix = f"_{spec.action}" if spec.action else ""
+    module_name = f"itwalks_object_reward_{spec.name}{action_suffix}"
     mod_spec = importlib.util.spec_from_file_location(module_name, reward_path)
     if mod_spec is None or mod_spec.loader is None:
         raise ImportError(f"Could not load reward module from {reward_path}")

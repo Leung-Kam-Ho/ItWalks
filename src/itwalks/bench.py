@@ -26,7 +26,9 @@ from itwalks.registry import (
     DomainRandomizationConfig,
     ObjectSpec,
     ObsMode,
+    format_cli_target,
     get_object_spec,
+    validate_action_name,
     validate_obs_mode,
 )
 from itwalks.scene_builder import ObjectSlice, extract_actuator_labels, extract_ctrlrange
@@ -228,6 +230,7 @@ class BenchmarkResult:
     servo: ServoSpec | None = None
     servo_feasibility_ok: bool | None = None
     sim2real: Sim2RealMatrixResult | None = None
+    action: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the benchmark result into JSON-safe Python primitives."""
@@ -870,6 +873,7 @@ def _evaluate_sim2real_condition(
 def benchmark_object(
     object_name: str | ObjectSpec,
     *,
+    action: str | None = None,
     seeds: int = 10,
     steps: int | None = None,
     checkpoint_path: str | Path | None = None,
@@ -908,7 +912,15 @@ def benchmark_object(
         continuous_ratio=continuous_ratio,
     )
 
-    spec = get_object_spec(object_name) if isinstance(object_name, str) else object_name
+    if isinstance(object_name, str):
+        spec = get_object_spec(object_name, action=action)
+    else:
+        if action is not None and validate_action_name(action) != object_name.action:
+            raise ValueError(
+                f"Conflicting action={action!r} passed with ObjectSpec(name={object_name.name!r}, "
+                f"action={object_name.action!r})."
+            )
+        spec = object_name
     eval_steps = spec.episode_steps if steps is None else int(steps)
     if eval_steps < 1:
         raise ValueError(f"steps must be >= 1, got {eval_steps}")
@@ -928,12 +940,12 @@ def benchmark_object(
         ckpt_path = (
             Path(checkpoint_path)
             if checkpoint_path is not None
-            else default_checkpoint_path(spec.name, checkpoint_dir)
+            else default_checkpoint_path(spec.name, checkpoint_dir, action=spec.action)
         )
         if not ckpt_path.is_file():
             raise FileNotFoundError(
                 f"No checkpoint found at {ckpt_path}. "
-                f"Train first with `itwalks train {spec.name}` or pass `--random` to audit physics."
+                f"Train first with `itwalks train {format_cli_target(spec.name, spec.action)}` or pass `--random` to audit physics."
             )
         agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
         obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
@@ -1104,6 +1116,7 @@ def benchmark_object(
         servo=servo_spec,
         servo_feasibility_ok=primary.servo_feasibility_ok,
         sim2real=sim2real_result,
+        action=spec.action,
     )
 
 
@@ -1114,9 +1127,10 @@ def format_benchmark_report(result: BenchmarkResult) -> str:
         if result.checkpoint is not None
         else f"{result.policy_mode} (sinusoidal test motion)"
     )
+    action_suffix = f", action={result.action}" if result.action is not None else ""
 
     lines: list[str] = [
-        f"ItWalks Benchmark: {result.display_name} ({result.object_name})",
+        f"ItWalks Benchmark: {result.display_name} ({result.object_name}{action_suffix})",
         f"  Policy:       {policy_desc}",
         (
             f"  Obs mode:     {result.obs_mode} | Seeds: {result.num_seeds} | "

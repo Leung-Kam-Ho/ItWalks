@@ -28,7 +28,7 @@ from itwalks.ppo import (
     select_policy_action,
     warn_on_ctrlrange_drift,
 )
-from itwalks.registry import ObsMode, get_object_spec, validate_obs_mode
+from itwalks.registry import ObsMode, format_cli_target, get_object_spec, validate_obs_mode
 from itwalks.scene_builder import extract_actuator_labels, extract_ctrlrange, parse_pov_axis
 from itwalks.servo import (
     TorqueHudEntry,
@@ -792,6 +792,7 @@ def render_object_video(
     gif_width: int | None = None,
     pov_body: str | None = None,
     pov_axis: str = DEFAULT_POV_AXIS,
+    action: str | None = None,
 ) -> Path:
     """Roll out a single object and save an MP4 or GIF with optional HUD and onboard PoV PiP."""
     if gif_fps < 1:
@@ -803,7 +804,7 @@ def render_object_video(
     resolved_gif_width = _resolve_gif_width(width, gif_width) if is_gif else None
 
     servo_spec = resolve_servo_spec(servo=servo, stall_torque=stall_torque)
-    spec = get_object_spec(object_name)
+    spec = get_object_spec(object_name, action=action)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     agent = None
@@ -816,12 +817,12 @@ def render_object_video(
         ckpt_path = (
             Path(checkpoint_path)
             if checkpoint_path is not None
-            else default_checkpoint_path(spec.name, checkpoint_dir)
+            else default_checkpoint_path(spec.name, checkpoint_dir, action=spec.action)
         )
         if not ckpt_path.is_file():
             raise FileNotFoundError(
                 f"No checkpoint found at {ckpt_path}. "
-                f"Train first with `itwalks train {spec.name}` or pass `--random` to preview physics."
+                f"Train first with `itwalks train {format_cli_target(spec.name, spec.action)}` or pass `--random` to preview physics."
             )
         agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
         obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))
@@ -983,12 +984,13 @@ def evaluate_interactive(
     stochastic: bool = False,
     seed: int = 0,
     domain_randomization: bool = False,
+    action: str | None = None,
 ) -> None:
     """Open the live interactive MuJoCo 3D viewer to watch a policy in real time."""
     _ensure_mjpython_on_macos()
     import mujoco.viewer
 
-    spec = get_object_spec(object_name)
+    spec = get_object_spec(object_name, action=action)
     agent = None
     obs_rms = None
     ckpt_meta: dict[str, Any] | None = None
@@ -999,12 +1001,12 @@ def evaluate_interactive(
         ckpt_path = (
             Path(checkpoint_path)
             if checkpoint_path is not None
-            else default_checkpoint_path(spec.name, checkpoint_dir)
+            else default_checkpoint_path(spec.name, checkpoint_dir, action=spec.action)
         )
         if not ckpt_path.is_file():
             raise FileNotFoundError(
                 f"No checkpoint found at {ckpt_path}. "
-                f"Train first with `itwalks train {spec.name}` or pass `--random`."
+                f"Train first with `itwalks train {format_cli_target(spec.name, spec.action)}` or pass `--random`."
             )
         agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
         obs_mode = validate_obs_mode(str(ckpt_meta.get("obs_mode", "full")))

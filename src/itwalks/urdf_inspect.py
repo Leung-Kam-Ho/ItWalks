@@ -189,24 +189,39 @@ def _transform_matrix(
 
 def _resolve_inspect_target(
     target: str | Path,
+    *,
+    action: str | None = None,
 ) -> tuple[str, Path, ObjectSpec | None]:
-    """Resolve a registered URDF object name or direct ``.urdf`` path."""
+    """Resolve a registered URDF object name (and optional action) or direct ``.urdf`` path."""
     candidate = Path(target).expanduser()
     if candidate.is_file():
         resolved = candidate.resolve()
         spec: ObjectSpec | None = None
         sibling_yaml = resolved.parent / "object.yaml"
         if sibling_yaml.is_file():
-            try:
-                loaded = load_object_from_dir(resolved.parent)
-            except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
-                loaded = None
-            if (
-                loaded is not None
-                and loaded.model_path is not None
-                and loaded.model_path.resolve() == resolved
-            ):
-                spec = loaded
+            if action is not None:
+                loaded = load_object_from_dir(resolved.parent, action=action)
+                if loaded.model_path is not None and loaded.model_path.resolve() == resolved:
+                    spec = loaded
+                else:
+                    raise ValueError(
+                        f"URDF file {resolved} does not match the model configured in {sibling_yaml}."
+                    )
+            else:
+                try:
+                    loaded = load_object_from_dir(resolved.parent)
+                except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+                    loaded = None
+                if (
+                    loaded is not None
+                    and loaded.model_path is not None
+                    and loaded.model_path.resolve() == resolved
+                ):
+                    spec = loaded
+        elif action is not None:
+            raise ValueError(
+                f"Cannot resolve --action {action!r} for standalone URDF {resolved} without a sibling object.yaml."
+            )
         source_name = spec.name if spec is not None else resolved.stem
         return source_name, resolved, spec
 
@@ -214,7 +229,7 @@ def _resolve_inspect_target(
     if target_str.lower().endswith(".urdf") or "/" in target_str or "\\" in target_str:
         raise FileNotFoundError(f"URDF file not found: {target}")
 
-    spec = get_object_spec(target_str)
+    spec = get_object_spec(target_str, action=action)
     if spec.format != "urdf" or spec.model_path is None:
         raise ValueError(
             f"Object {spec.name!r} uses format {spec.format!r}; "

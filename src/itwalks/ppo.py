@@ -25,7 +25,9 @@ from itwalks.registry import (
     DEFAULT_PHASE_CLOCK_HZ,
     ObjectSpec,
     ObsMode,
+    format_cli_target,
     get_object_spec,
+    validate_action_name,
     validate_obs_mode,
     validate_phase_clock_hz,
 )
@@ -171,6 +173,7 @@ class PPOConfig:
     device: str = "cpu"
     checkpoint_dir: str = "checkpoints"
     checkpoint_metric: Literal["return", "distance"] = "return"
+    action: str | None = None
     obs_mode: ObsMode | None = None
     eval_interval: int = 25
     eval_seeds: int = 3
@@ -279,6 +282,7 @@ def _make_env_fn(
     obs_mode: ObsMode | None = None,
     phase_clock_hz: tuple[float, float] | None = None,
     domain_randomization: bool = True,
+    action: str | None = None,
 ):
     def _thunk() -> ItWalksEnv:
         env = ItWalksEnv(
@@ -286,6 +290,7 @@ def _make_env_fn(
             obs_mode=obs_mode,
             phase_clock_hz=phase_clock_hz,
             domain_randomization=None if domain_randomization else False,
+            action=action,
         )
         env.action_space.seed(seed)
         return env
@@ -408,6 +413,7 @@ def save_checkpoint(
     torch.save(
         {
             "object_name": spec.name,
+            "action": spec.action,
             "obs_mode": obs_mode,
             "imu_body": spec.imu_body,
             "phase_clock_hz": resolved_phase_clock_hz,
@@ -494,27 +500,61 @@ def select_policy_action(
         return agent.get_deterministic_action(norm_obs).squeeze(0).cpu().numpy().astype(np.float32)
 
 
-def default_checkpoint_path(object_name: str, checkpoint_dir: str | Path = "checkpoints") -> Path:
-    """Return best.pt if it exists, otherwise latest.pt."""
+def checkpoint_dir_for(
+    object_name: str,
+    checkpoint_dir: str | Path = "checkpoints",
+    action: str | None = None,
+) -> Path:
+    """Return the checkpoint directory for an object (and optional named action)."""
     base = Path(checkpoint_dir) / object_name
+    if action is not None:
+        return base / validate_action_name(action)
+    return base
+
+
+def default_checkpoint_path(
+    object_name: str,
+    checkpoint_dir: str | Path = "checkpoints",
+    action: str | None = None,
+) -> Path:
+    """Return best.pt if it exists, otherwise latest.pt."""
+    base = checkpoint_dir_for(object_name, checkpoint_dir, action=action)
     best = base / "best.pt"
     if best.is_file():
         return best
     return base / "latest.pt"
 
 
-def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
-    """Train a CleanRL-style PPO policy for any registered ItWalks object."""
-    spec = get_object_spec(object_name)
+def train_ppo(
+    object_name: str,
+    config: PPOConfig | None = None,
+    *,
+    action: str | None = None,
+) -> Path:
+    """Train a CleanRL-style PPO policy for any registered ItWalks object (and optional action)."""
+    if (
+        config is not None
+        and action is not None
+        and config.action is not None
+        and validate_action_name(action) != validate_action_name(config.action)
+    ):
+        raise ValueError(
+            f"Conflicting actions passed to train_ppo: action={action!r} vs "
+            f"config.action={config.action!r}."
+        )
+    resolved_action = action if action is not None else (config.action if config is not None else None)
+    spec = get_object_spec(object_name, action=resolved_action)
     if config is None:
         resolved_steps, resolved_envs, resolved_hidden_dim = resolve_object_ppo_defaults(spec)
         cfg = PPOConfig(
             total_timesteps=resolved_steps,
             num_envs=resolved_envs,
             hidden_dim=resolved_hidden_dim,
+            action=spec.action,
         )
     else:
         cfg = config
+        cfg.action = spec.action
     if cfg.checkpoint_metric not in ("return", "distance"):
         raise ValueError(
             f"Unsupported checkpoint_metric '{cfg.checkpoint_metric}'. "
@@ -535,7 +575,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
     torch.manual_seed(cfg.seed)
     device = torch.device(cfg.device)
 
-    save_dir = Path(cfg.checkpoint_dir) / spec.name
+    save_dir = checkpoint_dir_for(spec.name, cfg.checkpoint_dir, action=spec.action)
     best_path = save_dir / "best.pt"
     latest_path = save_dir / "latest.pt"
 
@@ -550,11 +590,11 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
 
     if is_resume or is_init_from:
         if is_resume:
-            ckpt_path = default_checkpoint_path(spec.name, cfg.checkpoint_dir)
+            ckpt_path = default_checkpoint_path(spec.name, cfg.checkpoint_dir, action=spec.action)
             if not ckpt_path.is_file():
                 raise FileNotFoundError(
                     f"Cannot resume: no checkpoint found at {ckpt_path}. "
-                    f"Run without --resume first."
+                    f"Run `itwalks train {format_cli_target(spec.name, spec.action)}` without --resume first."
                 )
         else:
             assert cfg.init_from is not None
@@ -649,6 +689,7 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
             obs_mode=resolved_obs_mode,
             phase_clock_hz=resolved_phase_clock_hz,
             domain_randomization=cfg.domain_randomization,
+            action=spec.action,
         )
         for i in range(cfg.num_envs)
     ]
@@ -739,8 +780,9 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
         if cfg.eval_interval > 0
         else ", eval=off"
     )
+    action_note = f", action={spec.action}" if spec.action is not None else ""
     print(
-        f"[ItWalks CleanRL PPO] Training '{spec.display_name}' ({spec.name}) | "
+        f"[ItWalks CleanRL PPO] Training '{spec.display_name}' ({spec.name}{action_note}) | "
         f"obs_mode={resolved_obs_mode}, obs_dim={obs_dim}, act_dim={act_dim}, "
         f"hidden_dim={cfg.hidden_dim}, envs={cfg.num_envs}, steps={cfg.total_timesteps:,}, "
         f"iters={num_iterations}{dr_note}{eval_note}{resume_note}"
@@ -797,12 +839,12 @@ def train_ppo(object_name: str, config: PPOConfig | None = None) -> Path:
                 dones_buf[step] = next_done
 
                 with torch.no_grad():
-                    action, logprob, _, value = agent.get_action_and_value(next_obs)
+                    sampled_action, logprob, _, value = agent.get_action_and_value(next_obs)
                     values_buf[step] = value.flatten()
-                actions_buf[step] = action
+                actions_buf[step] = sampled_action
                 logprobs_buf[step] = logprob
 
-                env_action = np.clip(action.cpu().numpy(), -1.0, 1.0)
+                env_action = np.clip(sampled_action.cpu().numpy(), -1.0, 1.0)
                 raw_next_obs, raw_reward, terminations, truncations, infos = envs.step(env_action)
                 done_np = np.logical_or(terminations, truncations)
 

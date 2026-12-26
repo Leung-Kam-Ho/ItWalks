@@ -22,7 +22,7 @@ from itwalks.ppo import (
     select_policy_action,
     warn_on_ctrlrange_drift,
 )
-from itwalks.registry import ObjectSpec, ObsMode, validate_obs_mode
+from itwalks.registry import ObjectSpec, ObsMode, format_cli_target, validate_obs_mode
 from itwalks.scene_builder import extract_actuator_labels, extract_ctrlrange
 from itwalks.urdf_inspect import (
     _load_stl_triangles,
@@ -1136,12 +1136,12 @@ def _collect_rollout_poses(
         ckpt_path = (
             Path(checkpoint_path)
             if checkpoint_path is not None
-            else default_checkpoint_path(spec.name, checkpoint_dir)
+            else default_checkpoint_path(spec.name, checkpoint_dir, action=spec.action)
         )
         if not ckpt_path.is_file():
             raise FileNotFoundError(
                 f"No checkpoint found at {ckpt_path}. "
-                f"Train first with `itwalks train {spec.name}`, pass `--random`, "
+                f"Train first with `itwalks train {format_cli_target(spec.name, spec.action)}`, pass `--random`, "
                 f"or pass `--no-rollout` (with optional `--check-limits`)."
             )
         agent, obs_rms, ckpt_meta = load_policy(ckpt_path, device="cpu")
@@ -1288,6 +1288,7 @@ def _exact_min_clearance_over_poses(
 def check_collision(
     target: str | Path,
     *,
+    action: str | None = None,
     checkpoint_path: str | Path | None = None,
     checkpoint_dir: str | Path = "checkpoints",
     steps: int | None = None,
@@ -1341,7 +1342,7 @@ def check_collision(
             f"min_clearance_mm must be finite and >= 0, got {min_clearance_mm!r}."
         )
 
-    source_name, urdf_path, spec = _resolve_inspect_target(target)
+    source_name, urdf_path, spec = _resolve_inspect_target(target, action=action)
     tree = ET.parse(urdf_path)
     root = tree.getroot()
     if root.tag != "robot":

@@ -26,7 +26,14 @@ from itwalks.ppo import (
     train_ppo,
 )
 from itwalks.race import run_race
-from itwalks.registry import ObsMode, get_objects_dir, list_objects
+from itwalks.registry import (
+    ObsMode,
+    get_object_spec,
+    get_objects_dir,
+    list_object_actions,
+    list_objects,
+    validate_action_name,
+)
 from itwalks.render import (
     DEFAULT_GIF_FPS,
     DEFAULT_POV_AXIS,
@@ -77,12 +84,28 @@ def list_cmd(
         else:
             status = "untrained"
         typer.echo(f"{spec.name:<18} {spec.format:<6} {status:<18} {spec.caption}")
+        for action_name in list_object_actions(spec.name):
+            action_spec = get_object_spec(spec.name, action=action_name)
+            action_ckpt = default_checkpoint_path(spec.name, checkpoint_dir, action=action_name)
+            if action_ckpt.is_file():
+                action_meta = torch.load(action_ckpt, map_location="cpu", weights_only=False)
+                action_dist = float(action_meta.get("mean_distance", 0.0))
+                action_status = f"trained ({action_dist:+.2f}m)"
+            else:
+                action_status = "untrained"
+            action_label = f"  └─ {action_name}"
+            typer.echo(f"{action_label:<18} {'action':<6} {action_status:<18} {action_spec.caption}")
     typer.echo("\nTip: You can also train any procedural blob on the fly, e.g. `random_blob_4`.")
 
 
 @app.command("train")
 def train_cmd(
     object_name: str = typer.Argument(..., help="Object name (e.g. laptop, 3d_printer, random_blob_4)."),
+    action: str | None = typer.Option(
+        None,
+        "--action",
+        help="Optional named action under objects/<object>/actions/<action>/ (e.g. hop, wave).",
+    ),
     steps: int | None = typer.Option(None, help="Total training timesteps (defaults to object's default_steps)."),
     envs: int | None = typer.Option(
         None,
@@ -143,9 +166,7 @@ def train_cmd(
     ),
 ) -> None:
     """Train an object to walk using CleanRL-style PPO."""
-    from itwalks.registry import get_object_spec
-
-    spec = get_object_spec(object_name)
+    spec = get_object_spec(object_name, action=action)
     resolved_steps, resolved_envs, resolved_hidden_dim = resolve_object_ppo_defaults(
         spec,
         steps=steps,
@@ -164,6 +185,7 @@ def train_cmd(
         device=device,
         checkpoint_dir=checkpoint_dir,
         checkpoint_metric=checkpoint_metric,
+        action=spec.action,
         obs_mode=obs_mode,
         eval_interval=eval_interval,
         eval_seeds=eval_seeds,
@@ -178,6 +200,11 @@ def train_cmd(
 @app.command("eval")
 def eval_cmd(
     object_name: str = typer.Argument(..., help="Object name to watch in the live MuJoCo viewer."),
+    action: str | None = typer.Option(
+        None,
+        "--action",
+        help="Optional named action under objects/<object>/actions/<action>/.",
+    ),
     checkpoint: Path | None = typer.Option(None, help="Explicit path to a .pt checkpoint."),
     checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
     steps: int = typer.Option(1000, help="Number of control steps to play."),
@@ -195,6 +222,7 @@ def eval_cmd(
     """Watch a trained object live in the interactive 3D MuJoCo viewer."""
     evaluate_interactive(
         object_name=object_name,
+        action=action,
         checkpoint_path=checkpoint,
         checkpoint_dir=checkpoint_dir,
         steps=steps,
@@ -209,6 +237,11 @@ def eval_cmd(
 def bench_cmd(
     object_name: str = typer.Argument(
         ..., help="Object name to benchmark (e.g. laptop, desk_lamp, random_blob_4)."
+    ),
+    action: str | None = typer.Option(
+        None,
+        "--action",
+        help="Optional named action under objects/<object>/actions/<action>/.",
     ),
     seeds: int = typer.Option(10, "--seeds", min=1, help="Number of evaluation seeds (0..seeds-1)."),
     steps: int | None = typer.Option(
@@ -277,6 +310,7 @@ def bench_cmd(
     """Run headless multi-seed benchmark, servo telemetry, and stability audit."""
     result = benchmark_object(
         object_name=object_name,
+        action=action,
         seeds=seeds,
         steps=steps,
         checkpoint_path=checkpoint,
@@ -301,9 +335,14 @@ def bench_cmd(
 @app.command("render")
 def render_cmd(
     object_name: str = typer.Argument(..., help="Object name to render."),
+    action: str | None = typer.Option(
+        None,
+        "--action",
+        help="Optional named action under objects/<object>/actions/<action>/.",
+    ),
     out: Path | None = typer.Option(
         None,
-        help="Output video path (.mp4 or .gif; default: renders/<object>.mp4).",
+        help="Output video path (.mp4 or .gif; default: renders/<object>[_<action>].mp4).",
     ),
     checkpoint: Path | None = typer.Option(None, help="Explicit path to a .pt checkpoint."),
     checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
@@ -362,10 +401,13 @@ def render_cmd(
     ),
 ) -> None:
     """Render an MP4 or optimized palette GIF of a single object walking."""
-    output_path = out if out is not None else Path("renders") / f"{object_name}.mp4"
     try:
+        validated_action = validate_action_name(action) if action is not None else None
+        default_stem = f"{object_name}_{validated_action}" if validated_action is not None else object_name
+        output_path = out if out is not None else Path("renders") / f"{default_stem}.mp4"
         render_object_video(
             object_name=object_name,
+            action=validated_action,
             output_path=output_path,
             checkpoint_path=checkpoint,
             checkpoint_dir=checkpoint_dir,
@@ -387,7 +429,7 @@ def render_cmd(
             pov_body=pov,
             pov_axis=pov_axis,
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, KeyError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -448,8 +490,13 @@ def generate_blob_cmd(
 @app.command("export")
 def export_cmd(
     object_name: str = typer.Argument(..., help="Object name to export (e.g. laptop, desk_lamp_st3215)."),
+    action: str | None = typer.Option(
+        None,
+        "--action",
+        help="Optional named action under objects/<object>/actions/<action>/.",
+    ),
     out: Path | None = typer.Option(
-        None, "--out", "-o", help="Output directory (default: exports/<object>)."
+        None, "--out", "-o", help="Output directory (default: exports/<object>[/<action>])."
     ),
     checkpoint: Path | None = typer.Option(None, help="Explicit path to a .pt checkpoint."),
     checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
@@ -457,11 +504,13 @@ def export_cmd(
     """Export a trained policy to dependency-free C99, JSON, and Python files."""
     result = export_policy(
         object_name=object_name,
+        action=action,
         output_dir=out,
         checkpoint_path=checkpoint,
         checkpoint_dir=checkpoint_dir,
     )
-    typer.echo(f"Exported {result.object_name} ({result.obs_mode}) -> {result.output_dir}")
+    action_label = f" action={result.action}" if result.action is not None else ""
+    typer.echo(f"Exported {result.object_name}{action_label} ({result.obs_mode}) -> {result.output_dir}")
     for file_path in result.files:
         typer.echo(f"  - {file_path.name}")
 
@@ -622,6 +671,11 @@ def check_collision_cmd(
         ...,
         help="Registered URDF object name (e.g. real_desk_lamp, desk_lamp_st3215) or path to a .urdf file.",
     ),
+    action: str | None = typer.Option(
+        None,
+        "--action",
+        help="Optional named action under objects/<object>/actions/<action>/.",
+    ),
     checkpoint: Path | None = typer.Option(
         None, "--checkpoint", help="Explicit path to a .pt checkpoint."
     ),
@@ -706,6 +760,7 @@ def check_collision_cmd(
     try:
         result = check_collision(
             target=target,
+            action=action,
             checkpoint_path=checkpoint,
             checkpoint_dir=checkpoint_dir,
             steps=steps,
