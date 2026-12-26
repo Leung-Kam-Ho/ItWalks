@@ -280,8 +280,10 @@ uv run itwalks render desk_lamp --torque-hud --out renders/desk_lamp_torque_hud.
 uv run itwalks render desk_lamp_st3215 --torque-hud --servo st3215-hs --out renders/desk_lamp_st3215_torque_hud.mp4
 
 # Export an optimized palette GIF directly with onboard camera PiP inside the lamp shade
-uv run itwalks render real_desk_lamp --pov cone_shade_1 --pov-axis +z --torque-hud --servo st3215-hs --out renders/real_desk_lamp_pov.gif
+uv run itwalks render real_desk_lamp --steps 200 --pov cone_shade_1 --pov-axis +z --torque-hud --servo st3215-hs --title "Real CAD Desk Lamp — Onboard Camera PiP" --out assets/real_desk_lamp_pov.gif
 ```
+
+![Direct GIF export with onboard camera PiP (`--pov cone_shade_1 --pov-axis +z`) and live ST3215-HS torque HUD](assets/real_desk_lamp_pov.gif)
 
 ### `itwalks race <object_1> <object_2> [...]`
 Pit multiple objects side-by-side in one combined MuJoCo race arena, print final standings, and export an MP4.
