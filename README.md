@@ -84,9 +84,12 @@ Checkpoints are saved locally as plain PyTorch `.pt` files in `checkpoints/<obje
 
 ### 4. Inspect the MuJoCo Environment (Before & During Training)
 
-**Before training** — preview an object's joints, contacts, and physics with `--random` (drives every hinge/drawer with smooth sine waves):
+**Before training** — poke joints interactively in the browser playground or preview with `--random` (drives every hinge/drawer with smooth sine waves):
 
 ```bash
+# Interactive web-based MuJoCo playground with dynamic joint sliders (no mjpython needed):
+uv run itwalks playground real_desk_lamp
+
 # Live interactive 3D MuJoCo viewer (orbit, zoom, Space to pause, Ctrl+right-click to drag)
 # Works directly on macOS (auto-launches via mjpython), Linux, and Windows:
 uv run itwalks eval office_chair --random
@@ -154,6 +157,19 @@ List all registered objects, their format (`urdf` / `mjcf`), training status, an
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `--checkpoint-dir PATH` | `checkpoints` | Root directory where trained checkpoints are stored |
+
+### `itwalks playground <object_name>`
+Launch a lightweight local web UI streaming live MuJoCo frames with dynamically generated joint sliders (`[ctrl_low, ctrl_high]`), orbit/zoom camera controls, reset/zero/pause controls, and live joint position & torque readouts. Works on macOS, Linux, and Windows without requiring `mjpython`.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--host HOST` | `127.0.0.1` | Local interface to bind the web server |
+| `--port INT` | `8765` | TCP port (`0` picks an ephemeral port) |
+| `--width INT` / `--height INT` | `960` / `600` | Rendered viewport resolution |
+| `--fps INT` | `30` | Target MJPEG stream frame rate |
+| `--servo PRESET` | `None` | Optional servo preset (e.g. `st3215-hs`, `xl430`) for torque bar limits |
+| `--seed INT` | `0` | Initial reset seed |
+| `--open / --no-open` | `--open` | Automatically open the playground URL in your browser |
 
 ### `itwalks train <object_name>`
 Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-style PPO.

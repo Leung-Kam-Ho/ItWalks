@@ -19,6 +19,14 @@ from itwalks.collision_audit import (
     format_collision_audit_report,
 )
 from itwalks.export import export_policy
+from itwalks.playground import (
+    DEFAULT_PLAYGROUND_FPS,
+    DEFAULT_PLAYGROUND_HEIGHT,
+    DEFAULT_PLAYGROUND_HOST,
+    DEFAULT_PLAYGROUND_PORT,
+    DEFAULT_PLAYGROUND_WIDTH,
+    run_playground,
+)
 from itwalks.ppo import (
     PPOConfig,
     default_checkpoint_path,
@@ -733,6 +741,72 @@ def check_collision_cmd(
 
     if not result.ok:
         raise typer.Exit(code=1)
+
+
+@app.command("playground")
+def playground_cmd(
+    object_name: str = typer.Argument(
+        ..., help="Object name to open in the interactive web playground (e.g. real_desk_lamp)."
+    ),
+    host: str = typer.Option(
+        DEFAULT_PLAYGROUND_HOST,
+        "--host",
+        help="Local interface to bind the playground web server.",
+    ),
+    port: int = typer.Option(
+        DEFAULT_PLAYGROUND_PORT,
+        "--port",
+        min=0,
+        max=65535,
+        help="TCP port for the local web UI (0 picks a free ephemeral port).",
+    ),
+    width: int = typer.Option(
+        DEFAULT_PLAYGROUND_WIDTH,
+        "--width",
+        min=64,
+        help="Rendered viewport width in pixels.",
+    ),
+    height: int = typer.Option(
+        DEFAULT_PLAYGROUND_HEIGHT,
+        "--height",
+        min=64,
+        help="Rendered viewport height in pixels.",
+    ),
+    fps: int = typer.Option(
+        DEFAULT_PLAYGROUND_FPS,
+        "--fps",
+        min=1,
+        max=120,
+        help="Target MJPEG stream frame rate.",
+    ),
+    servo: str | None = typer.Option(
+        None,
+        "--servo",
+        help="Optional servo preset (e.g. st3215-hs, xl430) for live torque bar limits.",
+    ),
+    seed: int = typer.Option(0, "--seed", help="Initial reset seed."),
+    open_browser: bool = typer.Option(
+        True,
+        "--open/--no-open",
+        help="Automatically open the playground URL in your default browser.",
+    ),
+) -> None:
+    """Launch an interactive web-based MuJoCo playground with dynamic joint sliders."""
+    try:
+        run_playground(
+            object_name=object_name,
+            host=host,
+            port=port,
+            width=width,
+            height=height,
+            fps=fps,
+            servo=servo,
+            seed=seed,
+            open_browser=open_browser,
+        )
+    except (FileNotFoundError, KeyError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 if __name__ == "__main__":
