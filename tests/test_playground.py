@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import shutil
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -18,6 +22,7 @@ from typer.testing import CliRunner
 
 from itwalks.cli import app
 from itwalks.playground import (
+    _PLAYGROUND_HTML,
     CAMERA_PRESETS,
     MAX_CAMERA_DISTANCE,
     MAX_CAMERA_ELEVATION,
@@ -1110,3 +1115,22 @@ def test_playground_multi_action_http_and_websocket_switching(tmp_path: Path) ->
     finally:
         hub.close()
         session.close()
+
+
+def test_playground_embedded_javascript_has_valid_syntax() -> None:
+    match = re.search(r"<script>(.*?)</script>", _PLAYGROUND_HTML, re.DOTALL)
+    assert match is not None
+    js = match.group(1)
+
+    # Guard against non-raw Python string literals turning "\n" into a literal newline inside JS.
+    assert 'join("\\n")' in js
+
+    node = shutil.which("node")
+    if node is not None:
+        with tempfile.NamedTemporaryFile(suffix=".js", mode="w", encoding="utf-8") as tmp:
+            tmp.write(js)
+            tmp.flush()
+            proc = subprocess.run(
+                [node, "--check", tmp.name], check=False, capture_output=True, text=True
+            )
+            assert proc.returncode == 0, f"Invalid embedded JS:\n{proc.stderr}"

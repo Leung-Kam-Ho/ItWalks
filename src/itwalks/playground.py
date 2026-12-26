@@ -1489,7 +1489,8 @@ def create_playground_app(
         await websocket.accept()
         held_policy_by_ws: str | None = None
         try:
-            await websocket.send_json({"type": "state", "state": session.get_state()})
+            initial_state = await asyncio.to_thread(session.get_state)
+            await websocket.send_json({"type": "state", "state": initial_state})
             while True:
                 msg = await websocket.receive_json()
                 if not isinstance(msg, dict):
@@ -1501,7 +1502,8 @@ def create_playground_app(
                     policy_name = str(raw_name) if raw_name is not None else None
                     resume_if_paused = bool(msg.get("resume_if_paused", True))
                     try:
-                        state = session.set_policy_active(
+                        state = await asyncio.to_thread(
+                            session.set_policy_active,
                             active,
                             name=policy_name,
                             resume_if_paused=resume_if_paused,
@@ -1515,12 +1517,13 @@ def create_playground_app(
                     except (TypeError, ValueError) as exc:
                         await websocket.send_json({"type": "error", "detail": str(exc)})
                 elif msg_type == "ping":
-                    await websocket.send_json({"type": "pong", "state": session.get_state()})
+                    pong_state = await asyncio.to_thread(session.get_state)
+                    await websocket.send_json({"type": "pong", "state": pong_state})
         except WebSocketDisconnect:
             pass
         finally:
             if held_policy_by_ws is not None:
-                session.set_policy_active(False, name=held_policy_by_ws)
+                await asyncio.to_thread(session.set_policy_active, False, name=held_policy_by_ws)
 
     return app
 
@@ -1761,7 +1764,7 @@ def run_playground(
         session.close()
 
 
-_PLAYGROUND_HTML = """<!doctype html>
+_PLAYGROUND_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -2080,6 +2083,7 @@ _PLAYGROUND_HTML = """<!doctype html>
     padding: 7px 9px;
     border-radius: 7px;
     word-break: break-word;
+    white-space: pre-line;
   }
   .policy-banner.show { display: block; }
   .policy-banner.warn {
