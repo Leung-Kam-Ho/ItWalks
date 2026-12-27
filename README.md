@@ -204,7 +204,7 @@ uv run itwalks playground real_desk_lamp --policy zero_shot=checkpoints/desk_lam
 [ItWalks Playground] Loaded 4 policies (deterministic):
   [1] default   <- checkpoints/real_desk_lamp/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
   [2] get_up    <- checkpoints/real_desk_lamp/get_up/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
-  [3] hop_back  <- checkpoints/real_desk_lamp/hop_back/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+  [3] hop_back  <- checkpoints/real_desk_lamp/hop_back/best.pt (obs_mode=imu, phase_clock=1.2/2.4 Hz)
   [4] nod       <- checkpoints/real_desk_lamp/nod/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
 [ItWalks Playground] Hold any action button (keys 1-4 or Space) to run closed-loop inference. Press Ctrl+C to stop.
 ```

@@ -513,3 +513,99 @@ def compute_reward(ctx):
         assert any(u < 0.5 for u in uprights)
     finally:
         get_up_env.close()
+
+
+def test_real_desk_lamp_hop_back_reward_and_guards() -> None:
+    """real_desk_lamp hop_back enforces frame-0 startup slew, q[1] STL guard, and -X hop shaping."""
+    spec = get_object_spec("real_desk_lamp", action="hop_back")
+    assert spec.phase_clock_hz == (1.2, 2.4)
+    assert spec.default_steps == 2_000_000
+
+    env = ItWalksEnv(spec, domain_randomization=False)
+    try:
+        env.set_train_progress(1.0)
+
+        # Frame-0 startup guard: an aggressive step-0 command is penalized strictly more than a
+        # neutral action aligned with q=[0, 0, 0] (ctrlrange midpoints differ from q=0).
+        lo = np.array([-1.1, -1.25, -1.85], dtype=np.float32)
+        hi = np.array([1.1, 0.78, 0.85], dtype=np.float32)
+        q_zero_act = (2.0 * (0.0 - lo) / (hi - lo) - 1.0).astype(np.float32)
+        aggressive_act = np.array([1.0, -1.0, -1.0], dtype=np.float32)
+
+        env.reset(seed=0)
+        _, rew_safe, term_safe, _, info_safe = env.step(q_zero_act)
+        assert np.isfinite(rew_safe)
+        assert not term_safe
+        for key in (
+            "back_dist",
+            "st3215_env_max",
+            "bulb_fwd_cos",
+            "base_z",
+            "base_in_air",
+            "upright",
+            "yaw_cos",
+        ):
+            assert key in info_safe
+            assert np.isfinite(float(info_safe[key]))
+
+        env.reset(seed=0)
+        _, rew_spike, _, _, info_spike = env.step(aggressive_act)
+        assert np.isfinite(rew_spike)
+        assert info_spike["st3215_env_max"] > info_safe["st3215_env_max"]
+        assert rew_safe > rew_spike
+
+        # Exact-STL q[1] self-collision guard: pushing q[1] past 0.68 rad incurs a steep penalty
+        # relative to a safe q[1] posture at the same sim time and zero joint velocity.
+        import mujoco
+
+        from itwalks.rewards import RewardContext
+
+        reward_fn = env._reward_fn
+        assert reward_fn is not None
+
+        def _eval_state(qpos_joints: list[float], base_vx: float, base_z: float, sim_t: float) -> float:
+            env.reset(seed=0)
+            env.data.time = sim_t
+            env.data.qpos[env.obj_slice.root_qpos_adr + 2] = base_z
+            env.data.qpos[env.obj_slice.joint_qpos_adrs] = np.asarray(qpos_joints, dtype=np.float64)
+            env.data.qvel[:] = 0.0
+            env.data.qvel[env.obj_slice.root_qvel_adr + 0] = base_vx
+            env.data.qfrc_actuator[:] = 0.0
+            mujoco.mj_forward(env.model, env.data)
+            pos = env.data.qpos[env.obj_slice.root_qpos_adr : env.obj_slice.root_qpos_adr + 3].copy()
+            root_rot = env.data.xmat[env.obj_slice.root_body_id].reshape(3, 3).copy()
+            ctx = RewardContext(
+                model=env.model,
+                data=env.data,
+                obj_slice=env.obj_slice,
+                spec=spec,
+                action=q_zero_act,
+                prev_action=q_zero_act,
+                pos=pos,
+                prev_pos=pos.copy(),
+                start_x=0.0,
+                dt=0.02,
+                step_count=50,
+                forward_vel=base_vx,
+                lateral_vel=0.0,
+                root_rot=root_rot,
+                upright=float(root_rot[2, 2]),
+                heading_cos=float(root_rot[0, 0]),
+                joint_pos=np.asarray(qpos_joints, dtype=np.float64),
+                joint_vel=np.zeros(3, dtype=np.float64),
+                train_progress=1.0,
+            )
+            rew, _, _ = reward_fn(ctx)
+            return float(rew)
+
+        rew_q1_safe = _eval_state([0.0, 0.55, -1.45], base_vx=0.0, base_z=0.014, sim_t=0.80)
+        rew_q1_coll = _eval_state([0.0, 0.78, -1.45], base_vx=0.0, base_z=0.014, sim_t=0.80)
+        assert rew_q1_safe > rew_q1_coll + 5.0
+
+        # During the hop window (phase ~0.40 at 1.2 Hz -> t ~0.33 s), airborne backward velocity
+        # (-X) scores strictly higher than forward velocity (+X).
+        rew_back = _eval_state([0.0, -0.40, -0.90], base_vx=-0.80, base_z=0.10, sim_t=0.33)
+        rew_fwd = _eval_state([0.0, -0.40, -0.90], base_vx=+0.80, base_z=0.10, sim_t=0.33)
+        assert rew_back > rew_fwd
+    finally:
+        env.close()
