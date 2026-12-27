@@ -18,6 +18,7 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
 2. **Servo Load Audit & Co-Design (`desk_lamp_st3215`)** — Audit peak torque, speed, linear envelope, and thermal RMS against real **Feetech ST3215-HS (12 V)** servos (`itwalks bench --servo st3215-hs`), co-design link masses, arm lengths, and rearward base CoM to a buildable `0.735 kg` spec ([`BUILD.md`](objects/desk_lamp_st3215/BUILD.md), [`docs/PAPER.md`](docs/PAPER.md)) until all 3 joints pass **`OK`**, and export CAD reference `.step` parts (`itwalks export-step desk_lamp_st3215`).
 3. **Real CAD Design — Zero-Shot Transfer (`real_desk_lamp`)** — Design the full 23-part mechanical assembly in Fusion 360 (real ST3215-HS servos, yellow 3D-printed base & cone shade with a `14.3 g` bulb, black 15%-infill mounts & twin-tube stabilizers, `8 mm` carbon-fiber tubes, `106 g` poured white silicone foot, `166 g` rear 3S LiPo, and active `h30_imu_1`) and test `desk_lamp_st3215`'s policy **zero-shot (`0` retraining)** (`+2.38 m` max / `+10.7 cm` lift on surviving rollouts, exposing `1.9%` launch-envelope overload and `5/10` survival under the real CAD geometry).
 4. **Real CAD — Dedicated Training (`real_desk_lamp`)** — Train directly on [`objects/real_desk_lamp/`](objects/real_desk_lamp/) with an all-phase forward camera horizon reward, launch-then-tuck `1.0 Hz` phasing, and phase-aware thermal/envelope shaping to eliminate all zero-shot instability and torque-envelope spikes, achieving **`10/10` survival**, **`OK / OK / OK`** (`1.78 N·m` peak, `0.0%` saturation, `0.0%` envelope violations, `0` STL self-collisions), **`+2.55 m` / 8 s**, **`+12.8 cm` lift** (beating even the primitive `desk_lamp_st3215`), and forward camera stabilization (`bulb_fwd_cos = 0.971`, `-4.0°` settle pitch).
+5. **Multi-Action Self-Righting (`real_desk_lamp --action get_up`)** — Train an on-demand recovery policy ([`objects/real_desk_lamp/actions/get_up/`](objects/real_desk_lamp/actions/get_up/)) using a custom `reset_state` hook that stands the lamp cleanly back onto its silicone base from flat back-falls, oblique rolled back-falls, and `180°` upside-down tumbles in **`0.62–0.82 s`** (**`10/10`** recovery, **`OK / OK / OK`** on Feetech ST3215-HS with `0.0%` saturation, `0.0%` envelope violations, `0.20 / 0.32 / 0.05 N·m` RMS, and **`0` STL self-collisions**), auto-discovered as a hold-to-run button alongside `default`, `hop_back`, and `nod` in `uv run itwalks playground real_desk_lamp --servo st3215-hs`.
 
 | 1. Sim POC (`desk_lamp`, `2.62 kg`) | 2. Servo Audit & Co-Design (`desk_lamp_st3215`, `0.735 kg`) |
 | :---: | :---: |
@@ -26,6 +27,18 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
 | **3. Real Fusion 360 CAD — Zero-Shot (`real_desk_lamp`, `0.701 kg`)** | **4. Real Fusion 360 CAD — Trained (`real_desk_lamp`, `0.701 kg`)** |
 | ![Stage 3: 23-part Fusion 360 CAD desk lamp running desk_lamp_st3215 policy zero-shot with live ST3215-HS torque HUD](assets/real_desk_lamp_zeroshot.gif) | ![Stage 4: Trained 23-part Fusion 360 CAD desk lamp with 8 mm carbon tubes, 14.3 g bulb, active H30 IMU, level forward camera, and live ST3215-HS torque HUD](assets/real_desk_lamp_cad.gif) |
 | Peak `1.85 N·m` · RMS `0.66 / 0.58 N·m` · `1.9%` env out<br>`+10.7 cm` lift · `+2.38 m` / 8 s *(5/10 surv)* · **Zero-shot (`0` retraining)** | Peak **`1.78 N·m`** (`0%` sat) · RMS **`0.58 / 0.50 N·m`** · **`2.96 W`**<br>**`+12.8 cm`** lift · **`+2.55 m`** / 8 s · `0.97` gaze · **`OK ×3` (`0%` env out) · `0` self-collisions** |
+
+| **5. Multi-Pose Self-Righting (`real_desk_lamp --action get_up`) — Flat Back-Fall · Rolled Back-Fall · Upside-Down Folded · `180°` Inverted** |
+| :---: |
+| ![Stage 5: 4-pose self-righting recovery for real_desk_lamp from flat back-fall, rolled back-fall, upside-down folded tumble, and dead 180-degree inverted poses with live ST3215-HS torque HUD](assets/real_desk_lamp_get_up.gif) |
+| **10/10 recovery** in **`0.62–0.82 s`** · Peak **`1.62 N·m`** (`0%` sat) · RMS **`0.20 / 0.32 / 0.05 N·m`** · `ENV_MAX` **`0.97 / 0.74 / 0.70`** · **`OK ×3` (`0%` env out) · `0` STL self-collisions (`6.67 mm` min clearance)** |
+
+<details>
+<summary>View Feetech ST3215-HS (12 V) Torque–Speed Envelope Audit for <code>get_up</code> (10 seeds, 2,500 steps)</summary>
+
+![ST3215-HS Torque-Speed Envelope for real_desk_lamp get_up](assets/real_desk_lamp_get_up_envelope.png)
+
+</details>
 
 ---
 
@@ -187,11 +200,12 @@ uv run itwalks playground real_desk_lamp --policy zero_shot=checkpoints/desk_lam
 **Sample output (`uv run itwalks playground real_desk_lamp --servo st3215-hs`):**
 ```text
 [ItWalks Playground] Serving 'Real CAD desk lamp (ST3215-HS)' (real_desk_lamp, 3 joint(s)) at http://127.0.0.1:8765/
-[ItWalks Playground] Loaded 3 policies (deterministic):
+[ItWalks Playground] Loaded 4 policies (deterministic):
   [1] default   <- checkpoints/real_desk_lamp/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
-  [2] hop_back  <- checkpoints/real_desk_lamp/hop_back/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
-  [3] nod       <- checkpoints/real_desk_lamp/nod/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
-[ItWalks Playground] Hold any action button (keys 1-3 or Space) to run closed-loop inference. Press Ctrl+C to stop.
+  [2] get_up    <- checkpoints/real_desk_lamp/get_up/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+  [3] hop_back  <- checkpoints/real_desk_lamp/hop_back/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+  [4] nod       <- checkpoints/real_desk_lamp/nod/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
+[ItWalks Playground] Hold any action button (keys 1-4 or Space) to run closed-loop inference. Press Ctrl+C to stop.
 ```
 
 ### `itwalks train <object_name>`
@@ -620,6 +634,7 @@ def compute_reward(ctx: RewardContext):
 - **Auto-discovered**: `ItWalksEnv` automatically loads `objects/<name>/reward.py` if present (or a custom filename via `reward: my_reward.py` in `object.yaml`); otherwise it uses `default_reward`. See [`objects/desk_lamp/reward.py`](objects/desk_lamp/reward.py) (and its step-by-step case study in [`objects/desk_lamp/TUNING.md`](objects/desk_lamp/TUNING.md)) or [`objects/desk_lamp_st3215/reward.py`](objects/desk_lamp_st3215/reward.py) for complete examples.
 - **Available on `ctx` (`RewardContext`)**: `pos`, `prev_pos`, `forward_vel`, `lateral_vel`, `action`, `prev_action`, `upright`, `heading_cos`, `root_rot`, `joint_pos`, `joint_vel`, `step_count`, `dt`, `start_x`, `train_progress` (`0.0 → 1.0` during fresh PPO training, `1.0` during eval/bench/`--resume`), plus raw `model`, `data`, `obj_slice`, and `spec`.
 - **Return formats**: `float` (reward only), `(reward, terminated)`, or `(reward, terminated, extra_info)`.
+- **Optional custom initial state (`reset_state`)**: A `reward.py` module may also define `reset_state(model, data, obj_slice, np_random)` to customize episode resets (for example, spawning tipped over onto the floor in [`objects/real_desk_lamp/actions/get_up/reward.py`](objects/real_desk_lamp/actions/get_up/reward.py) to train ST3215-HS-compliant self-righting).
 
 #### Multiple Named Actions per Object (`actions/<action>/`)
 

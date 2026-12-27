@@ -466,3 +466,50 @@ def compute_reward(ctx):
         assert rew_hi == pytest.approx(1.0)
     finally:
         env.close()
+
+
+def test_custom_reward_reset_state_hook_and_get_up_action(tmp_path: Path) -> None:
+    """reward.py may optionally define reset_state(model, data, obj_slice, np_random)."""
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="reset_hook_laptop", objects_dir=tmp_path)
+    (dest / "reward.py").write_text(
+        """from __future__ import annotations
+
+def reset_state(model, data, obj_slice, np_random):
+    data.qpos[obj_slice.root_qpos_adr + 2] = 0.75
+
+def compute_reward(ctx):
+    return float(ctx.pos[2]), False
+""",
+        encoding="utf-8",
+    )
+    spec = get_object_spec("reset_hook_laptop", objects_dir=tmp_path)
+    env = ItWalksEnv(spec)
+    try:
+        env.reset(seed=0)
+        assert float(env.data.qpos[env.obj_slice.root_qpos_adr + 2]) == pytest.approx(0.75)
+        assert float(env.data.time) == pytest.approx(0.0)
+    finally:
+        env.close()
+
+    # Non-callable reset_state raises TypeError.
+    (dest / "reward.py").write_text(
+        "reset_state = 123\ndef compute_reward(ctx):\n    return 0.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(TypeError, match="reset_state"):
+        ItWalksEnv(spec)
+
+    # real_desk_lamp get_up action spawns fallen states cleanly without early fall termination.
+    get_up_env = ItWalksEnv("real_desk_lamp", action="get_up", domain_randomization=False)
+    try:
+        uprights = []
+        for seed in range(5):
+            get_up_env.reset(seed=seed)
+            _, rew, term, _, info = get_up_env.step(np.zeros(get_up_env.act_dim, dtype=np.float32))
+            assert np.isfinite(rew)
+            assert not term
+            uprights.append(float(info["upright"]))
+        assert any(u < 0.5 for u in uprights)
+    finally:
+        get_up_env.close()

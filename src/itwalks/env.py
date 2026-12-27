@@ -19,7 +19,7 @@ from itwalks.registry import (
     validate_obs_mode,
     validate_phase_clock_hz,
 )
-from itwalks.rewards import RewardContext, evaluate_reward, load_reward_fn
+from itwalks.rewards import RewardContext, evaluate_reward, load_reward_and_reset_fns
 from itwalks.scene_builder import (
     build_single_object_model,
     compute_object_observation,
@@ -110,7 +110,7 @@ class ItWalksEnv(gym.Env):
         self._train_progress: float = 1.0
         self.prev_pos = np.zeros(3, dtype=np.float64)
         self.start_x = 0.0
-        self._reward_fn = load_reward_fn(self.spec_obj)
+        self._reward_fn, self._reset_fn = load_reward_and_reset_fns(self.spec_obj)
 
         # Precompute observation slice indices for IMU channels (projected gravity + gyro).
         obs_layout = describe_observation_layout(
@@ -333,32 +333,37 @@ class ItWalksEnv(gym.Env):
 
         mujoco.mj_resetData(self.model, self.data)
 
-        # Small random perturbation to internal joints (clamped to limits) & root yaw.
-        if len(self.obj_slice.joint_qpos_adrs) > 0:
-            noise = self.np_random.uniform(-0.02, 0.02, size=len(self.obj_slice.joint_qpos_adrs))
-            q = self.data.qpos[self.obj_slice.joint_qpos_adrs] + noise
-            if np.any(self._joint_limited):
-                q = np.where(
-                    self._joint_limited,
-                    np.clip(q, self._joint_low, self._joint_high),
-                    q,
-                )
-            self.data.qpos[self.obj_slice.joint_qpos_adrs] = q
+        if self._reset_fn is not None:
+            self._reset_fn(self.model, self.data, self.obj_slice, self.np_random)
+        else:
+            # Small random perturbation to internal joints (clamped to limits) & root yaw.
+            if len(self.obj_slice.joint_qpos_adrs) > 0:
+                noise = self.np_random.uniform(-0.02, 0.02, size=len(self.obj_slice.joint_qpos_adrs))
+                q = self.data.qpos[self.obj_slice.joint_qpos_adrs] + noise
+                if np.any(self._joint_limited):
+                    q = np.where(
+                        self._joint_limited,
+                        np.clip(q, self._joint_low, self._joint_high),
+                        q,
+                    )
+                self.data.qpos[self.obj_slice.joint_qpos_adrs] = q
 
-        yaw_noise = float(self.np_random.uniform(-0.05, 0.05))
-        half_yaw = 0.5 * yaw_noise
-        yaw_quat = np.array([np.cos(half_yaw), 0.0, 0.0, np.sin(half_yaw)], dtype=np.float64)
-        root_quat_slice = slice(self.obj_slice.root_qpos_adr + 3, self.obj_slice.root_qpos_adr + 7)
-        base_quat = self.data.qpos[root_quat_slice].copy()
-        perturbed_quat = np.zeros(4, dtype=np.float64)
-        mujoco.mju_mulQuat(perturbed_quat, yaw_quat, base_quat)
-        self.data.qpos[root_quat_slice] = perturbed_quat
+            yaw_noise = float(self.np_random.uniform(-0.05, 0.05))
+            half_yaw = 0.5 * yaw_noise
+            yaw_quat = np.array([np.cos(half_yaw), 0.0, 0.0, np.sin(half_yaw)], dtype=np.float64)
+            root_quat_slice = slice(
+                self.obj_slice.root_qpos_adr + 3, self.obj_slice.root_qpos_adr + 7
+            )
+            base_quat = self.data.qpos[root_quat_slice].copy()
+            perturbed_quat = np.zeros(4, dtype=np.float64)
+            mujoco.mju_mulQuat(perturbed_quat, yaw_quat, base_quat)
+            self.data.qpos[root_quat_slice] = perturbed_quat
 
-        # Hold neutral/initial poses on position actuators while settling cleanly on the floor.
-        set_neutral_actuator_ctrl(self.model, self.data, self.obj_slice)
-        mujoco.mj_forward(self.model, self.data)
-        for _ in range(RESET_SETTLE_SUBSTEPS):
-            mujoco.mj_step(self.model, self.data)
+            # Hold neutral/initial poses on position actuators while settling cleanly on the floor.
+            set_neutral_actuator_ctrl(self.model, self.data, self.obj_slice)
+            mujoco.mj_forward(self.model, self.data)
+            for _ in range(RESET_SETTLE_SUBSTEPS):
+                mujoco.mj_step(self.model, self.data)
 
         # Reset simulation time to 0.0 so phase_clock aligns with exported runners, and refresh
         # derived kinematics/contacts to match post-settling qpos/qvel.
