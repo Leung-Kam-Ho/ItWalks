@@ -1,7 +1,7 @@
-caption: 1 Hz ST3215-HS backward Pixar hop along -X with level forward gaze
-default_steps: 1500000
+caption: 1.2 Hz ST3215-HS high-arc backward Pixar hop along -X with level forward gaze
+default_steps: 2000000
 default_envs: 16
 phase_clock_hz:
-- 1.0
-- 2.0
+- 1.2
+- 2.4
 camera_distance: 1.65
