@@ -1,21 +1,25 @@
-# Teaching a Real Desk Lamp to Hop Like Pixar's *Luxo Jr.* (Beginner's Guide)
+# Teaching a Real Desk Lamp to Hop, Nod, and Get Back Up Like Pixar's *Luxo Jr.* (Beginner's Guide)
 
 **A plain-English walkthrough of [`PAPER.md`](PAPER.md) for university students and reinforcement-learning (RL) beginners.**  
-**Project:** `ItWalks` ([`objects/desk_lamp_st3215`](../objects/desk_lamp_st3215) & [`objects/real_desk_lamp`](../objects/real_desk_lamp)) · **Tools:** MuJoCo, CleanRL PPO, Fusion 360, Feetech ST3215-HS (12 V)
+**Project:** `ItWalks` ([`objects/desk_lamp_st3215`](../objects/desk_lamp_st3215), [`objects/real_desk_lamp`](../objects/real_desk_lamp), & [`objects/real_desk_lamp_dr`](../objects/real_desk_lamp_dr)) · **Tools:** MuJoCo, CleanRL PPO, Fusion 360, Feetech ST3215-HS (12 V)
 
 > [!NOTE]
-> Looking for the full formal equations, exact hardware tables, and complete CAD audit? Read the full technical report in [`PAPER.md`](PAPER.md). This guide explains every idea from scratch using intuition, analogies, and verified numbers from the exact same code and checkpoints.
+> Looking for every full formal equation, exact constant, and complete hardware table? Read the full technical report in [`PAPER.md`](PAPER.md). This guide explains **how every reward function is built from scratch** and walks through the whole sim-to-real pipeline using intuition, analogies, and verified numbers from the exact same code and checkpoints.
 
 ---
 
 ## TL;DR — What Did We Build?
 
-We taught a simulated—and physically buildable—**0.70–0.74 kg desk lamp** powered by **three inexpensive hobby servo motors** to hop forward once per second like Pixar's *Luxo Jr.* using **Reinforcement Learning (PPO)**.
+We taught a simulated—and physically buildable—**0.70–0.74 kg desk lamp** powered by **three inexpensive hobby servo motors** to perform an entire suite of Pixar-style character skills using **Reinforcement Learning (PPO)**:
 
-By the end of the pipeline:
-1. We co-designed a realistic 0.735 kg primitive lamp (`desk_lamp_st3215`) that learns a buoyant **launch-then-tuck** 1.0 Hz hop with **10/10 survival**, **+2.41 m in 8 seconds** (~30.2 cm per hop), **+10.9 cm peak jump height**, **0.0% torque saturation**, and **0.0% motor overload**.
-2. We built a full **23-part 3D-printable Fusion 360 CAD model** (`real_desk_lamp`, 0.701 kg) with 8 mm carbon-fiber tubes, 3D-printed PLA mounts, a 14.3 g bulb, a poured silicone foot pad, a rear 3S LiPo battery, and a real IMU chip (`h30_imu_1`).
-3. Training directly on the 23-part CAD model surpasses even the primitive model—achieving **10/10 survival**, **+2.55 m in 8 seconds** (~31.9 cm per hop), **+12.8 cm peak jump height**, **0.0% torque saturation**, **0.0% motor-envelope violations**, **0 self-collisions**, and a **forward-stabilized head camera** (`bulb_fwd_cos = 0.971`, `-4.0°` settle pitch).
+1. **Co-designed primitive lamp (`desk_lamp_st3215`, 0.735 kg):** Learns a buoyant **launch-then-tuck** 1.0 Hz forward hop with **10/10 survival**, **+2.41 m in 8 seconds** (~30.2 cm per hop), **+10.9 cm peak jump height**, **0.0% torque saturation**, and **0.0% motor overload**.
+2. **Real 23-part 3D-printable Fusion 360 CAD robot (`real_desk_lamp`, 0.701 kg):** Built with 8 mm carbon-fiber tubes, 15%-infill PLA mounts, a 14.3 g bulb, a poured silicone foot pad, a rear 3S LiPo battery, and a real IMU chip (`h30_imu_1`), pre-flight checked with `itwalks inspect-urdf` and exact STL triangle–triangle `itwalks check-collision`.
+3. **Four hardware-feasible skills on the exact same CAD robot (`PASS — OK / OK / OK`, `0` STL collisions):**
+   - **Forward hop (`default`, 1.0 Hz):** **10/10 survival**, **+2.55 m / 8 s (+3.19 m / 10 s)**, **+12.8 cm peak jump height**, forward-stabilized head camera (`bulb_fwd_cos = 0.971` over 8 s, `-4.0°` settle pitch).
+   - **Backward hop (`hop_back`, 1.2 Hz):** Clean single-arc backward hops (**-0.886 m / 10 s**, **+7.3 cm lift**, **0.973 forward gaze**, **6.65 mm** STL clearance) — plus a fascinating physics lesson on why the rear battery makes backward jumping harder than forward jumping!
+   - **Self-righting (`get_up`):** Spawns tipped over (back-falls, oblique falls, and `180°` upside-down tumbles) and stands itself cleanly back up in **0.62–0.82 s** (**10/10**, `0.20 / 0.32 / 0.05 N·m` RMS, `6.67 mm` STL clearance).
+   - **Expressive double-nod (`nod`, 1.0 Hz):** Plants its base rock-solid (`upright = 1.000`, `1.9 cm` drift) while delivering a crisp Pixar "yes!" double-nod (`ENV_MAX = 0.58`, `5.59 mm` STL clearance).
+4. **Sim-to-real stress testing & live browser playground:** Tested under a 10-condition `--sim2real` stress matrix (comparing nominal vs. domain-randomized `real_desk_lamp_dr`) and playable live with hold-to-run switching in `itwalks playground`.
 
 Best of all, the lamp's expressive Pixar-style **pre-jump crouch and level gaze** were *not* hand-animated—they **emerged naturally** from real motor physics and thermal limits!
 
@@ -25,16 +29,16 @@ Best of all, the lamp's expressive Pixar-style **pre-jump crouch and level gaze*
 
 | Term | Plain-English Meaning |
 | :--- | :--- |
-| **RL (Reinforcement Learning)** | Learning by trial and error: an agent tries actions in a simulator, gets a numerical **reward** score after every step, and updates its brain to earn higher total reward over time. |
-| **Policy ($\pi$)** | The robot's "brain"—here, a tiny 2-layer neural network (64 neurons per layer, ~20 KB) that reads sensor numbers and outputs motor target angles 50 times per second. |
-| **PPO (Proximal Policy Optimization)** | A popular, reliable RL algorithm that improves the policy in small, safe steps so training does not blow up. Everything lives in one readable file: [`src/itwalks/ppo.py`](../src/itwalks/ppo.py). |
+| **RL (Reinforcement Learning)** | Learning by trial and error: an agent tries actions in a simulator, receives a numerical **reward** score after every step, and updates its neural network to earn higher total reward over time. |
+| **Policy ($\pi$)** | The robot's "brain"—here, a tiny 2-layer neural network (64 neurons per layer, ~20 KB) that reads 19 sensor numbers and outputs 3 motor target angles 50 times per second. |
+| **PPO (Proximal Policy Optimization)** | A reliable RL algorithm that improves the policy in small, safe steps so training doesn't blow up. Everything lives in one readable file: [`src/itwalks/ppo.py`](../src/itwalks/ppo.py). |
 | **Observation ($\mathbf{o}_t$)** | The list of sensor numbers fed into the neural network at step $t$. |
-| **Reward Shaping** | Designing the step-by-step score function (`reward.py`) so that maximizing points produces the behavior we actually want (clean hopping instead of cheating). |
-| **Curriculum Learning** | Starting easy and gradually turning up the difficulty during training—just like learning to ride a bike with training wheels before taking them off. |
-| **Sim-to-Real** | Making sure a policy trained in a physics simulator (MuJoCo) will actually work on real physical hardware without breaking motors or relying on cheat sensors. |
-| **IMU (Inertial Measurement Unit)** | A tiny chip (like the one in your phone) that measures which way gravity points and how fast the robot is rotating. |
-| **CoM (Center of Mass)** | The balance point of a part or the whole robot. |
-| **Stall Torque & RMS Torque** | **Stall torque** is the maximum twisting force a motor can produce for a brief moment. **RMS (Root-Mean-Square) torque** is the *average heating load* over time—exceeding it for too long overheats the motor. |
+| **Reward Shaping** | Designing the step-by-step score function (`reward.py`) so that maximizing points produces the behavior we actually want (clean hopping, nodding, or standing up instead of cheating). |
+| **Curriculum Learning** | Starting easy and gradually turning up constraint strictness during training—like learning to ride a bike with training wheels before taking them off. |
+| **Domain Randomization (DR)** | Randomly shaking mass, friction, sensor noise, and motor lag during training so the policy learns to survive imperfect real-world hardware. |
+| **Sim-to-Real** | Making sure a policy trained in a physics simulator (MuJoCo) will work on real physical hardware without breaking motors, colliding parts, or relying on cheat sensors. |
+| **IMU (Inertial Measurement Unit)** | A tiny chip (like in your phone) measuring which way gravity points and how fast the robot is rotating. |
+| **Stall Torque & RMS Torque** | **Stall torque** is the maximum twisting force a motor can deliver briefly. **RMS (Root-Mean-Square) torque** is the *average heating load* over time—exceeding it overheats the motor. |
 
 ---
 
@@ -53,123 +57,132 @@ A desk lamp has **no legs, no wheels, and no ankles**. Its heavy round base *is*
 ```
 
 Three physical constraints make this a tough RL problem:
-1. **Underactuated & no side-to-side control:** The three hinges only pitch forward/backward (around the world `+Y` axis). There are **zero motors** to correct sideways tipping (roll) or turning (yaw). If the lamp lands slightly crooked, it tips over.
-2. **Real-world sensors only (no "GPS"):** In simulation, it's tempting to feed the neural network exact $(x, y, z)$ coordinates and ground speed. A real microcontroller (like an ESP32) doesn't have those! So our policy uses `obs_mode: imu`—just **19 numbers** read at **50 Hz** (every 20 ms, with MuJoCo simulating physics at 4 ms substeps):
-   - **Gravity vector in the robot's frame (3 numbers):** Tells the lamp which way is down (tilt & roll), without needing a compass.
-   - **Angular velocity from the gyroscope (3 numbers):** How fast the base is rolling, pitching, or spinning.
+
+1. **Underactuated & no side-to-side control:** The three hinges only pitch forward/backward (around the world `+Y` axis). There are **zero motors** to correct sideways tipping (roll) or turning (yaw). If the lamp lands crooked, it tips over.
+2. **Real-world sensors only (no "GPS"):** Every skill uses `obs_mode: imu`—just **19 numbers** read at **50 Hz** (every 20 ms, with MuJoCo simulating physics at 4 ms substeps):
+   - **Gravity vector in the IMU's frame (3 numbers):** Tells the lamp which way is down (tilt & roll), with no compass.
+   - **Gyroscope angular velocity (3 numbers):** How fast the base is rolling, pitching, or spinning.
    - **Joint angles $\mathbf{q}$ (3 numbers) & joint speeds $\dot{\mathbf{q}}$ (3 numbers):** Read directly from the 3 servo encoders.
    - **Previous action $\mathbf{a}_{t-1}$ (3 numbers):** Helps the network move smoothly instead of jittering.
-   - **Phase clock (4 numbers):** $\sin$ and $\cos$ waves at **1.0 Hz** and **2.0 Hz**—a built-in musical metronome so the lamp knows *when* to crouch, jump, land, and rest.
+   - **Phase clock (4 numbers):** $\sin$ and $\cos$ waves at $(f_1, f_2)$—a built-in musical metronome (`[1.0, 2.0]` Hz for forward hop, nod, and get-up; `[1.2, 2.4]` Hz for backward hop) so the lamp knows *when* to crouch, jump, land, and rest.
 
 > [!TIP]
-> **Why `[1.0, 2.0]` Hz instead of the default `[1.0, 2.5]` Hz?**  
-> A 2.5 Hz wave flips sign every 1 second ($\sin(2\pi \cdot 2.5 \cdot 1) = \sin(5\pi) = 0$, heading downward instead of upward), so the clock only repeats every **2 seconds**. That caused odd and even hops to look different! Using `2.0 Hz` makes the whole metronome repeat cleanly every **1.0 second**, producing identical, steady hops.
+> **Why always pick $f_2 = 2 f_1$ (like `[1.0, 2.0]` or `[1.2, 2.4]` Hz) instead of `[1.0, 2.5]` Hz?**  
+> A 2.5 Hz wave flips sign after 1 second, so the combined clock only repeats every **2 seconds**—causing odd and even hops to look different! Using $f_2 = 2 f_1$ makes the entire metronome repeat cleanly every single hop cycle.
 
-3. **Real hobby servo limits (Feetech ST3215-HS at 12 V):** A cheap ~\$20 serial-bus servo is *not* an infinitely strong video-game motor. Every single joint must obey **four physical laws** simultaneously:
-   - **Max torque (strength limit):** $|\tau| \le 1.96\text{ N}\cdot\text{m}$ *(the simulator also clamps commanded actuator force to $\pm 1.85\text{ N}\cdot\text{m}$ on shoulder/elbow and $\pm 1.40\text{ N}\cdot\text{m}$ on the wrist)*.
+3. **Real hobby servo limits (Feetech ST3215-HS at 12 V):** A ~\$20 serial-bus servo is *not* an infinitely strong video-game motor. Every joint must obey **four physical laws** simultaneously:
+   - **Max torque (strength limit):** $|\tau| \le 1.96\text{ N}\cdot\text{m}$ *(clamped in sim to $\pm 1.85\text{ N}\cdot\text{m}$ on shoulder/elbow and $\pm 1.40\text{ N}\cdot\text{m}$ on the wrist)*.
    - **Max speed (no-load limit):** $|\dot{q}| \le 106\text{ RPM} \approx 11.10\text{ rad/s}$.
-   - **The DC motor speed–torque trade-off (back-EMF triangle):** A DC motor cannot deliver full strength and full speed at the same time—as it spins faster, its available torque drops linearly:
+   - **DC motor speed–torque trade-off (back-EMF triangle):** As a DC motor spins faster, its available torque drops linearly:
      $$u_i(t) = \frac{|\tau_i(t)|}{1.96} + \frac{|\dot{q}_i(t)|}{11.10} \le 1.0$$
      Think of $u_i(t)$ as a "motor stress meter": `0.0` is idle, `1.0` is the absolute physical limit, and anything above `1.0` is physically impossible (**OVERLOAD**).
-   - **Thermal heating limit (30% continuous duty):** Over an entire episode, the root-mean-square (RMS) torque on every joint must stay at or below **30% of stall torque**:
+   - **Thermal heating limit (30% continuous duty):** Over an entire episode, every joint's RMS torque must stay at or below **30% of stall torque**:
      $$\tau_{i,\text{rms}} = \sqrt{\frac{1}{T}\sum_{t=1}^{T} \tau_i(t)^2} \le 0.588\text{ N}\cdot\text{m}$$
-     If a joint exceeds this, the real servo will overheat (**THERMAL WARN**).
+     Exceeding this overheats the real servo (**THERMAL WARN**).
 
 ---
 
 ## 2. Physics Before AI: Designing a Body That *Can* Jump
 
-A common beginner mistake in robotics RL is throwing PPO at a bad mechanical design and hoping the neural network will "figure it out." If physics says a body cannot jump inside motor limits, no RL algorithm can save it.
+A classic beginner mistake in robotics RL is throwing PPO at a bad mechanical design and hoping the AI will "figure it out." If physics says a body cannot jump inside motor limits, no RL algorithm can save it.
 
 ### How Does a Legless Lamp Lift Off the Desk?
 
-When the lamp whips its lighter upper body (mass $m_u$) upward at speed $v_{u,z}$ and then stops it against the joints, upward momentum transfers to the whole robot (base mass $m_b$ + upper mass $m_u$):
+When the lamp whips its lighter upper body (mass $m_u$) upward at speed $v_{u,z}$ and decelerates it against the joints, upward momentum transfers to the whole robot (base mass $m_b$ + upper mass $m_u$):
 
 $$
 v_{\text{cm},z} = \frac{m_u}{m_b + m_u} v_{u,z}, \qquad h_{\text{jump}} \approx \frac{v_{\text{cm},z}^2}{2g}
 $$
 
 This creates a **Goldilocks trade-off**:
-- **Upper body too light ($m_u \ll m_b$):** Even whipping the arm at max servo speed (`11.10 rad/s`), it doesn't carry enough momentum to lift the heavy base.
-- **Head too heavy ($m_{\text{shade}} \ge 135\text{ g}$):** Just holding the arm and heavy head up against gravity eats up **~81% (~0.48 N·m)** of the elbow servo's `0.588 N·m` heating budget while standing still—leaving no energy left to jump!
+- **Upper body too light ($m_u \ll m_b$):** Even at max servo speed (`11.10 rad/s`), it can't carry enough momentum to lift the heavy base.
+- **Head too heavy ($m_{\text{shade}} \ge 135\text{ g}$):** Simply holding the arm and head up against gravity burns **~81% (~0.48 N·m)** of the elbow's `0.588 N·m` thermal budget while standing still—leaving no energy to jump!
 
 ### Three Surprising Hardware Lessons From a 20-Design Sweep
 
-Testing 20 different mass layouts revealed three rules that dramatically improved performance:
-
-1. **Put the heavy battery at the back of the base:** The arm and shade stick out toward the front (`+X`), pulling the robot's balance point forward. Placing the 3S LiPo battery near the rear of the base ($x \approx -55\text{ to }-60\text{ mm}$) shifts the base's CoM rearward ($x \approx -18\text{ to }-26\text{ mm}$) so the *whole lamp* balances dead-center. At a 450 g base, this one layout tweak **doubled jumping distance** while *lowering* shoulder motor heat!
-2. **Keep the elbow motor at the elbow (don't move it into the base):** Intuition says "make the moving arm lighter by putting the elbow motor in the base with a belt." Surprisingly, that **hurt** thermal RMS (`0.681` vs. `0.532 N·m`)! Why? Because the lower arm leans slightly backward (`-11.5°`), so the 55 g elbow servo actually sits behind the shoulder hinge and acts as a **free counterweight** balancing the forward shade!
-3. **The real bolted-hardware sweet spot is ~0.70–0.74 kg:** Including real screws, clamps, horns, cables, and batteries gives our target **0.735 kg** primitive lamp (450 g base / 110 g lower arm / 105 g upper arm / 70 g shade), keeping all three joints safely inside the `0.588 N·m` continuous thermal limit (from `0.512 N·m` in the conservative baseline up to `0.577 N·m` in the high-stride launch-then-tuck policy).
+1. **Put the heavy battery at the back of the base:** The arm and shade stick forward (`+X`), pulling the balance point forward. Placing the 166 g 3S LiPo near the rear of the base ($x \approx -55\text{ to }-60\text{ mm}$) centers the whole lamp's balance point (`x = -0.3 mm` on `real_desk_lamp`). At a 450 g base, this single change **doubled forward jumping distance** while *lowering* shoulder motor heat!
+2. **Keep the elbow motor at the elbow (don't move it into the base):** Moving the 55 g elbow servo into the base via a belt actually **worsened** thermal RMS (`0.681` vs. `0.532 N·m`)! Because the lower arm leans slightly backward (`-11.5°`), the elbow servo sits behind the shoulder hinge and acts as a **free counterweight** balancing the forward shade.
+3. **The real bolted-hardware sweet spot is ~0.70–0.74 kg:** Accounting for real screws, clamps, horns, cables, silicone, and batteries gives our **0.735 kg** primitive lamp and **0.701 kg** Fusion 360 CAD lamp—both staying safely under the `0.588 N·m` continuous thermal limit on all three joints.
 
 ---
 
-## 3. Designing the Reward Function (Teaching a 4-Beat Hop)
+## 3. How a Reward Function Is Built (The 6-Block Recipe)
 
-If you just reward a desk lamp for "moving forward (`+vx`)", PPO immediately finds a clever **reward hack**: it face-plants the yellow shade onto the desk and scoots forward like an inchworm!
+One of the hardest skills in RL is knowing **how to build a reward function from scratch** without guessing blindly. If you just reward a desk lamp for "moving forward (`+vx`)", PPO immediately finds a **reward hack**: it face-plants the yellow shade onto the desk and scoots forward like an inchworm!
 
-To get clean, expressive Pixar-style hopping instead of crawling, [`reward.py`](../objects/desk_lamp_st3215/reward.py) combines four ideas:
+Every reward function in `ItWalks` is assembled from the same **6 modular building blocks**:
 
-### 3.1 Exact Floor-Contact Rules (No Cheating)
-Instead of guessing whether the shade hit the floor by checking its height, we inspect MuJoCo's exact contact list every step. Only the base is allowed to touch the floor. If **any other part** touches the desk—or if the lamp tilts too far, rolls sideways, or twists off course—the episode immediately ends (`fallen = True`).
+$$
+\text{Total Reward} = \underbrace{\text{1. Task Goal}}_{\text{hop / nod / get up}} + \underbrace{\text{2. Stay Alive}}_{\text{survival vs fall}} + \underbrace{\text{3. Balance and Gaze}}_{\text{upright + head camera}} - \underbrace{\text{4. Smoothness}}_{\text{anti-jitter / roll}} - \underbrace{\text{5. Real Motor Limits}}_{\text{torque, speed, heat}} - \underbrace{\text{6. Don't Self-Collide}}_{\text{3D mesh gap}}
+$$
 
-To avoid false "you turned off course!" penalties when the lamp naturally pitches nose-up during takeoff, we measure uprightness ($R_{2,2}$), sideways roll ($|R_{2,1}|$), and horizontal heading ($\cos\psi$) independently from the base's 3D rotation matrix.
+Here is **how each block works and why it's needed**:
 
-### 3.2 Broad Posture Guides (Avoid Vanishing Gradients)
-Many tutorials use a Gaussian bell curve $\exp(-\beta \|\mathbf{q} - \mathbf{q}^*\|^2)$ to reward matching a target pose. The catch: if the arm starts far from the target, the bell curve is nearly flat (gradient $\approx 0$), so PPO gets zero hint about which way to move!
+### Block 1 — Exact Contact Rules & Attitude (Block Cheating First)
+Instead of guessing whether the shade touched the desk using its height, we read MuJoCo's exact contact list every step. Only the base (and the parts rigidly bolted to it, like the silicone pad and battery) may touch the floor. If **any other part** hits the floor—or if the lamp tilts past `63°`, rolls sideways past `27°`, or twists off course past `72°`—the episode ends (`fallen = True`). Measuring uprightness ($R_{2,2}$), roll ($|R_{2,1}|$), and horizontal heading ($\cos\psi$) independently ensures clean nose-up takeoff pitch never gets mistaken for "turning off course."
 
-Instead, `_pose_reward()` uses a wide linear cone plus a gentle quadratic bowl so the robot *always* feels a smooth pull back toward good poses across its entire joint range, while still allowing physics to bend the exact pose near the bottom of the bowl.
+### Block 2 — Broad Posture Guides (Avoid Flat Zero-Gradient Traps)
+Many tutorials use a Gaussian bell curve $\exp(-\beta \Vert \mathbf{q} - \mathbf{q}^* \Vert^2)$ to reward matching a pose. The catch: when the arm starts far from the target, the bell curve is nearly flat (gradient $\approx 0$), giving PPO no clue which way to move! For hopping, `_pose_reward()` uses a **wide linear cone plus a gentle quadratic bowl** so the robot always feels a smooth pull toward good poses across its full joint range—while staying shallow enough that physics and motor limits can bend the exact motion.
 
-### 3.3 The Four Phases of Every 1-Second Hop (Launch-Then-Tuck!)
-
-Using the 1.0 Hz clock phase $\phi = t \bmod 1.0$, every second is divided into four beats (shown below for `desk_lamp_st3215`; `real_desk_lamp` trims crouch to `[0.00, 0.17)` and widens flight to `[0.17, 0.60)`, sharing landing `[0.60, 0.72)` and settle `[0.72, 1.00)`):
+### Block 3 — The 4-Beat Hopping Objective (Launch-Then-Tuck!)
+Using the 1.0 Hz clock phase $\phi = t \bmod 1.0$, `real_desk_lamp`'s forward hop splits every second into four clear beats:
 
 ```mermaid
 flowchart LR
-    P1["1. Crouch & Aim<br/>0.00 – 0.21 s<br/>Stay flat, coil down"] --> P2["2. Launch & Flight<br/>0.21 – 0.60 s<br/>Stretch up, then tuck at apex!"]
+    P1["1. Crouch & Aim<br/>0.00 – 0.17 s<br/>Stay flat, coil down"] --> P2["2. Launch & Flight<br/>0.17 – 0.60 s<br/>Stretch up, then tuck at apex!"]
     P2 --> P3["3. Cushion Land<br/>0.60 – 0.72 s<br/>Touch down flat, no bounce"]
     P3 --> P4["4. Settle & Scan<br/>0.72 – 1.00 s<br/>Pause calmly + look ahead"]
     P4 --> P1
 ```
 
-| Phase | Time Window | What Gets Rewarded | Why It Matters |
+| Phase | Time Window (`real_desk_lamp`) | What Gets Rewarded (and How Strongly) | Why It Matters |
 | :--- | :---: | :--- | :--- |
-| **1. Crouch & Aim** | `0.00–0.21 s` | Stay grounded (`+0.80`), don't slide, bend toward crouch pose | Prevents premature shuffling; builds "anticipation" |
-| **2. Launch & Flight** | `0.21–0.60 s` | Strong upward takeoff speed, two-tier air-gated lift reward, airborne bonus (`+3.80`), air-gated forward velocity, skyward stretch (`Q_HOP`) followed by a **mid-air apex tuck (`Q_TUCK`)** | Stretching launches the robot upward; tucking the arm down near the top pulls the heavy base even higher off the desk and sets up a flat landing! |
-| **3. Cushion Land** | `0.60–0.72 s` | Re-establishing flat ground contact (`+1.40`), penalizing double-bounces (`-2.20`), damping velocity and stopping backward heel-snap | Absorbs landing shock cleanly with zero rebound |
-| **4. Settle & Scan** | `0.72–1.00 s` | Staying completely still on the ground + **pointing the bulb/camera straight ahead** (`+X`) | Gives the lamp calm personality—and lets the motors cool down! |
+| **1. Crouch & Aim** | `0.00–0.17 s` | Stay flat on floor (`+0.90` vs `-3.40` early liftoff), bend `Q_STAND -> Q_CROUCH` (`1.40`), don't slide (`-0.70|vx|`) | Builds anticipation without premature shuffling |
+| **2. Launch & Flight** | `0.17–0.60 s` | Upward takeoff boost (`12.5 * vz`), parabolic arc tracking (`2.0`), two-tier lift height (`35` + extra `+38` above `12 cm`!), airborne bonus (`+3.8`), air-gated forward speed (`13.0 * vx`), **stretch to `Q_HOP` then mid-air tuck to `Q_TUCK`** | Stretching launches the lamp up; tucking `q0, q1` positive near the top pulls the arm down relative to the base—**lifting the heavy base +4.5 cm higher** and setting up a flat landing! |
+| **3. Cushion Land** | `0.60–0.72 s` | Flat ground contact (`+1.25` vs `-2.20` double-bounce), upright bonus (`1.15`), velocity & spin damping | Absorbs landing impact cleanly with zero rebound |
+| **4. Settle & Scan** | `0.72–1.00 s` | Grounded stillness, stand pose (`1.40`), **world-frame forward gaze** (`+3.20 * dx - 1.60|dz|`), strong action-rate damping | Gives calm Pixar personality—and cools the motors down! |
 
 > [!TIP]
-> **Crucial RL Trick — Don't punish "still on the ground" inside Phase 2!**  
-> Phases 1, 3, and 4 penalize leaving the ground, while Phase 2 *only gives positive rewards* for lifting off and flying (no negative "you're still on the floor" penalty). Adding a grounded penalty in Phase 2 scares PPO into risk-averse standing still; keeping jump rewards purely positive encourages bold exploration into the air.
+> **Crucial RL Design Rule — Don't punish "still on the ground" inside Phase 2!**  
+> Phases 1, 3, and 4 penalize leaving the ground, while Phase 2 *only gives positive rewards* for lifting off and flying. Putting a big negative grounded penalty inside Phase 2 scares PPO into risk-averse standing still; keeping flight rewards positive encourages bold exploration into the air.
 
-### 3.4 World-Frame Head Gaze (Camera Stabilization)
-We rotate the bulb's pointing direction into world coordinates ($\hat{\mathbf{d}}_{\text{world}} = \mathbf{R}_{\text{shade}} \hat{\mathbf{d}}_{\text{local}}$) and reward pointing straight forward ($\hat{d}_x$) with minimal vertical tilt ($-|\hat{d}_z|$). On `real_desk_lamp`, applying this reward across **all four phases** turns the lamp's head into a gimbal-like stabilized camera (`bulb_fwd_cos = 0.971`, `-6.5°` mean pitch, `-4.0°` settle pitch).
+### Block 4 — World-Frame Head Gaze (Camera Stabilization)
+We rotate the bulb's pointing direction into world coordinates ($\hat{\mathbf{d}}_{\text{world}} = \mathbf{R}_{\text{shade}}\hat{\mathbf{d}}_{\text{local}}$) and reward pointing straight ahead ($\hat{d}_x$) with minimal vertical tilt ($-|\hat{d}_z|$). Applying this across **all four phases** (`+2.60` during Phases 1–3, `+3.20` in Phase 4) turns the shade into a gimbal-like stabilized head camera (`bulb_fwd_cos = 0.971`, `-4.0°` settle pitch)—which you can inspect directly from the bulb's perspective with `itwalks render --pov cone_shade_1` ([`assets/real_desk_lamp_pov.gif`](../assets/real_desk_lamp_pov.gif))!
+
+### Blocks 5 & 6 — Real Motor Limits & Self-Collision Guard
+Even a great behavioral reward fails if it breaks real motors or bangs 3D-printed brackets together. Section 4 explains how we shape motor limits without breaking PPO exploration, and we add a smooth joint-angle guard (`q[1] <= 0.64–0.68 rad`) so the elbow mount never touches the upper tube bracket (`0` STL collisions).
 
 ---
 
-## 4. The Constrained-RL Trap — And How a Curriculum Solves It
+## 4. The Constrained-RL Trap — And 3 Ways to Enforce Motor Limits
 
-Here is one of the most important real-world RL lessons in this entire project. Suppose you want PPO to learn hopping *from scratch* while obeying the strict ST3215-HS motor limit ($u_i \le 1.0$). What happens if you just add a big motor-overload penalty on step 0?
+Suppose you want PPO to learn hopping *from scratch* while obeying the strict ST3215-HS limit ($u_i \le 1.0$). At step 0, PPO explores with large random Gaussian noise ($\sigma_0 \approx 0.61$), immediately spiking motor stress to $u_i \in [1.5, 2.2]$! That causes **five classic constrained-RL traps**:
 
-At the start of training, PPO explores with large random Gaussian noise ($\sigma_0 = e^{-0.5} \approx 0.607$). Random flailing immediately spikes motor stress to $u_i \in [1.5, 2.2]$! That triggers **three classic RL failure modes**:
+1. **The Suicide Trap (huge motor penalty from step 0):** Getting `-50` to `-100` per step makes flopping over (`-18` once, episode ends!) *better* than staying alive.
+2. **The Statue Trap (huge motor penalty + huge fall penalty):** Now PPO won't fall—instead, it stands completely frozen forever so it never risks a motor penalty.
+3. **The 2-Frame Cheating Trap (permanently capped penalty):** If you cap the motor penalty at `-15` forever, PPO happily cheats for 2 launch frames (`-30`) to earn `+150` of flight reward afterward!
+4. **The Clipped-Torque Zero-Gradient Trap:** When MuJoCo clips torque at `±1.85 N·m`, a penalty only on clamped torque can't tell the difference between `1.9 N·m` and `5.0 N·m` of desired torque! Adding a penalty on **unclipped PD demand** $|k_p(q_{\text{des}} - q) - k_v\dot{q}|$ gives PPO a smooth downhill path back inside limits.
+5. **The Frame-0 Midpoint Spike:** Joints spawn at `[0, 0, 0]`, whereas a neutral `action = [0, 0, 0]` maps to asymmetric `ctrlrange` midpoints `[0.0, -0.235, -0.50]`—causing a sudden `-0.50 rad` wrist snap on tick 0 (`10.3 rad/s`, `u = 1.34`) unless guarded on ticks 0–3!
 
-1. **The Suicide Trap (huge penalty from step 0):** Getting `-50` to `-100` reward on every step makes falling over immediately (`-18` once, episode ends!) *better* than staying alive! So PPO learns to flop over as fast as possible.
-2. **The Statue Trap (huge motor penalty + huge fall penalty):** Now PPO won't fall over—instead, it discovers that **standing completely frozen** earns steady alive points with zero risk of motor penalties. It never learns to jump at all!
-3. **The 2-Frame Cheating Trap (permanently capped penalty):** If you cap the overload penalty at `-15` per step forever, PPO learns to hop—by shamelessly breaking the motor limit for 2 frames at takeoff (`-30` cost) to collect `+150` of airborne reward afterward!
+### The Solution: Smooth 3-Stage Curriculum (`ctx.train_progress`)
 
-### The Solution: A Smooth 3-Stage Curriculum (`ctx.train_progress`)
-
-Instead of training in multiple manual stages, `ppo.py` sends a progress counter $\alpha \in [0, 1]$ (`0.0` at step 0 $\to$ `1.0` at 1.5M steps) into `reward.py`. Meanwhile, **evaluation and benchmarking always use $\alpha = 1.0$**, so `best.pt` is only saved when it passes the real, strict motor rules!
+During fresh training, `ppo.py` sends a progress slider $\alpha \in [0, 1]$ (`0.0` at start $\to$ `1.0` at end) into `reward.py`, while **evaluation and benchmarks always lock $\alpha = 1.0$** so `best.pt` is strictly judged against the real hardware rules!
 
 ```mermaid
 flowchart LR
-    S1["Stage 1: Discovery<br/>α = 0.00 – 0.14 (first 210k steps)<br/>Tiny motor penalty (≤ 2.2), mild fall (-18)<br/>➜ PPO learns bold 11–13 cm jumps"] --> S2["Stage 2: Safe Projection<br/>α = 0.14 – 0.34<br/>Log-capped strict wall + phase-aware thermal ramp<br/>Fall penalty ramps -18 ➜ -100<br/>➜ Squeezes jumps inside limits without crashing"]
-    S2 --> S3["Stage 3: Uncapped Polish<br/>α = 0.44 – 1.00 (final 56% of run)<br/>Full uncapped motor wall + full thermal sum<br/>Learning rate still > 55%<br/>➜ Eliminates every last violation (0.0%)"]
+    S1["Stage 1: Discovery<br/>α = 0.00 – 0.14<br/>Tiny motor penalty (≤ 2.2), mild fall (-18)<br/>➜ PPO discovers bold 11–13 cm jumps"] --> S2["Stage 2: Log-Capped Projection<br/>α = 0.14 – 0.34<br/>Log-tail wall (knee=28) + phase thermal ramp<br/>Fall penalty ramps -18 ➜ -100<br/>➜ Squeezes jumps inside limits without crashing"]
+    S2 --> S3["Stage 3: Uncapped Polish<br/>α = 0.44 – 1.00 (final 56% of run)<br/>Full uncapped wall + full thermal sum<br/>Learning rate still > 55%<br/>➜ Eliminates every last violation (0.0%)"]
 ```
 
-Two smart tweaks make this curriculum extra effective:
-- **Phase-aware motor margins:** We allow crisp push-off authority during the predictable launch phase ($\phi < 0.48$, up to `0.915–0.945` utilization) while keeping a wider safety buffer during noisy landing impacts ($\phi \ge 0.48$, `0.86–0.87`), plus stricter thermal cooling outside launch.
-- **Summing thermal penalties across joints ($\sum_i$) instead of averaging ($\text{mean}_i$):** The lightweight wrist joint barely works (`0.11–0.12 N·m`), so averaging diluted the heating penalty on the hard-working shoulder joint by **3×**! Summing (and weighting the bottleneck shoulder higher on `real_desk_lamp`) keeps every motor cool.
+Two clever tricks make this extra effective:
+- **Phase-aware margins:** Predictable push-off allows up to `0.945` stress (`0.65 N·m` thermal threshold), while noisy landing impacts use tighter safety buffers (`0.87` stress, `0.22 N·m` thermal threshold).
+- **Summing thermal penalties across joints ($\sum_i$) instead of averaging ($\mathrm{mean}_i$):** The light wrist barely works (`0.11 N·m`), so averaging diluted heating pressure on the hard-working shoulder by **3×**! Summing with per-joint weights `[1.82, 0.55, 0.50]` keeps every motor cool.
+
+### Bonus Lesson: Matching the Constraint Style to the Skill
+When we expanded `real_desk_lamp` to four different skills, we learned that **different tasks benefit from different constraint styles**:
+- **Dynamic hopping (`default`, `hop_back`):** Uses the **3-stage additive curriculum** above so PPO can discover airborne flight before tightening into `0.0%` violations.
+- **Self-righting (`get_up`):** Never terminates on falls (`fallen = False`), so total episode return stays strongly positive (`+5,300`); a **clean piecewise-linear Markov wall** with extra tick 0–2 slew protection eliminates every single overload spike without needing log caps.
+- **Grounded double-nod (`nod`):** Uses **strictly non-negative multiplicative gating** (`reward >= 0` everywhere, making suicide impossible!) with a short rolling memory—one motor spike shrinks rewards for the next ~0.7 seconds, smoothly teaching ultra-gentle motion (`ENV_MAX = 0.58`).
 
 ---
 
@@ -183,40 +196,34 @@ Once the 0.735 kg `desk_lamp_st3215` policy finishes training, something magical
 
 ### Why Did the AI Invent Pixar's "Anticipation Dip" on Its Own?
 
-We never asked the lamp to fold down to `+0.57–0.65 rad` during Phase 3–4—our reference pose `Q_STAND` was nearly straight (`-0.14 rad`). Yet PPO discovered that folding deep during rest solves **three physics problems at once**:
+Folding deep during rest solves **three physics problems at once**:
+1. **Cooling down the shoulder motor:** Folding the upper arm down by `33°–37°` shortens its horizontal lever arm, slashing Phase 4 shoulder RMS to just **`0.241 N·m`** (`0.42 W` total power!) and keeping full 10-seed RMS safely under the limit (**`0.577 N·m <= 0.588 N·m`**).
+2. **Locking its "eyes" on the horizon:** Because Phase 4 rewards looking straight forward in world coordinates, folding the arm down automatically tilts the shade *upward* to compensate (`gaze = 0.968`)—reading visually as intentional Pixar anticipation!
+3. **Getting a longer runway for the next jump:** Starting coiled gives the elbow a continuous **1.61 rad (`92°`)** upward sweep (`+0.65 -> -0.96 rad`) without ever exceeding the motor's speed or torque limit (`0.0%` saturation).
 
-1. **Cooling down the shoulder motor:** During Phase 1 launch coil, the shoulder works hard (`0.940 N·m` RMS). Folding the upper arm down by `33°–37°` during Phase 4 shortens its horizontal lever arm and centers the load, slashing Phase 4 shoulder RMS to just **`0.241 N·m`** (only **0.42 W** of total mechanical power!) and keeping full 10-seed RMS safely below the limit (**`0.577 N·m` $\le$ `0.588 N·m`**).
-2. **Locking its "eyes" on the horizon:** Because Phase 4 rewards looking straight forward in world coordinates, folding the arm down automatically makes the wrist tilt the shade *upward* to compensate—keeping the glowing bulb aimed level (`gaze = 0.968`), which looks strikingly like an inquisitive character sizing up its next jump!
-3. **Getting a longer runway for the next jump:** Starting coiled gives the elbow a continuous **1.61 rad (`92°`)** upward swing (`+0.65` $\to$ `-0.96 rad`) to launch the 285 g upper body without ever exceeding the motor's speed or torque limit (`0.0%` saturation).
-
-In other words, **real motor physics acted like an automatic Disney/Pixar animator**, organically rediscovering *Anticipation*, *Squash-and-Stretch*, and *Follow-Through*!
+In other words, **real motor physics acted like an automatic Disney/Pixar animator**!
 
 ![Figure 2: ST3215-HS per-joint torque-speed envelope and 1.0 Hz torque waveforms on desk_lamp_st3215](figures/st3215_hs_envelope.png)
 
-*Figure 2. **Feetech ST3215-HS feasibility audit on `desk_lamp_st3215`** (10 seeds, 400 steps / 8 s; `ENV_MAX = 0.96 / 0.89 / 0.86`, `0.0%` violations, `0.0%` saturation, `2.53 W` mean mechanical power). Every blue operating dot stays inside the green DC motor triangle, and the RMS load stays inside the dashed orange continuous thermal band (`OK / OK / OK`).*
+*Figure 2. **Feetech ST3215-HS feasibility audit on `desk_lamp_st3215`** (10 seeds, 400 steps / 8 s; `ENV_MAX = 0.96 / 0.89 / 0.86`, `0.0%` violations, `0.0%` saturation, `2.53 W` mean mechanical power).*
 
 ---
 
 ## 6. From Simple Cylinders to a Real 23-Part Fusion 360 CAD Robot
 
-Simple simulation cylinders prove the concept, but real hardware has brackets, fasteners, hollow 3D-printed shells, carbon tubes, and real wires. Next, we exported our primitive URDF to CAD `.step` files (`itwalks export-step`), designed a complete **23-part 3D-printable assembly in Fusion 360** (`objects/real_desk_lamp/`), and brought the real STL meshes back into MuJoCo.
+Next, we exported our primitive URDF to CAD `.step` files (`itwalks export-step`), designed a complete **23-part 3D-printable assembly in Fusion 360** (`objects/real_desk_lamp/`), audited its STL masses, 3D-print infill weights, standing balance point, and IMU orientation with **`itwalks inspect-urdf real_desk_lamp`**, and trained directly on the real CAD meshes.
 
 ### What's Inside the 701.2 g Real CAD Lamp?
 - **Base group (469.2 g):** Yellow 15%-infill PLA bowl (`126.9 g`, absorbing ESP32/wires), poured white silicone grip pad (`105.7 g`), rear 3S LiPo battery (`166.3 g` at `x = -60 mm`), shoulder ST3215-HS servo (`55 g`), active `h30_imu_1` sensor (`10.9 g`), and mount (`4.3 g`).
 - **Lower & upper arms (85.9 g & 83.4 g):** Twin 8 mm carbon-fiber tubes (`168 mm` / `128 mm`), 15%-infill black PLA mounts and tube stabilizers, plus real 55 g elbow and wrist ST3215-HS servos.
-- **Shade head (62.8 g):** Yellow hollow cone shade (`41.2 g`), wrist mount (`7.2 g`), and a **`14.3 g` bulb** (`bulb_1`). *(Adding that 14.3 g bulb turned out to be essential: without it, the lighter 686.9 g lamp only hopped `+0.99 m`, whereas restoring the head to 62.8 g brought momentum transfer right back into the sweet spot!)*
+- **Shade head (62.8 g):** Yellow hollow cone shade (`41.2 g`), wrist mount (`7.2 g`), and a **`14.3 g` bulb** (`bulb_1`). *(Without that 14.3 g bulb, the lighter 686.9 g lamp only hopped `+0.99 m`; restoring the head to 62.8 g brought momentum transfer right back into the sweet spot!)*
 
 ### Zero-Shot Transfer vs. Dedicated CAD Training
-
-What happens if we drop the primitive lamp's trained brain straight onto the 23-part CAD robot with **zero retraining** ("zero-shot transfer")?
-
-- **Zero-shot (`0` retraining):** It already hops up to `+2.38 m` (`+2.24 m` mean on surviving seeds)! *However*, real CAD differences (a `17.25 mm` taller shoulder, real mass inertia, and a wider wrist range) cause **1.9% motor-envelope overload**, thermal warning (`0.658 N·m` RMS), and only **5/10 survival**.
-- **Dedicated training on `real_desk_lamp`:** Training PPO directly on the 23-part CAD model with **all-phase forward camera stabilization**, **launch-then-tuck phasing**, and **joint-weighted thermal shaping** fixes every single issue—and **beats the primitive model**:
 
 | Metric (8 s / 400 Steps, 10 Seeds, `--servo st3215-hs`) | Primitive Lamp (`735 g`) | Real CAD Zero-Shot (`701 g`) | **Real CAD Trained (`701 g`)** |
 | :--- | :---: | :---: | :---: |
 | **Survival** | `10/10 (100%)` | `5/10 (50%)` | **`10/10 (100%)`** |
-| **Distance (8 s) / Peak Jump Height** | `+2.41 m` / `+10.9 cm` | `+1.49 m` (`+2.24 m` mean surv) / `+10.7 cm` surv | **`+2.55 m` / `+12.8 cm`** |
+| **Distance (8 s) / Peak Jump Height** | `+2.41 m` / `+10.9 cm` | `+1.49 m` (`+2.24 m` surv) / `+10.7 cm` | **`+2.55 m` (`+3.19 m` / 10 s) / `+12.8 cm`** |
 | **Peak Torque / Clamp Saturation** | `1.74 N·m` / `0.0%` | `1.85 N·m` / `0.9%` | **`1.78 N·m` / `0.0%`** |
 | **Heating Load (RMS `[L, U, S]`, limit `0.588`)** | `0.577 / 0.514 / 0.124` | `0.658 / 0.582 / 0.180` | **`0.583 / 0.498 / 0.111`** |
 | **Worst Motor Stress (`ENV_MAX` / Violations)** | `0.96` / `0.0%` | `1.81` / `1.9%` | **`0.94` / `0.0%`** |
@@ -225,56 +232,103 @@ What happens if we drop the primitive lamp's trained brain straight onto the 23-
 
 ![Figure 3: Six-frame steady-state hop cycle of the trained 23-part Fusion 360 CAD desk lamp](figures/real_desk_lamp_hop_sequence.png)
 
-*Figure 3. **Trained 1.0 Hz hop cycle on the real 23-part Fusion 360 CAD lamp (`real_desk_lamp`, 0.701 kg, +33 cm stride, +12.8 cm apex).** Notice how the yellow shade and glowing bulb stay pointed forward throughout the entire jump (`-4.0°` settle pitch, `gaze = 0.98`) while staying completely free of torque saturation (`0.0%`).*
+*Figure 3. **Trained 1.0 Hz hop cycle on the real 23-part Fusion 360 CAD lamp (`real_desk_lamp`, 0.701 kg, +33 cm stride, +12.8 cm apex).** The yellow shade and bulb stay aimed downrange (`-4.0°` settle pitch, `gaze = 0.98`) with `0.0%` torque saturation.*
 
 ![Figure 4: 10-seed ST3215-HS torque-speed envelope and waveform audit for trained real_desk_lamp](figures/real_desk_lamp_envelope.png)
 
-*Figure 4. **10-seed ST3215-HS audit on the trained 23-part CAD model.** All 4,000 simulated steps stay strictly inside the green motor envelope (`ENV_MAX = 0.94 / 0.94 / 0.94`, `0.0%` violations, `0.0%` saturation, `2.96 W` combined mean mechanical power).*
+*Figure 4. **10-seed ST3215-HS audit on the trained 23-part CAD model.** All 4,000 simulated steps stay strictly inside the green motor envelope (`ENV_MAX = 0.94`, `0.0%` violations, `0.0%` saturation, `2.96 W` mean mechanical power).*
 
-### Bonus Safety Check: Do Any 3D-Printed Parts Bump Into Each Other?
-Simulators often simplify hollow 3D meshes into solid "convex hulls." To be 100% sure real printed parts won't collide, we also ran an exact non-convex STL mesh clearance scan across all 23 parts during hopping and at extreme joint corners:
-- **Self-collisions:** **`0`** (zero intersections across all 23 STL meshes, and `0` MuJoCo convex-hull cross-group contacts across all 10 seeds / 4,000 steps).
-- **Tightest physical gap:** **`2.41 mm`** at the elbow horn (`servo_tube_base_mount_1_1` $\leftrightarrow$ `tube_servo_mount_1`), with `>= 7.75 mm` between the carbon tubes and elbow servo, and `>= 19.8 mm` around the rear LiPo battery and H30 IMU.
+### Exact 3D-Print Self-Collision Check (`itwalks check-collision`)
+Because simulators simplify hollow STL parts into convex hulls, `itwalks check-collision` scans exact triangle–triangle intersections across all 23 STL meshes (`66,702` triangles): forward hopping has **`0` self-collisions** with a tightest physical gap of **`2.41 mm`** at the elbow horn and `>= 19.8 mm` around the rear battery and IMU.
 
 ---
 
-## 7. Key Takeaways for RL Beginners
+## 7. Teaching the Same Lamp Four Different Skills (`--action`)
 
-If you want to train your own real-world robot with RL, remember these five lessons:
-1. **Check the physics first:** Balance the center of mass and verify motor torque/speed/heating budgets *before* tuning hyperparameters.
-2. **Train only on sensors your real robot actually has:** Using a 19-D IMU + encoder vector (`obs_mode: imu`) means the trained network exports straight to a tiny C99 header (`policy.h`) for an ESP32.
-3. **Use a phase clock for rhythmic motion:** Giving the policy clean integer-harmonic `sin`/`cos` signals (`[1.0, 2.0]` Hz) unlocks repeatable gaits without needing random exploration noise at test time.
-4. **Prevent reward hacks structurally:** Use exact simulator contact flags (not fragile height heuristics), avoid punishing "standing on the ground" during launch exploration, and use mid-air tucking to maximize base clearance.
-5. **Ramp hard hardware constraints smoothly:** Let PPO discover the basic motion first, then smoothly tighten phase-aware motor-envelope and thermal walls so training never falls into the suicide or statue traps.
+Using multi-action folders (`objects/real_desk_lamp/actions/<action>/`), the exact same 701.2 g CAD robot learns three more character behaviors—each passing **ST3215-HS (`OK / OK / OK`)** and **`0` STL collisions**:
+
+### 7.1 Backward Pixar Hop (`hop_back`, 1.2 Hz) — And Why Backward Is Harder Than Forward!
+To hop backward (`-X`) while keeping the yellow head looking forward (`+X`), `hop_back` speeds up the clock to **1.2 Hz (`[1.2, 2.4]` Hz)** for clean single-arc hops (eliminating double-hop stutter), adds a strong `-1500 -> -2500` fall penalty (since backward takeoff is less stable than forward), adds unclipped PD-demand + frame-0..3 slew guards, and guards `q[1]` for `6.65 mm` STL clearance.
+
+**Why does forward hop go `+3.19 m` while backward hop goes `-0.886 m` inside the same motor limits?**  
+Look at where the heavy `166 g` battery sits (`x = -60 mm`, near the back of the Ø 160 mm foot):
+- **Forward hop** pivots over the **front rim (`14 cm` away from the battery!)**—giving the shoulder servo a huge lever arm to push hard (`1.0–1.66 N·m`) in its peak-power speed zone (`2–6 rad/s`, injecting `11.5 J` of work!).
+- **Backward hop** pivots over the **rear rim (only `2 cm` away from the battery!)**—so pushing forward immediately lifts the lightweight front rim and spins the shoulder straight up to **`10.12 rad/s`** (91% of its `11.10 rad/s` no-load speed ceiling!). Staying strictly inside ST3215-HS limits therefore caps static-start backward hops at **`-0.886 m` / 10 s**, **`+7.3 cm` lift**, and **`0.973` forward gaze** (with super cool `0.423 / 0.443 / 0.130 N·m` RMS and `3×` larger STL clearance than the earlier 1.0 Hz version!).
+
+![Backward 1.2 Hz Pixar hop rollout on real_desk_lamp](../assets/real_desk_lamp_hop_back.gif)
+
+### 7.2 Self-Righting Recovery (`get_up`)
+What if the lamp tips over? A custom `reset_state` hook spawns the lamp across realistic **back-falls (55%)**, **`180°` upside-down tumbles (30%)**, and **already-upright holds (15%)**, with `fallen = False` so it gets rewarded for rolling upright, planting its silicone foot flat, and settling calmly into `Q_STAND`. Result: **`10/10` recovery in `0.62–0.82 s`**, ultra-cool `0.198 / 0.320 / 0.051 N·m` RMS, and **`0` STL collisions** (`6.67 mm` clearance)!
+
+![Self-righting get_up rollout on real_desk_lamp](../assets/real_desk_lamp_get_up.gif)
+
+### 7.3 Expressive Grounded Double-Nod (`nod`, 1.0 Hz)
+To perform a cheerful Pixar "yes!" double-nod without sliding across the desk, `nod` tracks a smooth 5-segment cosine wave for the arm and shade using **strictly non-negative multiplicative gating** (multiplying pose & pitch scores by grounded, stillness, smoothness, collision, and rolling-memory servo gates). Result: **`10/10`**, rock-solid **`upright = 1.000`**, only **`1.9 cm` drift**, decisive `-70.5°` to `+17.0°` nod sweep, **`ENV_MAX = 0.58`**, and **`0` STL collisions** (`5.59 mm` clearance)!
+
+![Grounded 1.0 Hz double-nod rollout on real_desk_lamp](../assets/real_desk_lamp_nod.gif)
 
 ---
 
-## 8. Try It Yourself!
+## 8. Stress-Testing for the Real World (`--sim2real`) & Live Web Playground
 
-Everything runs on a standard laptop CPU (about 5.5 minutes per training run on Apple Silicon):
+### Does It Survive Imperfect Real-World Hardware?
+`itwalks bench --sim2real --servo st3215-hs` tests any policy across **10 real-world stress conditions**: mass `±15%`, desk friction `0.6x` and `1.4x`, `20 ms` and `40 ms` serial-bus latency, IMU noise (`0.02` & `0.05` std), and all perturbations combined.
+
+Comparing our nominal `real_desk_lamp` against an experimental domain-randomized version (`real_desk_lamp_dr`, trained with random friction, mass, 40 ms lag, and IMU noise) reveals a classic robotics trade-off:
+- **Nominal `real_desk_lamp`:** Faster and cleaner on ideal hardware (**`+3.19 m`**, `0.0%` envelope violations), **but** falls over (`0/10`) under `40 ms` bus lag and only survives `1/10` under combined stress.
+- **Domain-randomized `real_desk_lamp_dr`:** Survives **`10/10 (100%)`** under `40 ms` bus lag and **`8/10 (80%)`** under combined stress (cutting heavy-mass & latency overload by **3–12×**!), **at the cost** of shorter nominal stride (`+2.07 m`) and `0.4%` minor envelope spikes.
+
+### Play With All 4 Skills Live in Your Browser (`itwalks playground`)
+Before flashing a real ESP32, `uv run itwalks playground real_desk_lamp --servo st3215-hs` opens a live browser studio with manual joint sliders, live ST3215-HS torque bars, and **auto-discovered hold-to-run buttons** (`1`–`4` or `Space`) so you can hop forward, hop backward, tip over, hit `get_up` to recover, and nod—all seamlessly without resetting the simulation!
+
+![Interactive Web Playground showing real_desk_lamp with 4 hold-to-run actions and live ST3215-HS torque bars](../assets/playground.png)
+
+---
+
+## 9. Key Takeaways for RL Beginners
+
+If you want to train your own real-world robot with RL, remember these six lessons:
+1. **Check the physics first:** Balance the center of mass, audit real CAD masses (`inspect-urdf`), and verify motor torque/speed/heating budgets *before* tuning hyperparameters.
+2. **Train only on sensors your real robot actually has:** Using a 19-D IMU + encoder vector (`obs_mode: imu`) exports straight to a tiny C99 header (`policy.h`) for an ESP32.
+3. **Build rewards from modular blocks:** Separate exact contact rules, broad pose guides, task goals, world-frame gaze, motor limits, and STL collision guards—and never punish "still on the ground" inside a jump launch window.
+4. **Match your constraint barrier to the skill:** Use 3-stage log-to-uncapped curricula for dynamic jumping (plus unclipped PD demand and frame-0 slew guards), pure Markov walls for non-terminating recovery (`get_up`), and non-negative multiplicative gates for grounded gestures (`nod`).
+5. **Test beyond ideal simulation:** Run exact STL mesh collision scans (`check-collision`) and the 10-condition `--sim2real` stress matrix (especially bus latency and IMU noise!) before powering real hardware.
+6. **Remember physical asymmetries:** Placing the battery at the rear makes forward hopping 3.6× longer than backward hopping inside the exact same servo speed limit—morphology and control are inseparable!
+
+---
+
+## 10. Try It Yourself!
+
+Everything runs on a standard laptop CPU (~5.5–8 minutes per training run on Apple Silicon):
 
 ```bash
-# 1. Watch the already-trained 23-part CAD lamp hop live in 3D
-uv run itwalks eval real_desk_lamp
+# 1. Inspect the 23-part CAD lamp's masses, 3D-print infill weight, CoM, and IMU orientation
+uv run itwalks inspect-urdf real_desk_lamp
 
-# 2. Run the 10-seed Feetech ST3215-HS motor audit & generate the envelope plot
-uv run itwalks bench real_desk_lamp --seeds 10 --steps 400 --servo st3215-hs \
+# 2. Play with all 4 skills live in the Interactive Web Playground
+uv run itwalks playground real_desk_lamp --servo st3215-hs
+
+# 3. Train any of the 4 skills from scratch
+uv run itwalks train real_desk_lamp                    # 1.0 Hz forward hop
+uv run itwalks train real_desk_lamp --action hop_back  # 1.2 Hz backward hop
+uv run itwalks train real_desk_lamp --action get_up    # Self-righting recovery
+uv run itwalks train real_desk_lamp --action nod       # 1.0 Hz grounded double-nod
+
+# 4. Run the ST3215-HS motor audit, --sim2real stress test, and exact STL collision scan
+uv run itwalks bench real_desk_lamp --seeds 10 --servo st3215-hs --sim2real \
     --plot renders/real_desk_lamp_envelope.png
+uv run itwalks check-collision real_desk_lamp --check-limits
 
-# 3. Train your own policy from scratch on the primitive or CAD lamp
-uv run itwalks train desk_lamp_st3215
-uv run itwalks train real_desk_lamp
+# 5. Render a GIF with live torque HUD and onboard bulb camera Picture-in-Picture (--pov)
+uv run itwalks render real_desk_lamp --steps 250 --torque-hud --servo st3215-hs \
+    --pov cone_shade_1 --out renders/real_desk_lamp_pov.gif
 
-# 4. Render a 720p video with live per-joint motor torque bars
-uv run itwalks render real_desk_lamp --steps 400 --torque-hud --servo st3215-hs \
-    --out renders/real_desk_lamp_torque_hud.mp4
-
-# 5. Export the trained neural network to zero-dependency C99 (policy.h) for an ESP32
+# 6. Export a trained brain to zero-dependency C99 (policy.h) for an ESP32
 uv run itwalks export real_desk_lamp --out exports/real_desk_lamp
 ```
 
 ### Where to Read Next
-- **Full Technical Report (all equations & data):** [`docs/PAPER.md`](PAPER.md)
+- **Full Technical Report (every closed-form equation & table):** [`docs/PAPER.md`](PAPER.md)
 - **Single-File CleanRL PPO Implementation:** [`src/itwalks/ppo.py`](../src/itwalks/ppo.py)
-- **Reward Function & Curriculum Code:** [`objects/desk_lamp_st3215/reward.py`](../objects/desk_lamp_st3215/reward.py) and [`objects/real_desk_lamp/reward.py`](../objects/real_desk_lamp/reward.py)
+- **Reward Functions:** [`objects/real_desk_lamp/reward.py`](../objects/real_desk_lamp/reward.py), [`hop_back/reward.py`](../objects/real_desk_lamp/actions/hop_back/reward.py), [`get_up/reward.py`](../objects/real_desk_lamp/actions/get_up/reward.py), [`nod/reward.py`](../objects/real_desk_lamp/actions/nod/reward.py), and [`objects/desk_lamp_st3215/reward.py`](../objects/desk_lamp_st3215/reward.py)
 - **Hardware BOM, Battery Math & Build Guide:** [`objects/desk_lamp_st3215/BUILD.md`](../objects/desk_lamp_st3215/BUILD.md)
