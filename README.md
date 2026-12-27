@@ -57,6 +57,7 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
   - `real_desk_lamp_dr` *(experimental)* — domain-randomized variant of `real_desk_lamp` sharing `../real_desk_lamp/model.urdf` with `friction_scale: [0.6, 1.4]`, `mass_scale: [0.85, 1.15]`, `action_delay_steps: 2`, and `imu_noise_std: 0.03` for sim-to-real stress testing (`uv run itwalks train real_desk_lamp_dr --init-from checkpoints/real_desk_lamp/best.pt && uv run itwalks bench real_desk_lamp_dr --servo st3215-hs --sim2real`)
   - `stapler` — tries its best with one hinge (often flips over and gives up)
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
+- **Interactive Web Playground (`itwalks playground`)** — Inspect any object in a local browser UI with dynamic joint sliders, orbit/zoom camera, live Feetech/Dynamixel torque bars, and multi-action hold-to-run `.pt` policy execution (`default`, `get_up`, `hop_back`, `nod` — no `mjpython` required).
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
 - **Sim-to-Real, Servo Audit & CAD Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, pre-flight audit CAD URDFs for steel-default densities, 3D-print infill mass, standing CoM, and IMU orientation (`itwalks inspect-urdf`), verify exact non-convex STL self-collisions and minimum mechanical clearances across policy rollouts and extreme joint limits (`itwalks check-collision`), audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, export URDF primitives to CAD `.step` (`itwalks export-step`), and export zero-dependency C99 (`policy.h`) for MCUs.
 - **Fast on a Laptop CPU** — Runs natively on macOS (Apple Silicon), Linux, and Windows without requiring an NVIDIA GPU.
@@ -207,6 +208,8 @@ uv run itwalks playground real_desk_lamp --policy zero_shot=checkpoints/desk_lam
   [4] nod       <- checkpoints/real_desk_lamp/nod/best.pt (obs_mode=imu, phase_clock=1/2 Hz)
 [ItWalks Playground] Hold any action button (keys 1-4 or Space) to run closed-loop inference. Press Ctrl+C to stop.
 ```
+
+![ItWalks Interactive Web Playground showing real_desk_lamp with 4 auto-discovered hold-to-run action buttons (default, get_up, hop_back, nod), live ST3215-HS torque bars, and joint sliders](assets/playground.png)
 
 ### `itwalks train <object_name>`
 Train a single object (or any procedural `random_blob_<seed>`) using CleanRL-style PPO.
