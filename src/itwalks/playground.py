@@ -72,6 +72,15 @@ from itwalks.servo import (
     resolve_joint_actuators,
     resolve_servo_spec,
 )
+from itwalks.st3215_bridge import (
+    DEFAULT_BAUDRATE,
+    DriverFactory,
+    ST3215Bridge,
+    SyncSource,
+    extract_urdf_joint_offsets_deg,
+    get_env_serial_defaults,
+    list_serial_ports,
+)
 
 DEFAULT_PLAYGROUND_HOST = "127.0.0.1"
 DEFAULT_PLAYGROUND_PORT = 8765
@@ -281,6 +290,7 @@ class PlaygroundSession:
         checkpoint_dir: str | Path | None = None,
         policies: Sequence[tuple[str, str | Path]] | Mapping[str, str | Path] | None = None,
         stochastic: bool = False,
+        hardware_driver_factory: DriverFactory | None = None,
     ) -> None:
         if width < 64 or height < 64:
             raise ValueError(f"Viewport size must be at least 64x64; got {width}x{height}.")
@@ -312,6 +322,19 @@ class PlaygroundSession:
         )
 
         self.joint_specs: tuple[JointSliderSpec, ...] = self._build_joint_specs()
+        urdf_offsets = (
+            extract_urdf_joint_offsets_deg(self.env.spec_obj.model_path)
+            if self.env.spec_obj.format == "urdf"
+            else {}
+        )
+        default_offsets_deg = [
+            float(urdf_offsets.get(spec.joint_name, 0.0)) for spec in self.joint_specs
+        ]
+        self.hardware = ST3215Bridge(
+            [spec.label for spec in self.joint_specs],
+            default_offsets_deg=default_offsets_deg,
+            driver_factory=hardware_driver_factory,
+        )
         self._targets = np.array([spec.neutral for spec in self.joint_specs], dtype=np.float64)
         self._paused: bool = False
         self._unstable: bool = False
@@ -792,7 +815,22 @@ class PlaygroundSession:
             self._policy_step_count = 0
             self._policy_prev_action = self._sync_prev_action_from_targets_locked()
             self._sync_camera_to_env(snap_lookat=True)
+            if self.hardware.sync_source == "sim_pos":
+                self.hardware.enqueue_all(self._current_joint_positions_locked())
+            else:
+                self.hardware.enqueue_all(self._targets)
             return self.get_state()
+
+    def _current_joint_positions_locked(self) -> list[float]:
+        data = self.env.data
+        positions: list[float] = []
+        for spec in self.joint_specs:
+            if spec.binding is not None:
+                q_val = float(data.qpos[spec.binding.qpos_adr])
+                positions.append(q_val if math.isfinite(q_val) else float(self._targets[spec.index]))
+            else:
+                positions.append(float(self._targets[spec.index]))
+        return positions
 
     def zero_joints(self) -> dict[str, Any]:
         """Reset all joint slider targets to their clamped neutral (0.0) values."""
@@ -804,6 +842,8 @@ class PlaygroundSession:
             if len(self.env.obj_slice.actuator_ids) > 0:
                 self.env.data.ctrl[self.env.obj_slice.actuator_ids] = self._targets
                 mujoco.mj_forward(self.env.model, self.env.data)
+            if self.hardware.sync_source == "target":
+                self.hardware.enqueue_all(self._targets)
             return self.get_state()
 
     def set_target(self, index: int, value: float) -> dict[str, Any]:
@@ -819,6 +859,8 @@ class PlaygroundSession:
             clamped = clamp_ctrl(value, spec.ctrl_low, spec.ctrl_high)
             self._targets[index] = clamped
             self.env.data.ctrl[spec.actuator_id] = clamped
+            if self.hardware.sync_source == "target":
+                self.hardware.enqueue_joint(index, clamped)
             return self.get_state()
 
     def set_targets(self, targets: list[float] | np.ndarray) -> dict[str, Any]:
@@ -840,6 +882,8 @@ class PlaygroundSession:
             self._targets[:] = clamped
             if len(self.env.obj_slice.actuator_ids) > 0:
                 self.env.data.ctrl[self.env.obj_slice.actuator_ids] = self._targets
+            if self.hardware.sync_source == "target":
+                self.hardware.enqueue_all(self._targets)
             return self.get_state()
 
     def set_normalized_targets(self, normalized: list[float] | np.ndarray) -> dict[str, Any]:
@@ -1010,6 +1054,8 @@ class PlaygroundSession:
                     self._targets[:] = ctrl
                     self._policy_prev_action = action.astype(np.float32, copy=True)
                     self._policy_step_count += 1
+                    if self.hardware.sync_source == "target":
+                        self.hardware.enqueue_all(self._targets)
 
             if len(self.env.obj_slice.actuator_ids) > 0:
                 self.env.data.ctrl[self.env.obj_slice.actuator_ids] = self._targets
@@ -1042,6 +1088,8 @@ class PlaygroundSession:
 
             self._step_count += 1
             self._sync_camera_to_env(snap_lookat=False)
+            if self.hardware.sync_source == "sim_pos":
+                self.hardware.enqueue_all(self._current_joint_positions_locked())
             return True
 
     def render_rgb(self) -> np.ndarray:
@@ -1218,10 +1266,101 @@ class PlaygroundSession:
                 "camera": self.camera_state.to_dict(),
                 "policy": policy_payload,
                 "policies": policies_payload,
+                "hardware": self.hardware.get_status(),
                 "joints": joints_payload,
             }
 
+    def connect_hardware(
+        self,
+        port: str,
+        *,
+        baudrate: int = DEFAULT_BAUDRATE,
+        half_duplex_echo: bool | None = None,
+        speed: int | None = None,
+        acc: int | None = None,
+        sync_source: SyncSource | None = None,
+        channels: Sequence[Mapping[str, Any]] | None = None,
+        live_sync: bool = True,
+        require_any_online: bool = True,
+    ) -> dict[str, Any]:
+        """Connect to real ST3215-HS servos over a USB-TTL converter."""
+        self.hardware.connect(
+            port,
+            baudrate=baudrate,
+            half_duplex_echo=half_duplex_echo,
+            speed=speed,
+            acc=acc,
+            sync_source=sync_source,
+            channels=channels,
+            live_sync=live_sync,
+            require_any_online=require_any_online,
+        )
+        return self.get_state()
+
+    def disconnect_hardware(self, *, disable_torque: bool = False) -> dict[str, Any]:
+        """Disconnect from the ST3215-HS USB-TTL converter."""
+        self.hardware.disconnect(disable_torque=disable_torque)
+        return self.get_state()
+
+    def configure_hardware(
+        self,
+        *,
+        speed: int | None = None,
+        acc: int | None = None,
+        sync_source: SyncSource | None = None,
+        live_sync: bool | None = None,
+        half_duplex_echo: bool | None = None,
+        channels: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Update ST3215-HS mapping, motion parameters, or live sync toggle."""
+        self.hardware.configure(
+            speed=speed,
+            acc=acc,
+            sync_source=sync_source,
+            live_sync=live_sync,
+            half_duplex_echo=half_duplex_echo,
+            channels=channels,
+        )
+        return self.get_state()
+
+    def sync_hardware_now(self) -> dict[str, Any]:
+        """Immediately send the current playground joint pose to connected ST3215 servos."""
+        if self.hardware.sync_source == "sim_pos":
+            with self._lock:
+                pose = self._current_joint_positions_locked()
+            self.hardware.sync_now(pose)
+        else:
+            self.hardware.sync_now(self.targets)
+        return self.get_state()
+
+    def set_hardware_torque(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable holding torque on connected ST3215 servos."""
+        self.hardware.set_torque(enabled)
+        return self.get_state()
+
+    def ping_hardware(self) -> dict[str, Any]:
+        """Re-ping selected ST3215 servos on the open USB-TTL port."""
+        self.hardware.ping_servos()
+        return self.get_state()
+
+    def read_hardware_positions(self) -> dict[str, Any]:
+        """Read present step positions from all online ST3215 servos."""
+        self.hardware.read_positions()
+        return self.get_state()
+
+    def calibrate_hardware_offsets(self) -> dict[str, Any]:
+        """Calibrate servo zero offsets so the real robot's current pose matches MuJoCo."""
+        with self._lock:
+            sim_pose = (
+                self._current_joint_positions_locked()
+                if self.hardware.sync_source == "sim_pos"
+                else list(self._targets)
+            )
+        self.hardware.calibrate_offsets_from_present(sim_pose)
+        return self.get_state()
+
     def close(self) -> None:
+        self.hardware.close()
         with self._lock:
             if not self._closed:
                 self._closed = True
@@ -1314,6 +1453,54 @@ class PolicyModeRequest(BaseModel):
     """Request payload for toggling stochastic vs deterministic policy inference."""
 
     stochastic: bool
+
+
+class HardwareChannelPayload(BaseModel):
+    """Per-joint ST3215 servo mapping payload."""
+
+    joint_index: int
+    servo_id: int | None = None
+    enabled: bool | None = None
+    invert: bool | None = None
+    offset_deg: float | None = None
+    center_step: int | None = None
+    role: str | None = None
+
+
+class HardwareConnectRequest(BaseModel):
+    """Request payload for connecting to ST3215-HS servos via USB-TTL."""
+
+    port: str
+    baudrate: int = DEFAULT_BAUDRATE
+    half_duplex_echo: bool | None = None
+    speed: int | None = None
+    acc: int | None = None
+    sync_source: SyncSource | None = None
+    live_sync: bool = True
+    channels: list[HardwareChannelPayload] | None = None
+
+
+class HardwareDisconnectRequest(BaseModel):
+    """Request payload for disconnecting from the ST3215-HS USB-TTL bus."""
+
+    disable_torque: bool = False
+
+
+class HardwareConfigRequest(BaseModel):
+    """Request payload for updating ST3215-HS mapping or motion settings."""
+
+    speed: int | None = None
+    acc: int | None = None
+    sync_source: SyncSource | None = None
+    live_sync: bool | None = None
+    half_duplex_echo: bool | None = None
+    channels: list[HardwareChannelPayload] | None = None
+
+
+class HardwareTorqueRequest(BaseModel):
+    """Request payload for enabling or disabling ST3215-HS holding torque."""
+
+    enabled: bool
 
 
 def create_playground_app(
@@ -1481,6 +1668,103 @@ def create_playground_app(
                 lease_seconds=req.lease_seconds,
             )
         except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.get("/api/hardware/ports")
+    def get_hardware_ports(usb_only: bool = False) -> JSONResponse:
+        return _no_store_json(
+            {
+                "ports": list_serial_ports(usb_only=usb_only),
+                "defaults": get_env_serial_defaults(),
+                "hardware": session.hardware.get_status(),
+            }
+        )
+
+    @app.post("/api/hardware/connect")
+    def post_hardware_connect(req: HardwareConnectRequest) -> JSONResponse:
+        channels_dicts = (
+            [ch.model_dump(exclude_none=True) for ch in req.channels]
+            if req.channels is not None
+            else None
+        )
+        try:
+            state = session.connect_hardware(
+                req.port,
+                baudrate=req.baudrate,
+                half_duplex_echo=req.half_duplex_echo,
+                speed=req.speed,
+                acc=req.acc,
+                sync_source=req.sync_source,
+                channels=channels_dicts,
+                live_sync=req.live_sync,
+            )
+        except (RuntimeError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.post("/api/hardware/disconnect")
+    def post_hardware_disconnect(req: HardwareDisconnectRequest | None = None) -> JSONResponse:
+        disable_torque = bool(req.disable_torque) if req is not None else False
+        return _no_store_json(session.disconnect_hardware(disable_torque=disable_torque))
+
+    @app.post("/api/hardware/config")
+    def post_hardware_config(req: HardwareConfigRequest) -> JSONResponse:
+        channels_dicts = (
+            [ch.model_dump(exclude_none=True) for ch in req.channels]
+            if req.channels is not None
+            else None
+        )
+        try:
+            state = session.configure_hardware(
+                speed=req.speed,
+                acc=req.acc,
+                sync_source=req.sync_source,
+                live_sync=req.live_sync,
+                half_duplex_echo=req.half_duplex_echo,
+                channels=channels_dicts,
+            )
+        except (RuntimeError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.post("/api/hardware/sync")
+    def post_hardware_sync() -> JSONResponse:
+        try:
+            state = session.sync_hardware_now()
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.post("/api/hardware/torque")
+    def post_hardware_torque(req: HardwareTorqueRequest) -> JSONResponse:
+        try:
+            state = session.set_hardware_torque(req.enabled)
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.post("/api/hardware/ping")
+    def post_hardware_ping() -> JSONResponse:
+        try:
+            state = session.ping_hardware()
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.post("/api/hardware/read")
+    def post_hardware_read() -> JSONResponse:
+        try:
+            state = session.read_hardware_positions()
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _no_store_json(state)
+
+    @app.post("/api/hardware/calibrate")
+    def post_hardware_calibrate() -> JSONResponse:
+        try:
+            state = session.calibrate_hardware_offsets()
+        except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _no_store_json(state)
 
@@ -1979,6 +2263,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     background: var(--panel);
     border-left: 1px solid var(--border);
     min-height: 0;
+    overflow-y: auto;
   }
   .sandbox-actions {
     display: grid;
@@ -2203,6 +2488,149 @@ _PLAYGROUND_HTML = r"""<!doctype html>
   .joints-list.policy-driven .slider-row input[type="range"] {
     accent-color: var(--green);
   }
+  .hw-panel {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+    background: #0d1628;
+  }
+  .hw-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .hw-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .hw-body.collapsed {
+    display: none;
+  }
+  .hw-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .hw-select, .hw-num {
+    background: #0f172a;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 7px;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    min-width: 0;
+  }
+  .hw-select { flex: 1; }
+  .hw-baud { width: 102px; flex: 0 0 auto; }
+  .hw-num { width: 52px; text-align: right; padding: 3px 5px; }
+  .hw-num.id-input { width: 42px; text-align: center; }
+  .hw-num.off-input { width: 58px; }
+  .hw-opts-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .hw-param-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .hw-channels {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .hw-ch-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 7px;
+    background: var(--card);
+    border: 1px solid #263244;
+    font-size: 11px;
+  }
+  .hw-ch-row.disabled {
+    opacity: 0.55;
+  }
+  .hw-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #475569;
+    flex-shrink: 0;
+  }
+  .hw-dot.online { background: var(--green); box-shadow: 0 0 6px rgba(34, 197, 94, 0.7); }
+  .hw-dot.offline { background: var(--red); }
+  .hw-ch-name {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+    line-height: 1.15;
+  }
+  .hw-ch-role {
+    font-weight: 700;
+    color: var(--text);
+    text-transform: capitalize;
+    font-size: 11px;
+  }
+  .hw-ch-joint {
+    font-size: 9px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hw-ch-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    color: var(--muted);
+  }
+  .hw-ch-step {
+    min-width: 34px;
+    text-align: right;
+    color: var(--accent);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+  }
+  .hw-live-bar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .hw-joint-tag {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: #064e3b;
+    color: #a7f3d0;
+    border: 1px solid #10b981;
+  }
+  button.danger {
+    background: #991b1b;
+    border-color: #ef4444;
+    color: #fef2f2;
+  }
+  button.danger:hover:not(:disabled) {
+    background: #7f1d1d;
+    border-color: #f87171;
+  }
   .section-head {
     display: flex;
     align-items: center;
@@ -2215,8 +2643,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     flex-shrink: 0;
   }
   .joints-list {
-    flex: 1;
-    overflow-y: auto;
+    flex: 1 0 auto;
     padding: 6px 14px 16px;
     display: flex;
     flex-direction: column;
@@ -2348,6 +2775,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
       <span class="caption" id="obj-caption"></span>
     </div>
     <div class="status-pills">
+      <span class="pill" id="hw-pill" style="display:none"></span>
       <span class="pill" id="servo-pill" style="display:none"></span>
       <span class="pill" id="time-pill">t = 0.00s</span>
       <span class="pill live" id="status-pill">LIVE</span>
@@ -2419,6 +2847,69 @@ _PLAYGROUND_HTML = r"""<!doctype html>
         </div>
       </div>
 
+      <div class="hw-panel" id="hw-panel">
+        <div class="hw-head">
+          <div class="policy-title-group">
+            <span class="policy-title">ST3215-HS USB-TTL</span>
+            <span class="policy-chip" id="hw-chip">OFFLINE</span>
+          </div>
+          <div class="policy-file-actions">
+            <button id="hw-toggle-btn" class="mini-btn" title="Show or hide ST3215 servo controls">Hide</button>
+          </div>
+        </div>
+
+        <div class="hw-body" id="hw-body">
+          <div class="hw-row">
+            <select id="hw-port-select" class="hw-select" title="USB-TTL serial port"></select>
+            <button id="hw-refresh-ports-btn" class="mini-btn" title="Refresh serial ports">&#8635;</button>
+          </div>
+          <div class="hw-row">
+            <select id="hw-baud-select" class="hw-select hw-baud" title="ST3215 serial baudrate">
+              <option value="1000000" selected>1000000</option>
+              <option value="500000">500000</option>
+              <option value="250000">250000</option>
+              <option value="128000">128000</option>
+              <option value="115200">115200</option>
+              <option value="57600">57600</option>
+              <option value="38400">38400</option>
+            </select>
+            <button id="hw-connect-btn" class="primary" style="flex:1" title="Connect to selected ST3215-HS servos">Connect Servos</button>
+          </div>
+
+          <div class="hw-opts-row">
+            <label class="stochastic-toggle" title="Strip TX->RX echo when using a resistor/diode half-duplex USB-TTL adapter">
+              <input type="checkbox" id="hw-echo-checkbox" />
+              <span>Half-duplex</span>
+            </label>
+            <span class="hw-param-group">
+              <label for="hw-speed-input" title="0 = max ST3215-HS speed (instant)">Spd</label>
+              <input type="number" id="hw-speed-input" class="hw-num" min="0" max="32766" step="200" value="0" title="Moving speed in steps/s (0 = max ST3215-HS speed)" />
+              <label for="hw-acc-input" title="0 = instant (no acceleration ramp)">Acc</label>
+              <input type="number" id="hw-acc-input" class="hw-num" min="0" max="254" step="5" value="0" title="Acceleration ramp (0 = instant / no smoothing; 1-254 = x100 steps/s²)" />
+            </span>
+          </div>
+          <div class="hw-row">
+            <span class="cam-label" style="margin:0;white-space:nowrap">Track</span>
+            <select id="hw-sync-source-select" class="hw-select" title="Target sends slider/policy commands directly at full servo speed; Sim Pose mirrors MuJoCo's simulated joint trajectory">
+              <option value="target" selected>Target (Instant, 0=max speed/acc)</option>
+              <option value="sim_pos">Sim Joint Pose (Mirror MuJoCo speed)</option>
+            </select>
+          </div>
+
+          <div class="hw-channels" id="hw-channels-list"></div>
+
+          <div class="hw-live-bar">
+            <button id="hw-live-sync-btn" class="mini-btn active-toggle" disabled title="Automatically move real servos when joints move">Live Sync: ON</button>
+            <button id="hw-sync-now-btn" class="mini-btn" disabled title="Send current sim joint angles to all connected servos">Sync All</button>
+            <button id="hw-torque-btn" class="mini-btn" disabled title="Enable or disable holding torque on connected servos">Torque: ON</button>
+            <button id="hw-calibrate-btn" class="mini-btn" disabled title="Read physical servo positions and set Off (°) so the current physical pose matches MuJoCo">Match Pose</button>
+            <button id="hw-read-btn" class="mini-btn" style="grid-column:span 2" disabled title="Read present step positions from connected servos">Read Servo Positions</button>
+          </div>
+
+          <div class="policy-banner err" id="hw-error"></div>
+        </div>
+      </div>
+
       <div class="section-head">
         <span id="joints-heading">Actuated Joints</span>
         <span style="font-size:10px;">Double-click slider to neutral</span>
@@ -2454,6 +2945,25 @@ _PLAYGROUND_HTML = r"""<!doctype html>
   const policyFileInput = document.getElementById("policy-file-input");
   const stochasticCheckbox = document.getElementById("stochastic-checkbox");
   const policyActionsGrid = document.getElementById("policy-actions-grid");
+  const hwPillEl = document.getElementById("hw-pill");
+  const hwChipEl = document.getElementById("hw-chip");
+  const hwToggleBtn = document.getElementById("hw-toggle-btn");
+  const hwBodyEl = document.getElementById("hw-body");
+  const hwPortSelect = document.getElementById("hw-port-select");
+  const hwRefreshPortsBtn = document.getElementById("hw-refresh-ports-btn");
+  const hwBaudSelect = document.getElementById("hw-baud-select");
+  const hwConnectBtn = document.getElementById("hw-connect-btn");
+  const hwEchoCheckbox = document.getElementById("hw-echo-checkbox");
+  const hwSpeedInput = document.getElementById("hw-speed-input");
+  const hwAccInput = document.getElementById("hw-acc-input");
+  const hwSyncSourceSelect = document.getElementById("hw-sync-source-select");
+  const hwChannelsList = document.getElementById("hw-channels-list");
+  const hwLiveSyncBtn = document.getElementById("hw-live-sync-btn");
+  const hwSyncNowBtn = document.getElementById("hw-sync-now-btn");
+  const hwTorqueBtn = document.getElementById("hw-torque-btn");
+  const hwCalibrateBtn = document.getElementById("hw-calibrate-btn");
+  const hwReadBtn = document.getElementById("hw-read-btn");
+  const hwErrorEl = document.getElementById("hw-error");
 
   let builtJointCount = -1;
   let sliderEls = [];
@@ -2469,6 +2979,13 @@ _PLAYGROUND_HTML = r"""<!doctype html>
   let heldPolicyName = null;
   let holdHeartbeatId = null;
   let policyWs = null;
+  let hwConnected = false;
+  let hwLiveSync = true;
+  let hwTorqueEnabled = true;
+  let hwInitialized = false;
+  let hwBusy = false;
+  let builtHwSig = "";
+  let hwChannelRows = [];
 
   function showPolicyError(msg) {
     if (!msg) {
@@ -2478,6 +2995,290 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     }
     policyErrorEl.textContent = msg;
     policyErrorEl.classList.add("show");
+  }
+
+  function showHwError(msg) {
+    if (!msg) {
+      hwErrorEl.textContent = "";
+      hwErrorEl.classList.remove("show");
+      return;
+    }
+    hwErrorEl.textContent = msg;
+    hwErrorEl.classList.add("show");
+  }
+
+  function collectHwChannels() {
+    return hwChannelRows.map((row) => ({
+      joint_index: row.jointIndex,
+      servo_id: Math.max(0, Math.min(252, parseInt(row.idInput.value, 10) || 0)),
+      enabled: Boolean(row.enInput.checked),
+      invert: Boolean(row.invInput.checked),
+      offset_deg: Number.isFinite(parseFloat(row.offInput.value)) ? parseFloat(row.offInput.value) : 0.0,
+    }));
+  }
+
+  async function postHwAction(url, payload) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload !== undefined ? JSON.stringify(payload) : undefined,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showHwError(data.detail || `Hardware request failed (${res.status}).`);
+        return null;
+      }
+      showHwError("");
+      renderState(data);
+      return data;
+    } catch (err) {
+      showHwError(`Hardware request failed: ${err}`);
+      return null;
+    }
+  }
+
+  async function pushHwConfig(overrides = {}) {
+    const speedVal = parseInt(hwSpeedInput.value, 10);
+    const accVal = parseInt(hwAccInput.value, 10);
+    const payload = {
+      speed: Number.isFinite(speedVal) ? speedVal : 0,
+      acc: Number.isFinite(accVal) ? accVal : 0,
+      sync_source: hwSyncSourceSelect.value || "target",
+      half_duplex_echo: Boolean(hwEchoCheckbox.checked),
+      channels: collectHwChannels(),
+      ...overrides,
+    };
+    return postHwAction("/api/hardware/config", payload);
+  }
+
+  async function refreshHardwarePorts() {
+    try {
+      const res = await fetch("/api/hardware/ports", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const ports = Array.isArray(data.ports) ? data.ports : [];
+      const prevVal = hwPortSelect.value;
+      const preferred =
+        prevVal ||
+        (data.hardware && data.hardware.port) ||
+        (data.defaults && data.defaults.port) ||
+        "";
+
+      hwPortSelect.innerHTML = "";
+      if (ports.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = preferred || "";
+        opt.textContent = preferred ? `${preferred} (configured)` : "No serial ports detected";
+        hwPortSelect.appendChild(opt);
+      } else {
+        let matched = false;
+        for (const p of ports) {
+          const opt = document.createElement("option");
+          opt.value = p.device;
+          const usbTag = p.is_usb ? " [USB]" : "";
+          const desc = p.description && p.description !== "n/a" ? ` — ${p.description}` : "";
+          opt.textContent = `${p.device}${usbTag}${desc}`;
+          if (preferred && p.device === preferred) {
+            opt.selected = true;
+            matched = true;
+          }
+          hwPortSelect.appendChild(opt);
+        }
+        if (preferred && !matched) {
+          const opt = document.createElement("option");
+          opt.value = preferred;
+          opt.textContent = `${preferred} (configured)`;
+          opt.selected = true;
+          hwPortSelect.insertBefore(opt, hwPortSelect.firstChild);
+        }
+      }
+
+      if (!hwInitialized && data.hardware) {
+        hwBaudSelect.value = String(data.hardware.baudrate || 1000000);
+        hwEchoCheckbox.checked = Boolean(data.hardware.half_duplex_echo);
+        hwSpeedInput.value = String(data.hardware.speed ?? 0);
+        hwAccInput.value = String(data.hardware.acc ?? 0);
+        hwSyncSourceSelect.value = data.hardware.sync_source || "target";
+        hwInitialized = true;
+      }
+    } catch (_) {}
+  }
+
+  function buildHwChannelRows(channels) {
+    hwChannelsList.innerHTML = "";
+    hwChannelRows = [];
+    if (!channels || channels.length === 0) {
+      hwChannelsList.innerHTML = '<div class="empty-note" style="padding:4px">No joints to map.</div>';
+      return;
+    }
+    for (const ch of channels) {
+      const rowEl = document.createElement("div");
+      rowEl.className = `hw-ch-row${ch.enabled ? "" : " disabled"}`;
+      rowEl.innerHTML = `
+        <input type="checkbox" class="hw-en" ${ch.enabled ? "checked" : ""} title="Select servo for connection" />
+        <span class="hw-dot" title="Disconnected"></span>
+        <div class="hw-ch-name">
+          <span class="hw-ch-role"></span>
+          <span class="hw-ch-joint"></span>
+        </div>
+        <div class="hw-ch-meta">
+          <span>ID</span>
+          <input type="number" class="hw-num id-input hw-id" min="0" max="252" value="${ch.servo_id}" title="ST3215 servo ID (0-252)" />
+          <label class="stochastic-toggle" title="Invert servo direction">
+            <input type="checkbox" class="hw-inv" ${ch.invert ? "checked" : ""} />
+            <span>Inv</span>
+          </label>
+          <input type="number" class="hw-num off-input hw-off" min="-180" max="180" step="0.5" value="${ch.offset_deg}" title="Neutral pose offset from servo 0° (auto-loaded from URDF)" />
+          <span>&deg;</span>
+          <span class="hw-ch-step">--</span>
+        </div>
+      `;
+      rowEl.querySelector(".hw-ch-role").textContent = ch.role;
+      const jSpan = rowEl.querySelector(".hw-ch-joint");
+      jSpan.textContent = ch.joint_label;
+      jSpan.title = ch.joint_label;
+
+      const enInput = rowEl.querySelector(".hw-en");
+      const dotEl = rowEl.querySelector(".hw-dot");
+      const idInput = rowEl.querySelector(".hw-id");
+      const invInput = rowEl.querySelector(".hw-inv");
+      const offInput = rowEl.querySelector(".hw-off");
+      const stepEl = rowEl.querySelector(".hw-ch-step");
+
+      const onChannelEdit = () => {
+        rowEl.classList.toggle("disabled", !enInput.checked);
+        if (hwConnected) pushHwConfig();
+      };
+      enInput.addEventListener("change", onChannelEdit);
+      idInput.addEventListener("change", onChannelEdit);
+      invInput.addEventListener("change", onChannelEdit);
+      offInput.addEventListener("change", onChannelEdit);
+
+      hwChannelsList.appendChild(rowEl);
+      hwChannelRows.push({
+        jointIndex: ch.joint_index,
+        rowEl,
+        enInput,
+        dotEl,
+        idInput,
+        invInput,
+        offInput,
+        stepEl,
+      });
+    }
+  }
+
+  function renderHardware(hw) {
+    if (!hw) return;
+    hwConnected = Boolean(hw.connected);
+    hwLiveSync = Boolean(hw.live_sync);
+    hwTorqueEnabled = Boolean(hw.torque_enabled);
+
+    const channels = Array.isArray(hw.channels) ? hw.channels : [];
+    const sig = channels.map((c) => `${c.joint_index}:${c.joint_label}:${c.role}`).join("|");
+    if (sig !== builtHwSig) {
+      builtHwSig = sig;
+      buildHwChannelRows(channels);
+    }
+
+    if (!hwInitialized) {
+      hwBaudSelect.value = String(hw.baudrate || 1000000);
+      hwEchoCheckbox.checked = Boolean(hw.half_duplex_echo);
+      hwSpeedInput.value = String(hw.speed ?? 0);
+      hwAccInput.value = String(hw.acc ?? 0);
+      hwSyncSourceSelect.value = hw.sync_source || "target";
+      hwInitialized = true;
+    }
+
+    hwChipEl.classList.remove("ready", "running");
+    if (hwConnected) {
+      const ratio = `${hw.online_count}/${hw.enabled_count}`;
+      if (hwLiveSync) {
+        hwChipEl.textContent = `LIVE · ${ratio}`;
+        hwChipEl.classList.add("running");
+      } else {
+        hwChipEl.textContent = `PAUSED · ${ratio}`;
+        hwChipEl.classList.add("ready");
+      }
+      hwPillEl.textContent = `ST3215 ${ratio}`;
+      hwPillEl.className = `pill ${hwLiveSync ? "policy" : "paused"}`;
+      hwPillEl.style.display = "inline-block";
+    } else {
+      hwChipEl.textContent = hw.sdk_available ? "OFFLINE" : "NO SDK";
+      hwPillEl.style.display = "none";
+    }
+
+    if (!hwBusy) {
+      hwConnectBtn.disabled = !hw.sdk_available;
+      hwConnectBtn.textContent = hwConnected ? "Disconnect" : "Connect Servos";
+      hwConnectBtn.classList.toggle("danger", hwConnected);
+      hwConnectBtn.classList.toggle("primary", !hwConnected);
+    }
+
+    hwPortSelect.disabled = hwConnected || hwBusy;
+    hwBaudSelect.disabled = hwConnected || hwBusy;
+    hwRefreshPortsBtn.disabled = hwConnected || hwBusy;
+
+    hwLiveSyncBtn.disabled = !hwConnected;
+    hwLiveSyncBtn.textContent = `Live Sync: ${hwLiveSync ? "ON" : "OFF"}`;
+    hwLiveSyncBtn.classList.toggle("active-toggle", hwConnected && hwLiveSync);
+
+    hwSyncNowBtn.disabled = !hwConnected;
+
+    hwTorqueBtn.disabled = !hwConnected;
+    hwTorqueBtn.textContent = `Torque: ${hwTorqueEnabled ? "ON" : "OFF"}`;
+    hwTorqueBtn.classList.toggle("warn", hwConnected && !hwTorqueEnabled);
+
+    hwCalibrateBtn.disabled = !hwConnected;
+    hwReadBtn.disabled = !hwConnected;
+
+    if (hwConnected && hw.last_error) {
+      showHwError(hw.last_error);
+    }
+
+    for (let i = 0; i < channels.length; i++) {
+      const ch = channels[i];
+      const row = hwChannelRows[i];
+      if (!row) continue;
+
+      row.dotEl.classList.remove("online", "offline");
+      if (hwConnected && ch.enabled) {
+        row.dotEl.classList.add(ch.online ? "online" : "offline");
+        row.dotEl.title = ch.online
+          ? `Online (model ${ch.model_number ?? "?"})`
+          : (ch.error || "No response");
+      } else {
+        row.dotEl.title = ch.enabled ? "Disconnected" : "Disabled";
+      }
+
+      if (hwConnected && ch.enabled && ch.online) {
+        if (ch.last_sent_steps != null) {
+          row.stepEl.textContent = String(ch.last_sent_steps);
+          row.stepEl.title = `Commanded step ${ch.last_sent_steps}`;
+        } else if (ch.present_steps != null) {
+          row.stepEl.textContent = String(ch.present_steps);
+          row.stepEl.title = `Present step ${ch.present_steps} (${ch.present_deg ?? 0}°)`;
+        } else {
+          row.stepEl.textContent = "OK";
+          row.stepEl.title = "Online";
+        }
+      } else {
+        row.stepEl.textContent = "--";
+        row.stepEl.title = "";
+      }
+
+      const jointUi = sliderEls[ch.joint_index];
+      if (jointUi && jointUi.hwTag) {
+        if (hwConnected && ch.enabled && ch.online) {
+          const stp = ch.last_sent_steps != null ? ch.last_sent_steps : ch.present_steps;
+          jointUi.hwTag.textContent = stp != null ? `ID ${ch.servo_id} · ${stp}` : `ID ${ch.servo_id}`;
+          jointUi.hwTag.style.display = "inline-block";
+        } else {
+          jointUi.hwTag.style.display = "none";
+        }
+      }
+    }
   }
 
   function connectPolicyWs() {
@@ -2710,6 +3511,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
         <div class="joint-top">
           <span class="joint-name" title="${j.label}">${j.label}</span>
           <div class="joint-meta">
+            <span class="hw-joint-tag" style="display:none"></span>
             <span class="tag">${j.joint_type}</span>
             <button class="mini-btn" data-neutral="${j.neutral}" title="Reset joint to neutral">0</button>
           </div>
@@ -2744,6 +3546,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
       const satBadge = card.querySelector(".sat-badge");
       const tqFill = card.querySelector(".tq-bar-fill");
       const zeroBtn = card.querySelector("button[data-neutral]");
+      const hwTag = card.querySelector(".hw-joint-tag");
 
       range.addEventListener("pointerdown", () => activeDrag.add(j.index));
       const release = () => activeDrag.delete(j.index);
@@ -2766,7 +3569,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
       zeroBtn.addEventListener("click", snapNeutral);
 
       jointsListEl.appendChild(card);
-      sliderEls.push({ spec: j, range, tgtLabel, posVal, velVal, tqVal, satBadge, tqFill });
+      sliderEls.push({ spec: j, range, tgtLabel, posVal, velVal, tqVal, satBadge, tqFill, hwTag });
     }
     builtJointCount = joints.length;
   }
@@ -2933,6 +3736,10 @@ _PLAYGROUND_HTML = r"""<!doctype html>
         ui.tqFill.style.backgroundColor = "var(--green)";
       }
     }
+
+    if (state.hardware) {
+      renderHardware(state.hardware);
+    }
   }
 
   // Policy upload / unload / mode / hold-to-run controls
@@ -2965,6 +3772,91 @@ _PLAYGROUND_HTML = r"""<!doctype html>
   });
   stochasticCheckbox.addEventListener("change", async () => {
     renderState(await postJson("/api/policy/mode", { stochastic: stochasticCheckbox.checked }));
+  });
+
+  // ST3215-HS USB-TTL hardware controls
+  hwToggleBtn.addEventListener("click", () => {
+    const collapsed = hwBodyEl.classList.toggle("collapsed");
+    hwToggleBtn.textContent = collapsed ? "Show" : "Hide";
+  });
+  hwRefreshPortsBtn.addEventListener("click", () => {
+    refreshHardwarePorts();
+  });
+  hwConnectBtn.addEventListener("click", async () => {
+    if (hwBusy) return;
+    hwBusy = true;
+    showHwError("");
+    try {
+      if (hwConnected) {
+        hwConnectBtn.disabled = true;
+        hwConnectBtn.textContent = "Disconnecting…";
+        await postHwAction("/api/hardware/disconnect", { disable_torque: false });
+      } else {
+        const port = hwPortSelect.value;
+        if (!port) {
+          showHwError("Select a USB-TTL serial port first (click refresh if just plugged in).");
+          return;
+        }
+        hwConnectBtn.disabled = true;
+        hwConnectBtn.textContent = "Connecting…";
+        const speedVal = parseInt(hwSpeedInput.value, 10);
+        const accVal = parseInt(hwAccInput.value, 10);
+        await postHwAction("/api/hardware/connect", {
+          port,
+          baudrate: parseInt(hwBaudSelect.value, 10) || 1000000,
+          half_duplex_echo: Boolean(hwEchoCheckbox.checked),
+          speed: Number.isFinite(speedVal) ? speedVal : 0,
+          acc: Number.isFinite(accVal) ? accVal : 0,
+          sync_source: hwSyncSourceSelect.value || "target",
+          live_sync: true,
+          channels: collectHwChannels(),
+        });
+      }
+    } finally {
+      hwBusy = false;
+      hwConnectBtn.disabled = false;
+      hwConnectBtn.textContent = hwConnected ? "Disconnect" : "Connect Servos";
+      hwConnectBtn.classList.toggle("danger", hwConnected);
+      hwConnectBtn.classList.toggle("primary", !hwConnected);
+    }
+  });
+  hwEchoCheckbox.addEventListener("change", () => {
+    if (hwConnected) pushHwConfig();
+  });
+  hwSpeedInput.addEventListener("change", () => {
+    if (hwConnected) pushHwConfig();
+  });
+  hwAccInput.addEventListener("change", () => {
+    if (hwConnected) pushHwConfig();
+  });
+  hwSyncSourceSelect.addEventListener("change", () => {
+    if (hwConnected) pushHwConfig();
+  });
+  hwLiveSyncBtn.addEventListener("click", () => {
+    if (!hwConnected) return;
+    pushHwConfig({ live_sync: !hwLiveSync });
+  });
+  hwSyncNowBtn.addEventListener("click", () => {
+    if (!hwConnected) return;
+    postHwAction("/api/hardware/sync");
+  });
+  hwTorqueBtn.addEventListener("click", () => {
+    if (!hwConnected) return;
+    postHwAction("/api/hardware/torque", { enabled: !hwTorqueEnabled });
+  });
+  hwCalibrateBtn.addEventListener("click", async () => {
+    if (!hwConnected) return;
+    const data = await postHwAction("/api/hardware/calibrate");
+    if (data && data.hardware && Array.isArray(data.hardware.channels)) {
+      for (let i = 0; i < data.hardware.channels.length; i++) {
+        const row = hwChannelRows[i];
+        if (row) row.offInput.value = String(data.hardware.channels[i].offset_deg);
+      }
+    }
+  });
+  hwReadBtn.addEventListener("click", () => {
+    if (!hwConnected) return;
+    postHwAction("/api/hardware/read");
   });
 
   window.addEventListener("blur", () => stopPolicyHold());
@@ -3073,6 +3965,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     const tag = e.target ? e.target.tagName : "";
     const isTextInput =
       tag === "TEXTAREA" ||
+      tag === "SELECT" ||
       (tag === "INPUT" && e.target.type !== "range" && e.target.type !== "checkbox");
     if (isTextInput) return;
 
@@ -3126,6 +4019,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     const streamEl = document.getElementById("stream");
     if (streamEl) streamEl.src = "/stream.mjpg";
     connectPolicyWs();
+    refreshHardwarePorts();
   });
 
   // Periodic telemetry polling
