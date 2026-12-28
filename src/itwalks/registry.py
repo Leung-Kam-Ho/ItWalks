@@ -237,6 +237,49 @@ def _parse_domain_randomization(
     )
 
 
+def _parse_idle_pose(
+    raw: Any, cfg_path: Path
+) -> tuple[float, ...] | dict[str, float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        parsed_map: dict[str, float] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError(
+                    f"idle_pose mapping keys must be non-empty joint names in {cfg_path}, got {k!r}"
+                )
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise TypeError(
+                    f"idle_pose[{k!r}] must be a finite number in {cfg_path}, got {v!r}"
+                )
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(
+                    f"idle_pose[{k!r}] must be finite in {cfg_path}, got {v!r}"
+                )
+            parsed_map[k.strip()] = fv
+        return parsed_map
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        raise TypeError(
+            f"idle_pose must be a list of numbers or a joint-name mapping in {cfg_path}, "
+            f"got {type(raw).__name__}"
+        )
+    parsed_seq: list[float] = []
+    for idx, v in enumerate(raw):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise TypeError(
+                f"idle_pose[{idx}] must be a finite number in {cfg_path}, got {v!r}"
+            )
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(
+                f"idle_pose[{idx}] must be finite in {cfg_path}, got {v!r}"
+            )
+        parsed_seq.append(fv)
+    return tuple(parsed_seq)
+
+
 @dataclass
 class ObjectSpec:
     """Metadata and simulation configuration for a trainable non-walking object."""
@@ -270,6 +313,7 @@ class ObjectSpec:
     upright_reward_weight: float = 0.10
     camera_distance: float = 2.6
     camera_elevation: float = -22.0
+    idle_pose: tuple[float, ...] | dict[str, float] | None = None
     domain_randomization: DomainRandomizationConfig | None = None
 
     def __post_init__(self) -> None:
@@ -475,6 +519,12 @@ def load_object_from_dir(obj_dir: Path, action: str | None = None) -> ObjectSpec
         if action_cfg_path is not None and "default_hidden_dim" in action_data
         else cfg_path
     )
+    idle_pose_source_path = (
+        action_cfg_path
+        if action_cfg_path is not None and "idle_pose" in action_data
+        else cfg_path
+    )
+    idle_pose = _parse_idle_pose(data.get("idle_pose"), idle_pose_source_path)
 
     return ObjectSpec(
         name=name,
@@ -511,6 +561,7 @@ def load_object_from_dir(obj_dir: Path, action: str | None = None) -> ObjectSpec
         upright_reward_weight=float(data.get("upright_reward_weight", 0.10)),
         camera_distance=float(data.get("camera_distance", 2.6)),
         camera_elevation=float(data.get("camera_elevation", -22.0)),
+        idle_pose=idle_pose,
         domain_randomization=domain_randomization,
     )
 
