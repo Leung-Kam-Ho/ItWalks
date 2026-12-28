@@ -1,16 +1,22 @@
-"""Real-time Feetech ST3215-HS USB-TTL servo bridge for the ItWalks Playground.
+"""Real-time Feetech ST3215-HS servo bridge for the ItWalks Playground.
 
-Uses the ``stservo-python`` (``scservo_sdk`` + ``stservo_python``) package to discover
-USB-TTL serial ports, ping/connect servos (defaulting to ID 1 bottom, ID 2 middle,
-ID 3 head), and stream synchronized joint position commands in a dedicated non-blocking
-background thread whenever joints move in the MuJoCo playground.
+Supports both:
+- **ESP32-S3 single-pin USB controller** (``examples/esp32_s3/st3215_esp32s3.ino`` from
+  ``stservo-python`` over USB CDC at 115200 baud, GPIO 17 -> ST3215 bus) — default
+- **Direct USB-TTL converter** via ``scservo_sdk`` (``PortHandler`` + ``sms_sts``)
+
+Discovers serial ports, pings/connects selectable servos (defaulting to ID 1 bottom,
+ID 2 middle, ID 3 head), auto-loads URDF neutral pose offsets, and streams synchronized
+joint position commands in a dedicated non-blocking background thread.
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import os
+import re
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -49,11 +55,23 @@ MAX_SERVO_ID = 252
 SyncSource = Literal["target", "sim_pos"]
 SYNC_SOURCES: tuple[SyncSource, ...] = ("target", "sim_pos")
 
+TransportMode = Literal["esp32_s3", "usb_ttl"]
+TRANSPORT_MODES: tuple[TransportMode, ...] = ("esp32_s3", "usb_ttl")
+DEFAULT_TRANSPORT: TransportMode = "esp32_s3"
+ESP32_USB_BAUDRATE = 115_200
+
 DEFAULT_SERVO_ROLES: tuple[str, ...] = ("bottom", "middle", "head")
 
 # Feetech STS/SMS SRAM torque enable register address (matches scservo_sdk.SMS_STS_TORQUE_ENABLE).
 _SMS_STS_TORQUE_ENABLE = 40
 _COMM_SUCCESS = 0
+_COMM_RX_TIMEOUT = -6
+_COMM_NOT_AVAILABLE = -9
+
+_RE_ESP32_ID = re.compile(r"\bID=(\d+)\b")
+_RE_ESP32_MODEL = re.compile(r"\bMODEL=(\d+)\b")
+_RE_ESP32_ERR = re.compile(r"\bErr=0x([0-9A-Fa-f]+)\b", re.IGNORECASE)
+_RE_ESP32_POS = re.compile(r"\bPos=(-?\d+)\b")
 
 
 def rad_to_st3215_steps(
@@ -169,6 +187,27 @@ def _is_usb_serial_port(port: Any) -> bool:
     return vid is not None or "usb" in device_lower or "acm" in device_lower
 
 
+def _is_esp32_serial_port(port: Any) -> bool:
+    device_lower = str(getattr(port, "device", "") or "").lower()
+    desc_lower = str(getattr(port, "description", "") or "").lower()
+    vid = getattr(port, "vid", None)
+    return (
+        vid == 0x303A
+        or "usbmodem" in device_lower
+        or "esp32" in desc_lower
+        or "jtag" in desc_lower
+    )
+
+
+def is_pyserial_available() -> bool:
+    """Return True when ``pyserial`` can be imported (required for ESP32-S3 and USB-TTL)."""
+    try:
+        import serial  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def is_stservo_sdk_available() -> bool:
     """Return True when ``scservo_sdk`` and ``pyserial`` can be imported."""
     try:
@@ -189,7 +228,7 @@ def _close_port_quietly(port_handler: Any) -> None:
 
 
 def get_env_serial_defaults() -> dict[str, Any]:
-    """Read optional ``STSERVO_*`` defaults from ``.env`` / environment without exiting."""
+    """Read optional ``ESP32_PORT`` / ``STSERVO_*`` defaults from ``.env`` without exiting."""
     try:
         from stservo_python import load_dotenv
 
@@ -197,7 +236,12 @@ def get_env_serial_defaults() -> dict[str, Any]:
     except (ImportError, OSError, ValueError) as exc:
         logger.debug("Skipping stservo_python .env load: %s", exc)
 
-    port = (os.environ.get("STSERVO_PORT") or os.environ.get("DEVICENAME") or "").strip() or None
+    esp32_port = (os.environ.get("ESP32_PORT") or "").strip() or None
+    usb_ttl_port = (
+        os.environ.get("STSERVO_PORT") or os.environ.get("DEVICENAME") or ""
+    ).strip() or None
+    port = esp32_port or usb_ttl_port
+
     raw_baud = (os.environ.get("STSERVO_BAUDRATE") or os.environ.get("BAUDRATE") or "").strip()
     try:
         baudrate = int(raw_baud) if raw_baud else DEFAULT_BAUDRATE
@@ -210,14 +254,17 @@ def get_env_serial_defaults() -> dict[str, Any]:
     half_duplex_echo = raw_echo in ("1", "true", "yes", "on")
 
     return {
+        "transport": DEFAULT_TRANSPORT,
         "port": port,
+        "esp32_port": esp32_port,
+        "usb_ttl_port": usb_ttl_port,
         "baudrate": baudrate,
         "half_duplex_echo": half_duplex_echo,
     }
 
 
 def list_serial_ports(*, usb_only: bool = False) -> list[dict[str, Any]]:
-    """List available serial devices via ``pyserial`` (USB devices sorted first)."""
+    """List available serial devices via ``pyserial`` (ESP32-S3 and USB devices sorted first)."""
     try:
         from serial.tools import list_ports as pyserial_list_ports
     except ImportError:
@@ -227,6 +274,7 @@ def list_serial_ports(*, usb_only: bool = False) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for port in raw_ports:
         is_usb = _is_usb_serial_port(port)
+        is_esp32 = _is_esp32_serial_port(port)
         if usb_only and not is_usb:
             continue
         vid = getattr(port, "vid", None)
@@ -240,11 +288,12 @@ def list_serial_ports(*, usb_only: bool = False) -> list[dict[str, Any]]:
                 "vid_pid": f"{vid:04X}:{pid:04X}" if (vid is not None and pid is not None) else None,
                 "serial_number": str(getattr(port, "serial_number", "") or ""),
                 "is_usb": is_usb,
+                "is_esp32": is_esp32,
             }
         )
 
-    # Prefer USB-TTL converters at the top of the dropdown.
-    results.sort(key=lambda item: (not item["is_usb"], item["device"]))
+    # Prefer ESP32-S3 and USB-TTL devices at the top of the dropdown.
+    results.sort(key=lambda item: (not item["is_esp32"], not item["is_usb"], item["device"]))
     return results
 
 
@@ -298,10 +347,226 @@ class ServoChannelRuntime:
         }
 
 
-DriverFactory = Callable[[str, int, bool], tuple[Any, Any]]
+DriverFactory = Callable[..., tuple[Any, Any]]
 
 
-def _default_driver_factory(port: str, baudrate: int, half_duplex_echo: bool) -> tuple[Any, Any]:
+class ESP32S3PortHandler:
+    """Thin port wrapper around ``stservo_python.ESP32ServoClient``."""
+
+    def __init__(
+        self,
+        port_name: str,
+        client: Any,
+        *,
+        servo_baudrate: int = DEFAULT_BAUDRATE,
+    ) -> None:
+        self.port_name = port_name
+        self.client = client
+        self.baudrate = int(servo_baudrate)
+        self.half_duplex_echo = False
+        self.is_open = True
+
+    def closePort(self) -> None:
+        self.is_open = False
+        if self.client is not None:
+            try:
+                self.client.close()
+            finally:
+                self.client = None
+
+
+class ESP32S3GroupSyncWrite:
+    """Single-packet per-ID sync writer using ``ESP32ServoClient.sync`` (``sync 1:deg 2:deg ...``).
+
+    Sends ONE broadcast ``INST_SYNC_WRITE`` bus packet on the ESP32-S3 (no per-servo RX status
+    wait, <2 ms USB turnaround) for 1..20 servos simultaneously.
+    """
+
+    def __init__(self, packet_handler: ESP32S3PacketHandler) -> None:
+        self._ph = packet_handler
+        self._staged: list[tuple[int, int, int, int]] = []
+
+    def stage(self, scs_id: int, position: int, speed: int, acc: int) -> bool:
+        self._staged.append((int(scs_id), int(position), int(speed), int(acc)))
+        return True
+
+    def clearParam(self) -> None:
+        self._staged.clear()
+
+    def txPacket(self) -> int:
+        if not self._staged:
+            return _COMM_NOT_AVAILABLE
+        client = self._ph.port_handler.client
+        if client is None:
+            self._ph.last_comm_error = "ESP32-S3 connection is closed."
+            return _COMM_RX_TIMEOUT
+
+        batch = list(self._staged)
+        # Group by (speed, acc) in case items differ; normally all items share one speed/acc.
+        groups: dict[tuple[int, int], list[tuple[int, float]]] = {}
+        for sid, step, speed, acc in batch:
+            deg = round(max(-180.0, min(180.0, st3215_steps_to_deg(step))), 2)
+            groups.setdefault((speed, acc), []).append((sid, deg))
+
+        try:
+            for (speed, acc), targets in groups.items():
+                client.sync(targets, speed=speed, acc=acc)
+        except _SERIAL_ERRORS as exc:
+            self._ph.last_comm_error = str(exc)
+            return _COMM_RX_TIMEOUT
+
+        self._ph.last_comm_error = ""
+        return _COMM_SUCCESS
+
+
+class ESP32S3PacketHandler:
+    """``sms_sts``-compatible packet adapter backed by ``stservo_python.ESP32ServoClient``.
+
+    Speaks the low-latency persistent USB Serial protocol implemented in
+    ``STServo_Python/examples/esp32_s3/st3215_esp32s3/st3215_esp32s3.ino``
+    (``ping``, ``read``, per-ID ``sync``, ``torque``, ``zero``, ``baud``).
+    """
+
+    def __init__(self, port_handler: ESP32S3PortHandler) -> None:
+        self.port_handler = port_handler
+        self.groupSyncWrite = ESP32S3GroupSyncWrite(self)
+        self.last_comm_error: str = ""
+
+    def ping(self, scs_id: int) -> tuple[int, int, int]:
+        client = self.port_handler.client
+        if client is None:
+            self.last_comm_error = "ESP32-S3 connection is closed."
+            return 0, _COMM_RX_TIMEOUT, 0
+        try:
+            lines = client.ping(int(scs_id))
+        except _SERIAL_ERRORS as exc:
+            self.last_comm_error = str(exc)
+            return 0, _COMM_RX_TIMEOUT, 0
+        joined = "\n".join(lines)
+        model_m = _RE_ESP32_MODEL.search(joined)
+        err_m = _RE_ESP32_ERR.search(joined)
+        model_num = int(model_m.group(1)) if model_m else 0
+        rx_err = int(err_m.group(1), 16) if err_m else 0
+        self.last_comm_error = ""
+        return model_num, _COMM_SUCCESS, rx_err
+
+    def ReadPos(self, scs_id: int) -> tuple[int, int, int]:
+        client = self.port_handler.client
+        if client is None:
+            self.last_comm_error = "ESP32-S3 connection is closed."
+            return 0, _COMM_RX_TIMEOUT, 0
+        try:
+            lines = client.read(int(scs_id))
+        except _SERIAL_ERRORS as exc:
+            self.last_comm_error = str(exc)
+            return 0, _COMM_RX_TIMEOUT, 0
+        joined = "\n".join(lines)
+        pos_m = _RE_ESP32_POS.search(joined)
+        if not pos_m:
+            self.last_comm_error = f"Unexpected read response for ID {scs_id}: {joined!r}"
+            return 0, _COMM_RX_TIMEOUT, 0
+        err_m = _RE_ESP32_ERR.search(joined)
+        rx_err = int(err_m.group(1), 16) if err_m else 0
+        self.last_comm_error = ""
+        return int(pos_m.group(1)), _COMM_SUCCESS, rx_err
+
+    def read_positions_batch(self, scs_ids: Sequence[int]) -> dict[int, tuple[int, int, int]] | None:
+        """Batch-read multiple servo IDs via a single ``read id1,id2,...`` command."""
+        client = self.port_handler.client
+        if client is None or not scs_ids:
+            return None
+        try:
+            lines = client.read(*(int(sid) for sid in scs_ids))
+        except _SERIAL_ERRORS:
+            return None
+        parsed: dict[int, tuple[int, int, int]] = {}
+        for line in lines:
+            id_m = _RE_ESP32_ID.search(line)
+            pos_m = _RE_ESP32_POS.search(line)
+            if not id_m or not pos_m:
+                continue
+            err_m = _RE_ESP32_ERR.search(line)
+            rx_err = int(err_m.group(1), 16) if err_m else 0
+            parsed[int(id_m.group(1))] = (int(pos_m.group(1)), _COMM_SUCCESS, rx_err)
+        return parsed if len(parsed) == len(scs_ids) else None
+
+    def SyncWritePosEx(self, scs_id: int, position: int, speed: int, acc: int) -> bool:
+        return self.groupSyncWrite.stage(scs_id, position, speed, acc)
+
+    def write1ByteTxRx(self, scs_id: int, address: int, value: int) -> tuple[int, int]:
+        client = self.port_handler.client
+        if client is None:
+            self.last_comm_error = "ESP32-S3 connection is closed."
+            return _COMM_RX_TIMEOUT, 0
+        if int(address) == _SMS_STS_TORQUE_ENABLE:
+            try:
+                if int(value) == 128:
+                    client.zero(int(scs_id))
+                else:
+                    client.torque(int(scs_id), bool(int(value)))
+            except _SERIAL_ERRORS as exc:
+                self.last_comm_error = str(exc)
+                return _COMM_RX_TIMEOUT, 0
+            self.last_comm_error = ""
+            return _COMM_SUCCESS, 0
+        self.last_comm_error = f"Unsupported register write {address} on ESP32-S3 bridge"
+        return _COMM_NOT_AVAILABLE, 0
+
+    def getTxRxResult(self, result: int) -> str:
+        if result == _COMM_SUCCESS:
+            return "[ESP32-S3] OK"
+        return self.last_comm_error or f"[ESP32-S3] Error ({result})"
+
+    def getRxPacketError(self, error: int) -> str:
+        return "" if error == 0 else f"[ServoStatus] Error 0x{int(error):02X}"
+
+
+def _open_esp32_driver(port: str, servo_baudrate: int) -> tuple[ESP32S3PortHandler, ESP32S3PacketHandler]:
+    """Open a persistent ``ESP32ServoClient`` connection to ``st3215_esp32s3.ino``."""
+    try:
+        from stservo_python import ESP32ServoClient, ESP32ServoError
+    except ImportError as exc:
+        raise RuntimeError(
+            "stservo-python (with ESP32ServoClient) is not installed. "
+            "Run `uv sync` to install the latest stservo-python package."
+        ) from exc
+
+    client = ESP32ServoClient(port=port, baudrate=ESP32_USB_BAUDRATE, timeout=0.1)
+    try:
+        client.open()
+    except Exception as exc:
+        raise RuntimeError(f"Failed to open ESP32-S3 port '{port}': {exc}") from exc
+
+    port_handler = ESP32S3PortHandler(port, client, servo_baudrate=servo_baudrate)
+    packet_handler = ESP32S3PacketHandler(port_handler)
+
+    # Probe controller readiness (handles both instant native USB CDC and auto-resetting UART boards).
+    try:
+        client.send("help", timeout=0.5)
+    except ESP32ServoError:
+        time.sleep(0.5)
+        try:
+            client.send("help", timeout=1.0)
+        except ESP32ServoError as exc:
+            _close_port_quietly(port_handler)
+            raise RuntimeError(
+                f"No response from ESP32-S3 on '{port}' ({exc}). "
+                "Verify the latest st3215_esp32s3.ino is flashed and USB CDC On Boot is Enabled."
+            ) from exc
+
+    if int(servo_baudrate) != DEFAULT_BAUDRATE:
+        try:
+            client.send(f"baud {int(servo_baudrate)}", timeout=0.6)
+        except ESP32ServoError as exc:
+            _close_port_quietly(port_handler)
+            raise RuntimeError(
+                f"Failed to set ESP32-S3 servo bus baudrate to {servo_baudrate}: {exc}"
+            ) from exc
+
+    return port_handler, packet_handler
+
+
+def _open_usb_ttl_driver(port: str, baudrate: int, half_duplex_echo: bool) -> tuple[Any, Any]:
     """Open a real ``scservo_sdk`` ``PortHandler`` and ``sms_sts`` packet handler."""
     try:
         from scservo_sdk import PortHandler, sms_sts
@@ -331,6 +596,21 @@ def _default_driver_factory(port: str, baudrate: int, half_duplex_echo: bool) ->
 
     packet_handler = sms_sts(port_handler)
     return port_handler, packet_handler
+
+
+def _default_driver_factory(
+    port: str,
+    baudrate: int,
+    half_duplex_echo: bool,
+    transport: TransportMode = DEFAULT_TRANSPORT,
+) -> tuple[Any, Any]:
+    if transport == "esp32_s3":
+        return _open_esp32_driver(port, baudrate)
+    if transport == "usb_ttl":
+        return _open_usb_ttl_driver(port, baudrate, half_duplex_echo)
+    raise ValueError(
+        f"Unsupported transport {transport!r}. Choose from: {', '.join(TRANSPORT_MODES)}."
+    )
 
 
 def build_default_channels(
@@ -395,6 +675,7 @@ class ST3215Bridge:
             ch.joint_index: ServoChannelRuntime() for ch in self._channels
         }
 
+        self._transport: TransportMode = DEFAULT_TRANSPORT
         self._port: str | None = env_defaults["port"]
         self._baudrate: int = int(env_defaults["baudrate"])
         self._half_duplex_echo: bool = bool(env_defaults["half_duplex_echo"])
@@ -433,14 +714,43 @@ class ST3215Bridge:
         with self._state_lock:
             return self._sync_source
 
+    @property
+    def transport(self) -> TransportMode:
+        with self._state_lock:
+            return self._transport
+
+    def _invoke_driver_factory(
+        self,
+        port: str,
+        baudrate: int,
+        half_duplex_echo: bool,
+        transport: TransportMode,
+    ) -> tuple[Any, Any]:
+        sig = inspect.signature(self._driver_factory)
+        params = list(sig.parameters.values())
+        accepts_transport = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL
+            or p.kind == inspect.Parameter.VAR_KEYWORD
+            or p.name == "transport"
+            for p in params
+        ) or len(params) >= 4
+        if accepts_transport:
+            return self._driver_factory(port, baudrate, half_duplex_echo, transport)
+        return self._driver_factory(port, baudrate, half_duplex_echo)
+
     def _validate_motion_params(
         self,
         *,
+        transport: str | None = None,
         baudrate: int | None = None,
         speed: int | None = None,
         acc: int | None = None,
         sync_source: str | None = None,
     ) -> None:
+        if transport is not None and transport not in TRANSPORT_MODES:
+            raise ValueError(
+                f"Unsupported transport {transport!r}. Choose from: {', '.join(TRANSPORT_MODES)}."
+            )
         if baudrate is not None and int(baudrate) not in SUPPORTED_BAUDRATES:
             supported = ", ".join(str(b) for b in SUPPORTED_BAUDRATES)
             raise ValueError(f"Unsupported baudrate {baudrate}. Choose from: {supported}.")
@@ -572,6 +882,7 @@ class ST3215Bridge:
         self,
         port: str,
         *,
+        transport: TransportMode | None = None,
         baudrate: int = DEFAULT_BAUDRATE,
         half_duplex_echo: bool | None = None,
         speed: int | None = None,
@@ -581,12 +892,15 @@ class ST3215Bridge:
         live_sync: bool = True,
         require_any_online: bool = True,
     ) -> dict[str, Any]:
-        """Open the USB-TTL serial port, ping selected servos, and start live sync worker."""
+        """Open the ESP32-S3 or USB-TTL serial port, ping selected servos, and start live sync."""
         clean_port = str(port or "").strip()
         if not clean_port:
-            raise ValueError("Serial port path is required (e.g. /dev/cu.usbserial-510).")
+            raise ValueError("Serial port path is required (e.g. /dev/cu.usbmodem5101).")
 
         with self._state_lock:
+            eff_transport: TransportMode = (
+                self._transport if transport is None else transport
+            )
             eff_baud = int(baudrate)
             eff_echo = self._half_duplex_echo if half_duplex_echo is None else bool(half_duplex_echo)
             eff_speed = self._speed if speed is None else int(speed)
@@ -595,6 +909,7 @@ class ST3215Bridge:
                 self._sync_source if sync_source is None else sync_source
             )
             self._validate_motion_params(
+                transport=eff_transport,
                 baudrate=eff_baud,
                 speed=eff_speed,
                 acc=eff_acc,
@@ -611,7 +926,9 @@ class ST3215Bridge:
         self.disconnect()
 
         with self._serial_lock:
-            port_handler, packet_handler = self._driver_factory(clean_port, eff_baud, eff_echo)
+            port_handler, packet_handler = self._invoke_driver_factory(
+                clean_port, eff_baud, eff_echo, eff_transport
+            )
             try:
                 ping_runtime = self._ping_and_read_locked(packet_handler, eff_channels)
             except Exception:
@@ -622,6 +939,12 @@ class ST3215Bridge:
             if require_any_online and online_count == 0:
                 _close_port_quietly(port_handler)
                 tried = ", ".join(f"ID {ch.servo_id} ({ch.role})" for ch in enabled_channels)
+                if eff_transport == "esp32_s3":
+                    raise RuntimeError(
+                        f"Connected to ESP32-S3 on '{clean_port}', but no selected servos responded "
+                        f"({tried}). Check 12V servo power, GPIO 17 signal wire, common GND, "
+                        f"and servo bus baudrate ({eff_baud})."
+                    )
                 raise RuntimeError(
                     f"Opened '{clean_port}' at {eff_baud} baud, but no selected servos responded "
                     f"({tried}). Check 12V servo power, TX/RX wiring, baudrate, and the "
@@ -629,6 +952,7 @@ class ST3215Bridge:
                 )
 
         with self._state_lock:
+            self._transport = eff_transport
             self._port = clean_port
             self._baudrate = eff_baud
             self._half_duplex_echo = eff_echo
@@ -779,9 +1103,18 @@ class ST3215Bridge:
             pkt = self._packet_handler
             if pkt is None:
                 raise RuntimeError("Not connected to a USB-TTL servo converter.")
+            batch_fn = getattr(pkt, "read_positions_batch", None)
+            batch_results = (
+                batch_fn([ch.servo_id for ch in active])
+                if (callable(batch_fn) and len(active) > 1)
+                else None
+            )
             for ch in active:
                 try:
-                    pos_val, comm_result, rx_err = pkt.ReadPos(ch.servo_id)
+                    if batch_results is not None and ch.servo_id in batch_results:
+                        pos_val, comm_result, rx_err = batch_results[ch.servo_id]
+                    else:
+                        pos_val, comm_result, rx_err = pkt.ReadPos(ch.servo_id)
                     if comm_result == _COMM_SUCCESS:
                         deg = round(st3215_steps_to_deg(int(pos_val), center_step=ch.center_step), 1)
                         err_msg = str(pkt.getRxPacketError(rx_err)) if rx_err else None
@@ -1058,7 +1391,10 @@ class ST3215Bridge:
                 channels_payload.append(entry)
 
             return {
-                "sdk_available": is_stservo_sdk_available(),
+                "sdk_available": is_pyserial_available(),
+                "usb_ttl_available": is_stservo_sdk_available(),
+                "transport": self._transport,
+                "supported_transports": list(TRANSPORT_MODES),
                 "connected": self._connected,
                 "port": self._port,
                 "baudrate": self._baudrate,

@@ -74,9 +74,11 @@ from itwalks.servo import (
 )
 from itwalks.st3215_bridge import (
     DEFAULT_BAUDRATE,
+    DEFAULT_TRANSPORT,
     DriverFactory,
     ST3215Bridge,
     SyncSource,
+    TransportMode,
     extract_urdf_joint_offsets_deg,
     get_env_serial_defaults,
     list_serial_ports,
@@ -1274,6 +1276,7 @@ class PlaygroundSession:
         self,
         port: str,
         *,
+        transport: TransportMode | None = None,
         baudrate: int = DEFAULT_BAUDRATE,
         half_duplex_echo: bool | None = None,
         speed: int | None = None,
@@ -1283,9 +1286,10 @@ class PlaygroundSession:
         live_sync: bool = True,
         require_any_online: bool = True,
     ) -> dict[str, Any]:
-        """Connect to real ST3215-HS servos over a USB-TTL converter."""
+        """Connect to real ST3215-HS servos over ESP32-S3 USB or a USB-TTL converter."""
         self.hardware.connect(
             port,
+            transport=transport,
             baudrate=baudrate,
             half_duplex_echo=half_duplex_echo,
             speed=speed,
@@ -1468,9 +1472,10 @@ class HardwareChannelPayload(BaseModel):
 
 
 class HardwareConnectRequest(BaseModel):
-    """Request payload for connecting to ST3215-HS servos via USB-TTL."""
+    """Request payload for connecting to ST3215-HS servos via ESP32-S3 or USB-TTL."""
 
     port: str
+    transport: TransportMode = DEFAULT_TRANSPORT
     baudrate: int = DEFAULT_BAUDRATE
     half_duplex_echo: bool | None = None
     speed: int | None = None
@@ -1691,6 +1696,7 @@ def create_playground_app(
         try:
             state = session.connect_hardware(
                 req.port,
+                transport=req.transport,
                 baudrate=req.baudrate,
                 half_duplex_echo=req.half_duplex_echo,
                 speed=req.speed,
@@ -2850,7 +2856,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
       <div class="hw-panel" id="hw-panel">
         <div class="hw-head">
           <div class="policy-title-group">
-            <span class="policy-title">ST3215-HS USB-TTL</span>
+            <span class="policy-title">ST3215-HS Servos</span>
             <span class="policy-chip" id="hw-chip">OFFLINE</span>
           </div>
           <div class="policy-file-actions">
@@ -2860,11 +2866,17 @@ _PLAYGROUND_HTML = r"""<!doctype html>
 
         <div class="hw-body" id="hw-body">
           <div class="hw-row">
-            <select id="hw-port-select" class="hw-select" title="USB-TTL serial port"></select>
+            <select id="hw-transport-select" class="hw-select" title="Hardware bridge connection mode">
+              <option value="esp32_s3" selected>ESP32-S3 (Single-Pin USB)</option>
+              <option value="usb_ttl">USB-TTL (Direct scservo_sdk)</option>
+            </select>
             <button id="hw-refresh-ports-btn" class="mini-btn" title="Refresh serial ports">&#8635;</button>
           </div>
           <div class="hw-row">
-            <select id="hw-baud-select" class="hw-select hw-baud" title="ST3215 serial baudrate">
+            <select id="hw-port-select" class="hw-select" title="ESP32-S3 or USB-TTL serial port"></select>
+          </div>
+          <div class="hw-row">
+            <select id="hw-baud-select" class="hw-select hw-baud" title="ST3215 servo bus baudrate">
               <option value="1000000" selected>1000000</option>
               <option value="500000">500000</option>
               <option value="250000">250000</option>
@@ -2877,10 +2889,11 @@ _PLAYGROUND_HTML = r"""<!doctype html>
           </div>
 
           <div class="hw-opts-row">
-            <label class="stochastic-toggle" title="Strip TX->RX echo when using a resistor/diode half-duplex USB-TTL adapter">
+            <label class="stochastic-toggle" id="hw-echo-wrap" style="display:none" title="Strip TX->RX echo when using a resistor/diode half-duplex USB-TTL adapter">
               <input type="checkbox" id="hw-echo-checkbox" />
               <span>Half-duplex</span>
             </label>
+            <span id="hw-esp32-hint" style="font-size:10px;color:var(--muted)">GPIO17 · 115200 USB</span>
             <span class="hw-param-group">
               <label for="hw-speed-input" title="0 = max ST3215-HS speed (instant)">Spd</label>
               <input type="number" id="hw-speed-input" class="hw-num" min="0" max="32766" step="200" value="0" title="Moving speed in steps/s (0 = max ST3215-HS speed)" />
@@ -2949,10 +2962,13 @@ _PLAYGROUND_HTML = r"""<!doctype html>
   const hwChipEl = document.getElementById("hw-chip");
   const hwToggleBtn = document.getElementById("hw-toggle-btn");
   const hwBodyEl = document.getElementById("hw-body");
+  const hwTransportSelect = document.getElementById("hw-transport-select");
   const hwPortSelect = document.getElementById("hw-port-select");
   const hwRefreshPortsBtn = document.getElementById("hw-refresh-ports-btn");
   const hwBaudSelect = document.getElementById("hw-baud-select");
   const hwConnectBtn = document.getElementById("hw-connect-btn");
+  const hwEchoWrap = document.getElementById("hw-echo-wrap");
+  const hwEsp32Hint = document.getElementById("hw-esp32-hint");
   const hwEchoCheckbox = document.getElementById("hw-echo-checkbox");
   const hwSpeedInput = document.getElementById("hw-speed-input");
   const hwAccInput = document.getElementById("hw-acc-input");
@@ -3052,16 +3068,28 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     return postHwAction("/api/hardware/config", payload);
   }
 
+  function updateHwTransportUi() {
+    const isEsp32 = (hwTransportSelect.value || "esp32_s3") === "esp32_s3";
+    hwEchoWrap.style.display = isEsp32 ? "none" : "inline-flex";
+    hwEsp32Hint.style.display = isEsp32 ? "inline" : "none";
+  }
+
   async function refreshHardwarePorts() {
     try {
       const res = await fetch("/api/hardware/ports", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       const ports = Array.isArray(data.ports) ? data.ports : [];
+      const transport = hwTransportSelect.value || (data.hardware && data.hardware.transport) || "esp32_s3";
       const prevVal = hwPortSelect.value;
+      const defaultPortForTransport =
+        transport === "esp32_s3"
+          ? ((data.defaults && data.defaults.esp32_port) || "")
+          : ((data.defaults && data.defaults.usb_ttl_port) || "");
       const preferred =
         prevVal ||
         (data.hardware && data.hardware.port) ||
+        defaultPortForTransport ||
         (data.defaults && data.defaults.port) ||
         "";
 
@@ -3076,9 +3104,9 @@ _PLAYGROUND_HTML = r"""<!doctype html>
         for (const p of ports) {
           const opt = document.createElement("option");
           opt.value = p.device;
-          const usbTag = p.is_usb ? " [USB]" : "";
+          const tag = p.is_esp32 ? " [ESP32]" : (p.is_usb ? " [USB]" : "");
           const desc = p.description && p.description !== "n/a" ? ` — ${p.description}` : "";
-          opt.textContent = `${p.device}${usbTag}${desc}`;
+          opt.textContent = `${p.device}${tag}${desc}`;
           if (preferred && p.device === preferred) {
             opt.selected = true;
             matched = true;
@@ -3095,6 +3123,8 @@ _PLAYGROUND_HTML = r"""<!doctype html>
       }
 
       if (!hwInitialized && data.hardware) {
+        hwTransportSelect.value = data.hardware.transport || "esp32_s3";
+        updateHwTransportUi();
         hwBaudSelect.value = String(data.hardware.baudrate || 1000000);
         hwEchoCheckbox.checked = Boolean(data.hardware.half_duplex_echo);
         hwSpeedInput.value = String(data.hardware.speed ?? 0);
@@ -3183,6 +3213,8 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     }
 
     if (!hwInitialized) {
+      hwTransportSelect.value = hw.transport || "esp32_s3";
+      updateHwTransportUi();
       hwBaudSelect.value = String(hw.baudrate || 1000000);
       hwEchoCheckbox.checked = Boolean(hw.half_duplex_echo);
       hwSpeedInput.value = String(hw.speed ?? 0);
@@ -3194,6 +3226,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     hwChipEl.classList.remove("ready", "running");
     if (hwConnected) {
       const ratio = `${hw.online_count}/${hw.enabled_count}`;
+      const modeTag = hw.transport === "esp32_s3" ? "ESP32" : "USB";
       if (hwLiveSync) {
         hwChipEl.textContent = `LIVE · ${ratio}`;
         hwChipEl.classList.add("running");
@@ -3201,7 +3234,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
         hwChipEl.textContent = `PAUSED · ${ratio}`;
         hwChipEl.classList.add("ready");
       }
-      hwPillEl.textContent = `ST3215 ${ratio}`;
+      hwPillEl.textContent = `${modeTag} ${ratio}`;
       hwPillEl.className = `pill ${hwLiveSync ? "policy" : "paused"}`;
       hwPillEl.style.display = "inline-block";
     } else {
@@ -3216,6 +3249,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
       hwConnectBtn.classList.toggle("primary", !hwConnected);
     }
 
+    hwTransportSelect.disabled = hwConnected || hwBusy;
     hwPortSelect.disabled = hwConnected || hwBusy;
     hwBaudSelect.disabled = hwConnected || hwBusy;
     hwRefreshPortsBtn.disabled = hwConnected || hwBusy;
@@ -3779,6 +3813,10 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     const collapsed = hwBodyEl.classList.toggle("collapsed");
     hwToggleBtn.textContent = collapsed ? "Show" : "Hide";
   });
+  hwTransportSelect.addEventListener("change", () => {
+    updateHwTransportUi();
+    refreshHardwarePorts();
+  });
   hwRefreshPortsBtn.addEventListener("click", () => {
     refreshHardwarePorts();
   });
@@ -3794,7 +3832,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
       } else {
         const port = hwPortSelect.value;
         if (!port) {
-          showHwError("Select a USB-TTL serial port first (click refresh if just plugged in).");
+          showHwError("Select a serial port first (click refresh if just plugged in).");
           return;
         }
         hwConnectBtn.disabled = true;
@@ -3803,6 +3841,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
         const accVal = parseInt(hwAccInput.value, 10);
         await postHwAction("/api/hardware/connect", {
           port,
+          transport: hwTransportSelect.value || "esp32_s3",
           baudrate: parseInt(hwBaudSelect.value, 10) || 1000000,
           half_duplex_echo: Boolean(hwEchoCheckbox.checked),
           speed: Number.isFinite(speedVal) ? speedVal : 0,
