@@ -1134,3 +1134,213 @@ def test_playground_embedded_javascript_has_valid_syntax() -> None:
                 [node, "--check", tmp.name], check=False, capture_output=True, text=True
             )
             assert proc.returncode == 0, f"Invalid embedded JS:\n{proc.stderr}"
+
+
+def test_playground_auto_idle_return_manual_override_and_upright_gate(tmp_path: Path) -> None:
+    ckpt = _make_test_checkpoint(
+        tmp_path / "bias_pose.pt",
+        "real_desk_lamp",
+        obs_mode="imu",
+        actor_bias=[3.0, 2.0, -3.0],
+    )
+    session = PlaygroundSession(
+        "real_desk_lamp",
+        width=160,
+        height=120,
+        seed=0,
+        checkpoint_path=ckpt,
+        auto_idle=True,
+        idle_return_delay_sec=0.10,
+        idle_return_speed=2.5,
+    )
+    try:
+        init_state = session.get_state()
+        assert init_state["idle"]["auto_return"] is True
+        assert init_state["idle"]["returning"] is False
+        assert init_state["idle"]["pose"] == pytest.approx([-0.3, 0.55, -1.37])
+
+        # Hold policy to move away from idle pose, then release.
+        session.set_policy_active(True)
+        for _ in range(15):
+            assert session.step_once()
+        released = session.set_policy_active(False)
+        assert released["idle"]["pending"] is True
+        assert released["idle"]["returning"] is False
+        targets_at_release = session.targets.copy()
+        assert np.max(np.abs(targets_at_release - session.idle_pose)) > 0.15
+
+        # First step stays at held target during settle delay (no sudden jump).
+        assert session.step_once()
+        np.testing.assert_allclose(session.targets, targets_at_release, atol=1e-6)
+
+        # After settle delay (~5 steps), targets smoothly slew toward idle pose and converge.
+        saw_returning = False
+        for _ in range(80):
+            assert session.step_once()
+            if session.idle_returning:
+                saw_returning = True
+        assert saw_returning is True
+        assert session.idle_returning is False
+        np.testing.assert_allclose(session.targets, session.idle_pose, atol=1e-5)
+
+        # Manual slider target cancels any active idle return and is NOT overwritten.
+        session.set_targets([-0.3, 0.4, -0.8])
+        session.go_to_idle(immediate=False)
+        assert session.idle_returning is True
+        session.set_target(0, 0.25)
+        assert session.idle_returning is False
+        for _ in range(20):
+            assert session.step_once()
+        assert session.targets[0] == pytest.approx(0.25)
+
+        # When fallen (upright < min_upright), auto-idle cancels instead of thrashing on floor.
+        session.reset()
+        pitch = math.radians(-100.0)
+        session.env.data.qpos[2] = 0.20
+        session.env.data.qpos[3:7] = [math.cos(pitch / 2.0), 0.0, math.sin(pitch / 2.0), 0.0]
+        for _ in range(30):
+            assert session.step_once()
+        session.set_policy_active(True)
+        for _ in range(5):
+            assert session.step_once()
+        session.set_policy_active(False)
+        held_fallen = session.targets.copy()
+        for _ in range(25):
+            assert session.step_once()
+        assert session.idle_returning is False
+        np.testing.assert_allclose(session.targets, held_fallen, atol=1e-5)
+
+        # Disabling auto_idle prevents automatic return after release.
+        session.reset()
+        session.set_auto_idle(False)
+        assert session.auto_idle is False
+        session.set_policy_active(True)
+        for _ in range(12):
+            assert session.step_once()
+        session.set_policy_active(False)
+        held_no_idle = session.targets.copy()
+        for _ in range(40):
+            assert session.step_once()
+        np.testing.assert_allclose(session.targets, held_no_idle, atol=1e-5)
+    finally:
+        session.close()
+
+
+def test_playground_idle_http_routes_and_custom_yaml_idle_pose(tmp_path: Path) -> None:
+    # Verify custom idle_pose list & dict parsing in registry.
+    from itwalks.registry import load_object_from_dir
+
+    obj_dir = tmp_path / "custom_lamp"
+    shutil.copytree(Path("objects/real_desk_lamp"), obj_dir)
+    cfg_path = obj_dir / "object.yaml"
+    base_yaml = cfg_path.read_text(encoding="utf-8")
+    cfg_path.write_text(
+        re.sub(
+            r"idle_pose:\n(?:- [^\n]+\n)+",
+            "idle_pose:\n  lower_arm_hinge: -0.1\n  upper_arm_hinge: 0.2\n  shade_hinge: -0.5\n",
+            base_yaml,
+        ),
+        encoding="utf-8",
+    )
+    spec_map = load_object_from_dir(obj_dir)
+    assert spec_map.idle_pose == {
+        "lower_arm_hinge": -0.1,
+        "upper_arm_hinge": 0.2,
+        "shade_hinge": -0.5,
+    }
+
+    # HTTP routes for /api/policy/idle and /api/control {"action": "idle"}.
+    session = PlaygroundSession("real_desk_lamp", width=160, height=120, seed=0)
+    hub = _FrameHub()
+    try:
+        client = TestClient(create_playground_app(session, hub))
+        html = client.get("/").text
+        assert "auto-idle-checkbox" in html
+        assert "idle-pose-btn" in html
+        assert "/api/policy/idle" in html
+
+        res_off = client.post("/api/policy/idle", json={"auto_return": False})
+        assert res_off.status_code == 200
+        assert res_off.json()["idle"]["auto_return"] is False
+
+        res_on = client.post("/api/policy/idle", json={"auto_return": True})
+        assert res_on.status_code == 200
+        assert res_on.json()["idle"]["auto_return"] is True
+
+        session.set_targets([0.2, -0.3, 0.1])
+        res_idle = client.post("/api/control", json={"action": "idle"})
+        assert res_idle.status_code == 200
+        assert res_idle.json()["idle"]["returning"] is True
+        for _ in range(80):
+            assert session.step_once()
+        np.testing.assert_allclose(session.targets, [-0.3, 0.55, -1.37], atol=1e-5)
+    finally:
+        hub.close()
+        session.close()
+
+
+def test_real_desk_lamp_get_up_to_idle_then_hop_stays_upright() -> None:
+    ckpt_root = Path("checkpoints/real_desk_lamp")
+    if not ((ckpt_root / "best.pt").is_file() and (ckpt_root / "get_up" / "best.pt").is_file()):
+        pytest.skip("Pretrained real_desk_lamp checkpoints not available.")
+
+    session = PlaygroundSession(
+        "real_desk_lamp",
+        width=160,
+        height=120,
+        seed=0,
+        checkpoint_dir="checkpoints",
+    )
+    try:
+        # Tip lamp onto its back, recover with get_up, release and let auto-idle settle.
+        pitch = math.radians(-95.0)
+        session.env.data.qpos[2] = 0.20
+        session.env.data.qpos[3:7] = [math.cos(pitch / 2.0), 0.0, math.sin(pitch / 2.0), 0.0]
+        for _ in range(45):
+            assert session.step_once()
+        assert session.get_state()["upright"] < 0.2
+
+        session.set_policy_active(True, name="get_up")
+        for _ in range(150):
+            assert session.step_once()
+        assert session.get_state()["upright"] > 0.9
+        session.set_policy_active(False)
+
+        # Auto-idle smoothly returns the lamp to the forward-gazing idle pose without tipping.
+        for _ in range(60):
+            assert session.step_once()
+        settled = session.get_state()
+        assert settled["upright"] > 0.95
+        assert settled["idle"]["returning"] is False
+        np.testing.assert_allclose(session.targets, [-0.3, 0.55, -1.37], atol=1e-5)
+
+        # Next forward hop from idle pose succeeds cleanly without falling!
+        start_x = settled["distance_x"]
+        session.set_policy_active(True, name="default")
+        min_upright = 1.0
+        for _ in range(100):
+            assert session.step_once()
+            min_upright = min(min_upright, session.get_state()["upright"])
+        after_hop = session.get_state()
+        session.set_policy_active(False)
+        assert after_hop["upright"] > 0.85
+        assert min_upright > 0.55
+        assert after_hop["distance_x"] - start_x > 0.35
+
+        # Auto-idle again, then hop_back also succeeds cleanly!
+        for _ in range(80):
+            assert session.step_once()
+        np.testing.assert_allclose(session.targets, [-0.3, 0.55, -1.37], atol=1e-5)
+        if "hop_back" in session.policies:
+            x_before_back = session.get_state()["distance_x"]
+            session.set_policy_active(True, name="hop_back")
+            min_up_back = 1.0
+            for _ in range(100):
+                assert session.step_once()
+                min_up_back = min(min_up_back, session.get_state()["upright"])
+            after_back = session.get_state()
+            session.set_policy_active(False)
+            assert min_up_back > 0.55
+            assert after_back["distance_x"] - x_before_back < -0.10
+    finally:
+        session.close()

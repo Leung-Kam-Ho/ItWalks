@@ -18,6 +18,11 @@ phase_clock_hz:
 default_steps: 1500000
 default_envs: 16
 camera_distance: 1.65
+# Low-CoM forward-gazing Pixar resting pose (safe across get_up -> default / hop_back / nod)
+idle_pose:
+- -0.3
+- 0.55
+- -1.37
 actuators:
 - joint: lower_arm_hinge
   type: position

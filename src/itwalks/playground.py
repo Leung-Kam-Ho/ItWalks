@@ -91,6 +91,9 @@ DEFAULT_PLAYGROUND_HEIGHT = 600
 DEFAULT_PLAYGROUND_FPS = 30
 DEFAULT_JPEG_QUALITY = 82
 MAX_POLICY_UPLOAD_BYTES = 100 * 1024 * 1024
+DEFAULT_IDLE_RETURN_DELAY_SEC = 0.20
+DEFAULT_IDLE_RETURN_SPEED_RAD_S = 2.4
+DEFAULT_IDLE_MIN_UPRIGHT = 0.70
 
 CameraPreset = Literal["3/4", "front", "side", "back", "top"]
 CAMERA_PRESETS: tuple[CameraPreset, ...] = ("3/4", "front", "side", "back", "top")
@@ -292,12 +295,28 @@ class PlaygroundSession:
         checkpoint_dir: str | Path | None = None,
         policies: Sequence[tuple[str, str | Path]] | Mapping[str, str | Path] | None = None,
         stochastic: bool = False,
+        auto_idle: bool = True,
+        idle_return_delay_sec: float = DEFAULT_IDLE_RETURN_DELAY_SEC,
+        idle_return_speed: float = DEFAULT_IDLE_RETURN_SPEED_RAD_S,
+        idle_min_upright: float = DEFAULT_IDLE_MIN_UPRIGHT,
         hardware_driver_factory: DriverFactory | None = None,
     ) -> None:
         if width < 64 or height < 64:
             raise ValueError(f"Viewport size must be at least 64x64; got {width}x{height}.")
         if fps < 1 or fps > 120:
             raise ValueError(f"fps must be between 1 and 120; got {fps}.")
+        if not math.isfinite(idle_return_delay_sec) or idle_return_delay_sec < 0.0:
+            raise ValueError(
+                f"idle_return_delay_sec must be finite and >= 0; got {idle_return_delay_sec!r}."
+            )
+        if not math.isfinite(idle_return_speed) or idle_return_speed <= 0.0:
+            raise ValueError(
+                f"idle_return_speed must be positive finite; got {idle_return_speed!r}."
+            )
+        if not math.isfinite(idle_min_upright) or not (-1.0 <= idle_min_upright <= 1.0):
+            raise ValueError(
+                f"idle_min_upright must be finite in [-1, 1]; got {idle_min_upright!r}."
+            )
 
         self.object_name = object_name
         self.width = int(width)
@@ -338,6 +357,15 @@ class PlaygroundSession:
             driver_factory=hardware_driver_factory,
         )
         self._targets = np.array([spec.neutral for spec in self.joint_specs], dtype=np.float64)
+        self._idle_pose: np.ndarray = self._build_idle_pose()
+        self._auto_idle: bool = bool(auto_idle)
+        self._idle_return_delay_sec: float = float(idle_return_delay_sec)
+        self._idle_return_speed: float = float(idle_return_speed)
+        self._idle_min_upright: float = float(idle_min_upright)
+        self._idle_pending: bool = False
+        self._idle_returning: bool = False
+        self._idle_bypass_upright: bool = False
+        self._idle_wait_steps: int = 0
         self._paused: bool = False
         self._unstable: bool = False
         self._step_count: int = 0
@@ -446,6 +474,42 @@ class PlaygroundSession:
             )
         return tuple(specs)
 
+    def _build_idle_pose(self) -> np.ndarray:
+        """Resolve per-joint resting idle pose from ``ObjectSpec.idle_pose`` or neutral."""
+        pose = np.array([spec.neutral for spec in self.joint_specs], dtype=np.float64)
+        raw_idle = self.env.spec_obj.idle_pose
+        if raw_idle is None or len(self.joint_specs) == 0:
+            return pose
+        if isinstance(raw_idle, Mapping):
+            for spec in self.joint_specs:
+                if spec.joint_name in raw_idle:
+                    pose[spec.index] = clamp_ctrl(
+                        raw_idle[spec.joint_name], spec.ctrl_low, spec.ctrl_high
+                    )
+                elif spec.label in raw_idle:
+                    pose[spec.index] = clamp_ctrl(
+                        raw_idle[spec.label], spec.ctrl_low, spec.ctrl_high
+                    )
+        else:
+            for spec, raw_val in zip(self.joint_specs, raw_idle, strict=False):
+                pose[spec.index] = clamp_ctrl(raw_val, spec.ctrl_low, spec.ctrl_high)
+        return pose
+
+    @property
+    def auto_idle(self) -> bool:
+        with self._lock:
+            return self._auto_idle
+
+    @property
+    def idle_pose(self) -> np.ndarray:
+        with self._lock:
+            return self._idle_pose.copy()
+
+    @property
+    def idle_returning(self) -> bool:
+        with self._lock:
+            return self._idle_returning
+
     @property
     def paused(self) -> bool:
         with self._lock:
@@ -508,11 +572,90 @@ class PlaygroundSession:
             if not self._unstable:
                 mujoco.mj_forward(self.env.model, data)
 
+    def _cancel_idle_return_locked(self) -> None:
+        self._idle_pending = False
+        self._idle_returning = False
+        self._idle_bypass_upright = False
+        self._idle_wait_steps = 0
+
+    def _current_upright_locked(self) -> float:
+        quat = self.env.data.qpos[
+            self.env.obj_slice.root_qpos_adr + 3 : self.env.obj_slice.root_qpos_adr + 7
+        ]
+        mat = np.zeros(9, dtype=np.float64)
+        mujoco.mju_quat2Mat(mat, quat)
+        return float(mat.reshape(3, 3)[2, 2])
+
+    def _step_idle_return_locked(self) -> None:
+        """Smoothly slew joint targets toward ``_idle_pose`` when upright and no policy is held."""
+        if len(self.joint_specs) == 0:
+            self._cancel_idle_return_locked()
+            return
+
+        dt = float(self.env.dt)
+        delay_steps = max(0, round(self._idle_return_delay_sec / max(dt, 1e-6)))
+        if not self._idle_returning:
+            self._idle_wait_steps += 1
+            if self._idle_wait_steps <= delay_steps:
+                return
+            if (
+                not self._idle_bypass_upright
+                and self._current_upright_locked() < self._idle_min_upright
+            ):
+                # Object is currently tipped/fallen: stay calm instead of thrashing on the floor.
+                self._cancel_idle_return_locked()
+                return
+            self._idle_returning = True
+
+        if (
+            not self._idle_bypass_upright
+            and self._current_upright_locked() < self._idle_min_upright
+        ):
+            self._cancel_idle_return_locked()
+            self._sync_targets_to_current_joints_locked()
+            return
+
+        done = True
+        for spec in self.joint_specs:
+            idx = spec.index
+            target_idle = float(self._idle_pose[idx])
+            cur = float(self._targets[idx])
+            diff = target_idle - cur
+            if spec.joint_type == "hinge":
+                max_step = self._idle_return_speed * dt
+            else:
+                span = max(1e-6, spec.ctrl_high - spec.ctrl_low)
+                max_step = min(self._idle_return_speed * dt, 0.8 * span * dt)
+            if abs(diff) <= max_step:
+                self._targets[idx] = target_idle
+            else:
+                self._targets[idx] = clamp_ctrl(
+                    cur + math.copysign(max_step, diff), spec.ctrl_low, spec.ctrl_high
+                )
+                done = False
+
+        if self.hardware.sync_source == "target":
+            self.hardware.enqueue_all(self._targets)
+
+        if done:
+            self._cancel_idle_return_locked()
+
     def _release_policy_locked(self) -> None:
         if self._active_policy_name is not None:
             self._active_policy_name = None
             self._policy_lease_deadline = None
             self._sync_targets_to_current_joints_locked()
+            if (
+                self._auto_idle
+                and len(self.joint_specs) > 0
+                and not np.allclose(self._targets, self._idle_pose, atol=1e-4)
+            ):
+                self._idle_pending = True
+                self._idle_returning = False
+                self._idle_bypass_upright = False
+                self._idle_wait_steps = 0
+            else:
+                self._cancel_idle_return_locked()
 
     def _infer_policy_name(
         self,
@@ -725,6 +868,44 @@ class PlaygroundSession:
             self._stochastic = bool(stochastic)
             return self.get_state()
 
+    def set_auto_idle(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable smooth automatic return to idle pose after releasing a policy."""
+        with self._lock:
+            self._auto_idle = bool(enabled)
+            if not self._auto_idle and not self._idle_bypass_upright:
+                self._cancel_idle_return_locked()
+            return self.get_state()
+
+    def go_to_idle(self, *, immediate: bool = False) -> dict[str, Any]:
+        """Smoothly glide (or immediately snap when ``immediate=True`` or paused) to idle pose."""
+        with self._lock:
+            was_policy_active = self._active_policy_name is not None
+            self._active_policy_name = None
+            self._policy_lease_deadline = None
+            if len(self.joint_specs) == 0:
+                self._cancel_idle_return_locked()
+                return self.get_state()
+
+            if immediate or self._paused:
+                self._cancel_idle_return_locked()
+                self._targets[:] = self._idle_pose
+                self.env.data.ctrl[self.env.obj_slice.actuator_ids] = self._targets
+                if not self._unstable:
+                    mujoco.mj_forward(self.env.model, self.env.data)
+                if self.hardware.sync_source == "target":
+                    self.hardware.enqueue_all(self._targets)
+            else:
+                if was_policy_active:
+                    self._sync_targets_to_current_joints_locked()
+                if np.allclose(self._targets, self._idle_pose, atol=1e-4):
+                    self._cancel_idle_return_locked()
+                else:
+                    self._idle_pending = True
+                    self._idle_returning = True
+                    self._idle_bypass_upright = True
+                    self._idle_wait_steps = 0
+            return self.get_state()
+
     def set_policy_active(
         self,
         active: bool,
@@ -775,6 +956,7 @@ class PlaygroundSession:
                 if resume_if_paused and self._paused:
                     self._paused = False
 
+                self._cancel_idle_return_locked()
                 if self._active_policy_name != target_name:
                     self._policy_prev_action = self._sync_prev_action_from_targets_locked()
                     self._policy_step_count = 0
@@ -814,6 +996,7 @@ class PlaygroundSession:
             self._unstable = False
             self._active_policy_name = None
             self._policy_lease_deadline = None
+            self._cancel_idle_return_locked()
             self._policy_step_count = 0
             self._policy_prev_action = self._sync_prev_action_from_targets_locked()
             self._sync_camera_to_env(snap_lookat=True)
@@ -839,6 +1022,7 @@ class PlaygroundSession:
         with self._lock:
             self._active_policy_name = None
             self._policy_lease_deadline = None
+            self._cancel_idle_return_locked()
             for spec in self.joint_specs:
                 self._targets[spec.index] = spec.neutral
             if len(self.env.obj_slice.actuator_ids) > 0:
@@ -857,6 +1041,7 @@ class PlaygroundSession:
                 )
             self._active_policy_name = None
             self._policy_lease_deadline = None
+            self._cancel_idle_return_locked()
             spec = self.joint_specs[index]
             clamped = clamp_ctrl(value, spec.ctrl_low, spec.ctrl_high)
             self._targets[index] = clamped
@@ -874,6 +1059,7 @@ class PlaygroundSession:
                 )
             self._active_policy_name = None
             self._policy_lease_deadline = None
+            self._cancel_idle_return_locked()
             clamped = np.array(
                 [
                     clamp_ctrl(val, spec.ctrl_low, spec.ctrl_high)
@@ -1058,6 +1244,8 @@ class PlaygroundSession:
                     self._policy_step_count += 1
                     if self.hardware.sync_source == "target":
                         self.hardware.enqueue_all(self._targets)
+            elif self._idle_pending:
+                self._step_idle_return_locked()
 
             if len(self.env.obj_slice.actuator_ids) > 0:
                 self.env.data.ctrl[self.env.obj_slice.actuator_ids] = self._targets
@@ -1086,6 +1274,7 @@ class PlaygroundSession:
                 self._paused = True
                 self._active_policy_name = None
                 self._policy_lease_deadline = None
+                self._cancel_idle_return_locked()
                 return False
 
             self._step_count += 1
@@ -1266,6 +1455,14 @@ class PlaygroundSession:
                 "distance_x": float(pos[0] - self.env.start_x),
                 "upright": upright,
                 "camera": self.camera_state.to_dict(),
+                "idle": {
+                    "auto_return": self._auto_idle,
+                    "pending": self._idle_pending,
+                    "returning": self._idle_returning,
+                    "pose": [float(v) for v in self._idle_pose],
+                    "delay_sec": float(self._idle_return_delay_sec),
+                    "speed_rad_s": float(self._idle_return_speed),
+                },
                 "policy": policy_payload,
                 "policies": policies_payload,
                 "hardware": self.hardware.get_status(),
@@ -1459,6 +1656,12 @@ class PolicyModeRequest(BaseModel):
     stochastic: bool
 
 
+class PolicyIdleRequest(BaseModel):
+    """Request payload for toggling automatic return to idle pose after policy release."""
+
+    auto_return: bool
+
+
 class HardwareChannelPayload(BaseModel):
     """Per-joint ST3215 servo mapping payload."""
 
@@ -1592,6 +1795,8 @@ def create_playground_app(
                 state = session.reset(seed=req.seed)
             elif action_name == "zero":
                 state = session.zero_joints()
+            elif action_name == "idle":
+                state = session.go_to_idle(immediate=False)
             elif action_name == "pause":
                 state = session.set_paused(True)
             elif action_name == "resume":
@@ -1604,7 +1809,7 @@ def create_playground_app(
             else:
                 raise ValueError(
                     f"Unknown control action {action_name!r}. "
-                    "Expected reset, zero, pause, resume, toggle_pause, or step."
+                    "Expected reset, zero, idle, pause, resume, toggle_pause, or step."
                 )
         except (IndexError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1662,6 +1867,10 @@ def create_playground_app(
     @app.post("/api/policy/mode")
     def post_policy_mode(req: PolicyModeRequest) -> JSONResponse:
         return _no_store_json(session.set_stochastic(req.stochastic))
+
+    @app.post("/api/policy/idle")
+    def post_policy_idle(req: PolicyIdleRequest) -> JSONResponse:
+        return _no_store_json(session.set_auto_idle(req.auto_return))
 
     @app.post("/api/policy/hold")
     def post_policy_hold(req: PolicyHoldRequest) -> JSONResponse:
@@ -2829,6 +3038,7 @@ _PLAYGROUND_HTML = r"""<!doctype html>
           </div>
           <div class="policy-file-actions">
             <input id="policy-file-input" type="file" accept=".pt" hidden />
+            <button id="idle-pose-btn" class="mini-btn" title="Smoothly glide to the resting idle pose (Shortcut: I)">Idle</button>
             <button id="load-policy-btn" class="mini-btn" title="Upload a trained .pt policy checkpoint">Load .pt</button>
             <button id="unload-policy-btn" class="mini-btn" style="display:none" title="Unload all policies">Clear</button>
           </div>
@@ -2837,10 +3047,16 @@ _PLAYGROUND_HTML = r"""<!doctype html>
           <div class="policy-path" id="policy-path">No policy loaded — choose a .pt file or pass --checkpoint / --policy.</div>
           <div class="policy-badges" id="policy-badges" style="display:none">
             <div class="policy-tags" id="policy-tags"></div>
-            <label class="stochastic-toggle" title="Sample actions from policy std instead of deterministic mean">
-              <input type="checkbox" id="stochastic-checkbox" />
-              <span>Stochastic</span>
-            </label>
+            <div style="display:flex;align-items:center;gap:10px">
+              <label class="stochastic-toggle" title="Smoothly return to the resting idle pose after releasing a policy button (when upright)">
+                <input type="checkbox" id="auto-idle-checkbox" checked />
+                <span>Auto Idle</span>
+              </label>
+              <label class="stochastic-toggle" title="Sample actions from policy std instead of deterministic mean">
+                <input type="checkbox" id="stochastic-checkbox" />
+                <span>Stochastic</span>
+              </label>
+            </div>
           </div>
         </div>
         <div class="policy-banner warn" id="policy-warnings"></div>
@@ -2955,7 +3171,9 @@ _PLAYGROUND_HTML = r"""<!doctype html>
   const policyErrorEl = document.getElementById("policy-error");
   const loadPolicyBtn = document.getElementById("load-policy-btn");
   const unloadPolicyBtn = document.getElementById("unload-policy-btn");
+  const idlePoseBtn = document.getElementById("idle-pose-btn");
   const policyFileInput = document.getElementById("policy-file-input");
+  const autoIdleCheckbox = document.getElementById("auto-idle-checkbox");
   const stochasticCheckbox = document.getElementById("stochastic-checkbox");
   const policyActionsGrid = document.getElementById("policy-actions-grid");
   const hwPillEl = document.getElementById("hw-pill");
@@ -3623,6 +3841,8 @@ _PLAYGROUND_HTML = r"""<!doctype html>
 
     statusPillEl.classList.remove("live", "policy", "paused", "unstable");
     const pol = state.policy || null;
+    const idleInfo = state.idle || null;
+    const idleReturning = Boolean(idleInfo && idleInfo.returning);
     loadedPolicies = Array.isArray(state.policies) ? state.policies : [];
     policyLoaded = Boolean(pol && pol.loaded);
     simUnstable = Boolean(state.unstable);
@@ -3642,6 +3862,9 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     } else if (state.paused) {
       statusPillEl.textContent = "PAUSED";
       statusPillEl.classList.add("paused");
+    } else if (idleReturning) {
+      statusPillEl.textContent = "LIVE · IDLE";
+      statusPillEl.classList.add("live");
     } else {
       statusPillEl.textContent = "LIVE";
       statusPillEl.classList.add("live");
@@ -3661,11 +3884,17 @@ _PLAYGROUND_HTML = r"""<!doctype html>
       const nameTag = activeName && loadedPolicies.length > 1 ? `${activeName} · ` : "";
       policyChipEl.textContent = `RUNNING · ${nameTag}${pol.phase_time.toFixed(1)}s`;
       policyChipEl.classList.add("running");
+    } else if (idleReturning) {
+      policyChipEl.textContent = "IDLE…";
+      policyChipEl.classList.add("ready");
     } else if (policyLoaded) {
       policyChipEl.textContent = loadedPolicies.length > 1 ? `${loadedPolicies.length} READY` : "READY";
       policyChipEl.classList.add("ready");
     } else {
       policyChipEl.textContent = "NONE";
+    }
+    if (idleInfo) {
+      autoIdleCheckbox.checked = Boolean(idleInfo.auto_return);
     }
 
     unloadPolicyBtn.style.display = policyLoaded ? "inline-block" : "none";
@@ -3803,6 +4032,13 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     stopPolicyHold();
     showPolicyError("");
     renderState(await postJson("/api/policy/unload", {}));
+  });
+  idlePoseBtn.addEventListener("click", async () => {
+    stopPolicyHold();
+    renderState(await postJson("/api/control", { action: "idle" }));
+  });
+  autoIdleCheckbox.addEventListener("change", async () => {
+    renderState(await postJson("/api/policy/idle", { auto_return: autoIdleCheckbox.checked }));
   });
   stochasticCheckbox.addEventListener("change", async () => {
     renderState(await postJson("/api/policy/mode", { stochastic: stochasticCheckbox.checked }));
@@ -4039,6 +4275,9 @@ _PLAYGROUND_HTML = r"""<!doctype html>
     } else if (e.key === "z" || e.key === "Z") {
       stopPolicyHold();
       renderState(await postJson("/api/control", { action: "zero" }));
+    } else if (e.key === "i" || e.key === "I") {
+      stopPolicyHold();
+      renderState(await postJson("/api/control", { action: "idle" }));
     }
   });
   window.addEventListener("keyup", (e) => {
