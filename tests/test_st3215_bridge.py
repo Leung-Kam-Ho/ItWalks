@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ from itwalks.st3215_bridge import (
     DEFAULT_SERVO_ACC,
     DEFAULT_SERVO_SPEED,
     ST3215_CENTER_STEP,
+    ESP32S3PacketHandler,
+    ESP32S3PortHandler,
     ST3215Bridge,
     build_default_channels,
     extract_urdf_joint_offsets_deg,
@@ -344,9 +347,10 @@ def test_playground_hardware_http_endpoints_and_ui() -> None:
     try:
         client = TestClient(create_playground_app(session, hub))
 
-        # HTML includes ST3215-HS USB-TTL controls and API routes.
+        # HTML includes ST3215-HS controls (ESP32-S3 & USB-TTL) and API routes.
         html = client.get("/").text
-        assert "ST3215-HS USB-TTL" in html
+        assert "ST3215-HS Servos" in html
+        assert "ESP32-S3 (Single-Pin USB)" in html
         assert "/api/hardware/connect" in html
         assert "/api/hardware/ports" in html
 
@@ -528,4 +532,195 @@ def test_playground_sim_pos_sync_source_mirrors_mujoco_joint_trajectory() -> Non
         assert 0.0 < sim_q0 < 0.5
         assert pkt.servos[1]["pos"] == rad_to_st3215_steps(sim_q0, offset_deg=off0)
     finally:
+        session.close()
+
+
+class FakeESP32Serial:
+    """In-memory emulator of ``st3215_esp32s3.ino`` USB Serial responses (with per-ID sync)."""
+
+    def __init__(self, online_ids: tuple[int, ...] = (1, 2, 3), initial_pos: int = 2048) -> None:
+        self.servos: dict[int, dict[str, int]] = {
+            sid: {"model": 777, "pos": initial_pos, "torque": 1} for sid in online_ids
+        }
+        self.commands: list[str] = []
+        self._rx_lines: deque[bytes] = deque()
+        self.is_open = True
+        self.closed = False
+
+    def reset_input_buffer(self) -> None:
+        self._rx_lines.clear()
+
+    def flush(self) -> None:
+        return
+
+    def close(self) -> None:
+        self.is_open = False
+        self.closed = True
+
+    def write(self, data: bytes) -> int:
+        cmd = data.decode("utf-8").strip()
+        self.commands.append(cmd)
+        parts = cmd.split()
+        verb = parts[0].lower() if parts else ""
+
+        if verb == "help":
+            self._rx_lines.append(b"Commands:\n")
+            self._rx_lines.append(b"OK\n")
+        elif verb == "ping" and len(parts) >= 2:
+            sid = int(parts[1])
+            if sid in self.servos:
+                model = self.servos[sid]["model"]
+                self._rx_lines.append(f"ID={sid} MODEL={model} ERR=0x00\n".encode())
+                self._rx_lines.append(b"OK\n")
+            else:
+                self._rx_lines.append(f"ERR no response from ID {sid}\n".encode())
+        elif verb == "read" and len(parts) >= 2:
+            any_fail = False
+            for token in parts[1:]:
+                for raw_id in token.split(","):
+                    if not raw_id:
+                        continue
+                    sid = int(raw_id)
+                    if sid in self.servos:
+                        pos = self.servos[sid]["pos"]
+                        self._rx_lines.append(
+                            f"ID={sid} | Pos={pos} (+0.0 deg) | Spd=0 | Load=0 | V=12.1V | T=28C | I=0mA | Mov=0 | Err=0x00\n".encode()
+                        )
+                    else:
+                        self._rx_lines.append(f"ID={sid} | READ_ERR\n".encode())
+                        any_fail = True
+            self._rx_lines.append(b"ERR one or more reads failed\n" if any_fail else b"OK\n")
+        elif verb == "sync" and len(parts) >= 2 and ":" in parts[1]:
+            idx = 1
+            moved: list[str] = []
+            while idx < len(parts) and ":" in parts[idx]:
+                for pair in parts[idx].split(","):
+                    if not pair:
+                        continue
+                    raw_id, raw_deg = pair.split(":", 1)
+                    sid = int(raw_id)
+                    deg = float(raw_deg)
+                    step = max(0, min(4095, round(2048.0 + (deg / 360.0) * 4096.0)))
+                    if sid in self.servos:
+                        self.servos[sid]["pos"] = step
+                        self.servos[sid]["torque"] = 1
+                    moved.append(f"{sid}:{deg:+.1f}({step})")
+                idx += 1
+            self._rx_lines.append(f"Sync {len(moved)} servo(s): {' '.join(moved)}\n".encode())
+            self._rx_lines.append(b"OK\n")
+        elif verb == "pos" and len(parts) >= 3:
+            sid = int(parts[1])
+            step = int(parts[2])
+            if sid in self.servos:
+                self.servos[sid]["pos"] = step
+                self.servos[sid]["torque"] = 1
+                self._rx_lines.append(f"Moved ID={sid} -> step {step} (+0.0 deg) [err=0x00]\n".encode())
+                self._rx_lines.append(b"OK\n")
+            else:
+                self._rx_lines.append(f"ERR no response from ID {sid}\n".encode())
+        elif verb == "torque" and len(parts) >= 3:
+            sid = int(parts[1])
+            en = int(parts[2])
+            if sid in self.servos:
+                self.servos[sid]["torque"] = en
+                self._rx_lines.append(f"ID={sid} torque={'ON' if en else 'OFF'}\n".encode())
+                self._rx_lines.append(b"OK\n")
+            else:
+                self._rx_lines.append(f"ERR no response from ID {sid}\n".encode())
+        elif verb == "zero" and len(parts) >= 2:
+            sid = int(parts[1])
+            if sid in self.servos:
+                self.servos[sid]["pos"] = 2048
+                self._rx_lines.append(f"ID={sid} calibrated current angle as 0.0 deg (step 2048)\n".encode())
+                self._rx_lines.append(b"OK\n")
+            else:
+                self._rx_lines.append(f"ERR no response from ID {sid}\n".encode())
+        else:
+            self._rx_lines.append(f"ERR unknown command '{verb}'\n".encode())
+        return len(data)
+
+    def readline(self) -> bytes:
+        return self._rx_lines.popleft() if self._rx_lines else b""
+
+
+def test_esp32_s3_packet_handler_and_playground_integration() -> None:
+    from stservo_python import ESP32ServoClient
+
+    fake_ser = FakeESP32Serial(online_ids=(1, 2, 3), initial_pos=2048)
+    seen_transports: list[str] = []
+
+    def esp32_factory(
+        port: str, baudrate: int, half_duplex_echo: bool, transport: str
+    ) -> tuple[ESP32S3PortHandler, ESP32S3PacketHandler]:
+        seen_transports.append(transport)
+        client = ESP32ServoClient(port=port, baudrate=115200, timeout=0.1)
+        client._ser = fake_ser  # inject in-memory serial stream into real ESP32ServoClient
+        ph = ESP32S3PortHandler(port, client, servo_baudrate=baudrate)
+        pkt = ESP32S3PacketHandler(ph)
+        return ph, pkt
+
+    session = PlaygroundSession(
+        "real_desk_lamp",
+        width=160,
+        height=120,
+        seed=0,
+        hardware_driver_factory=esp32_factory,
+    )
+    hub = _FrameHub()
+    try:
+        client = TestClient(create_playground_app(session, hub))
+
+        # Default transport is esp32_s3.
+        st = client.post(
+            "/api/hardware/connect",
+            json={"port": "/dev/cu.usbmodem5101", "transport": "esp32_s3"},
+        )
+        assert st.status_code == 200
+        hw = st.json()["hardware"]
+        assert hw["connected"] is True
+        assert hw["transport"] == "esp32_s3"
+        assert hw["online_count"] == 3
+        assert seen_transports == ["esp32_s3"]
+
+        off0, off1, off2 = (c["offset_deg"] for c in hw["channels"])
+
+        # Move bottom joint -> sends single-packet `sync 1:<deg> 0 0` over ESP32-S3 USB serial.
+        assert client.post("/api/joints", json={"index": 0, "value": 0.35}).status_code == 200
+        session.hardware.flush_pending()
+        exp_step0 = rad_to_st3215_steps(0.35, offset_deg=off0)
+        assert fake_ser.servos[1]["pos"] == exp_step0
+        assert any(c.startswith("sync 1:") and c.endswith(" 0 0") for c in fake_ser.commands)
+
+        # Zero all joints -> sends ONE single per-ID `sync 1:<deg> 2:<deg> 3:<deg> 0 0` command!
+        sync_cmds_before = [c for c in fake_ser.commands if c.startswith("sync ")]
+        assert client.post("/api/control", json={"action": "zero"}).status_code == 200
+        session.hardware.flush_pending()
+        sync_cmds_after = [c for c in fake_ser.commands if c.startswith("sync ")]
+        assert len(sync_cmds_after) == len(sync_cmds_before) + 1
+        last_sync = sync_cmds_after[-1]
+        assert "1:" in last_sync and "2:" in last_sync and "3:" in last_sync
+        assert fake_ser.servos[1]["pos"] == rad_to_st3215_steps(0.0, offset_deg=off0)
+        assert fake_ser.servos[2]["pos"] == rad_to_st3215_steps(0.0, offset_deg=off1)
+        assert fake_ser.servos[3]["pos"] == rad_to_st3215_steps(0.0, offset_deg=off2)
+
+        # Torque OFF -> sends `torque <id> 0` for IDs 1, 2, 3.
+        tq = client.post("/api/hardware/torque", json={"enabled": False})
+        assert tq.status_code == 200
+        assert fake_ser.servos[1]["torque"] == 0
+        assert fake_ser.servos[2]["torque"] == 0
+        assert fake_ser.servos[3]["torque"] == 0
+
+        # Read positions -> uses batch `read 1,2,3` in a single command!
+        fake_ser.servos[2]["pos"] = 3072
+        rd = client.post("/api/hardware/read")
+        assert rd.status_code == 200
+        assert rd.json()["hardware"]["channels"][1]["present_steps"] == 3072
+        assert "read 1,2,3" in fake_ser.commands
+
+        # Disconnect closes serial cleanly.
+        disc = client.post("/api/hardware/disconnect")
+        assert disc.status_code == 200
+        assert fake_ser.closed is True
+    finally:
+        hub.close()
         session.close()

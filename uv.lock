@@ -2383,7 +2383,7 @@ wheels = [
 [[package]]
 name = "stservo-python"
 version = "0.1.0"
-source = { git = "https://github.com/Leung-Kam-Ho/STServo_Python.git#8a5cffbb2239b7be2230b79e1f8b4d4d0bd1e5ae" }
+source = { git = "https://github.com/Leung-Kam-Ho/STServo_Python.git#15e32afb0c813e8cae36faccd113af6192f96369" }
 dependencies = [
     { name = "pyserial" },
 ]
