@@ -737,6 +737,7 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
         "runtime/__init__.py",
         "runtime/hardware.py",
         "runtime/policy_engine.py",
+        "runtime/sim_viewer.py",
         "runtime/st3215_bridge.py",
         "runtime/h30_imu_bridge.py",
         "runtime/ros2_imu_bridge.py",
@@ -753,12 +754,14 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
     )
     assert "laptop" in git_log.stdout
 
-    # Zero itwalks/mujoco/torch imports in standalone runtime & app.
+    # Zero itwalks/torch imports anywhere in standalone runtime & app (and zero mujoco in policy/hardware modules).
     for py_file in [bundle_dir / "app.py", *(bundle_dir / "runtime").glob("*.py")]:
         src = py_file.read_text(encoding="utf-8")
         assert "import itwalks" not in src
         assert "from itwalks" not in src
-        assert "import mujoco" not in src
+        assert "import torch" not in src
+        if py_file.name != "sim_viewer.py":
+            assert "import mujoco" not in src
 
     manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["object_name"] == "laptop"
@@ -776,36 +779,56 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
         app_mod = importlib.util.module_from_spec(app_spec)
         app_spec.loader.exec_module(app_mod)
 
-        rt = app_mod.DeploymentRuntime(bundle_dir)
+        rt = app_mod.DeploymentRuntime(bundle_dir, width=160, height=120)
         api = app_mod.create_app(rt)
-        with TestClient(api) as client:
-            assert client.get("/").status_code == 200
-            ports_res = client.get("/api/ports")
-            assert ports_res.status_code == 200
-            assert isinstance(ports_res.json()["ports"], list)
+        try:
+            rt.step_once()
+            jpeg = rt.publish_frame()
+            assert jpeg is not None and jpeg[:2] == b"\xff\xd8"
 
-            st0 = client.get("/api/state").json()
-            assert st0["object_name"] == "laptop"
-            assert st0["actions"] == ["default"]
-            assert st0["active_action"] is None
+            with TestClient(api) as client:
+                assert client.get("/").status_code == 200
+                frame_res = client.get("/frame.jpg")
+                assert frame_res.status_code == 200
+                assert frame_res.headers["content-type"] == "image/jpeg"
+                assert frame_res.content[:2] == b"\xff\xd8"
 
-            # Switch IMU source live via API (mock -> udp -> disconnect back to mock).
-            st_udp = client.post("/api/imu/connect", json={"source": "udp", "udp_port": 0}).json()
-            assert st_udp["imu"]["source"] == "udp"
-            st_disc = client.post("/api/imu/disconnect", json={}).json()
-            assert st_disc["imu"]["source"] == "mock"
+                ports_res = client.get("/api/ports")
+                assert ports_res.status_code == 200
+                assert isinstance(ports_res.json()["ports"], list)
 
-            st1 = client.post("/api/action", json={"name": "default"}).json()
-            assert st1["active_action"] == "default"
-            st2 = client.post("/api/action", json={"name": None}).json()
-            assert st2["active_action"] is None
-            assert st2["idle_returning"] is True
+                st0 = client.get("/api/state").json()
+                assert st0["object_name"] == "laptop"
+                assert st0["sim_available"] is True
+                assert st0["mode"] == "sim"
+                assert st0["actions"] == ["default"]
+                assert st0["active_action"] is None
 
-            st3 = client.post("/api/targets", json={"index": 0, "value": 0.25}).json()
-            assert st3["targets"][0] == pytest.approx(0.25, abs=1e-3)
+                assert client.post("/api/camera", json={"preset": "front"}).status_code == 200
+                assert client.post("/api/mode", json={"mode": "hardware"}).json()["mode"] == "hardware"
+                assert client.post("/api/mode", json={"mode": "sim"}).json()["mode"] == "sim"
+                assert client.post("/api/reset", json={}).status_code == 200
 
-            st4 = client.post("/api/estop", json={}).json()
-            assert st4["estopped"] is True
+                # Switch IMU source live via API (mock -> udp -> disconnect back to mock).
+                st_udp = client.post("/api/imu/connect", json={"source": "udp", "udp_port": 0}).json()
+                assert st_udp["imu"]["source"] == "udp"
+                st_disc = client.post("/api/imu/disconnect", json={}).json()
+                assert st_disc["imu"]["source"] == "mock"
+
+                st1 = client.post("/api/action", json={"name": "default"}).json()
+                assert st1["active_action"] == "default"
+                rt.step_once()
+                st2 = client.post("/api/action", json={"name": None}).json()
+                assert st2["active_action"] is None
+                assert st2["idle_returning"] is True
+
+                st3 = client.post("/api/targets", json={"index": 0, "value": 0.25}).json()
+                assert st3["targets"][0] == pytest.approx(0.25, abs=1e-3)
+
+                st4 = client.post("/api/estop", json={}).json()
+                assert st4["estopped"] is True
+        finally:
+            rt.stop()
 
         # Verify pyproject.toml exposes the `playground` console script entrypoint.
         pyproject_text = (bundle_dir / "pyproject.toml").read_text(encoding="utf-8")

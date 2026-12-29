@@ -20,6 +20,7 @@ from itwalks.bundle_templates import (
     HARDWARE_SOURCE,
     POLICY_ENGINE_SOURCE,
     ROS2_IMU_BRIDGE_SOURCE,
+    SIM_VIEWER_SOURCE,
     render_bundle_pyproject,
     render_bundle_readme,
 )
@@ -1228,17 +1229,38 @@ def export_bundle(
 
     assert first_policy_payload is not None
     actuators_meta = list(first_policy_payload["actuators"])
+    act_cfg_by_joint = {a.joint: a for a in base_spec.actuators}
+    for act_meta in actuators_meta:
+        cfg = act_cfg_by_joint.get(str(act_meta["joint"]))
+        if cfg is not None:
+            act_meta["kp"] = float(cfg.kp)
+            act_meta["kv"] = float(cfg.kv)
+            act_meta["forcerange"] = [float(cfg.forcerange[0]), float(cfg.forcerange[1])]
+
     idle_pose = _resolve_idle_pose_for_bundle(base_spec.idle_pose, actuators_meta)
     urdf_offsets_deg: dict[str, float] = {}
     if base_spec.format == "urdf" and base_spec.model_path is not None and base_spec.model_path.is_file():
         urdf_offsets_deg = extract_urdf_joint_offsets_deg(base_spec.model_path)
 
+    model_filename = (
+        Path(base_spec.model_path).name if base_spec.model_path is not None else "model.urdf"
+    )
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "object_name": base_spec.name,
         "display_name": base_spec.display_name,
         "caption": base_spec.caption,
+        "format": base_spec.format,
+        "model_file": f"model/{model_filename}",
         "imu_body": base_spec.imu_body,
+        "spawn_z": float(base_spec.spawn_z),
+        "spawn_yaw": float(base_spec.spawn_yaw),
+        "frame_skip": int(base_spec.frame_skip),
+        "friction": list(base_spec.friction) if base_spec.friction is not None else [0.95, 0.02, 0.002],
+        "joint_armature": float(base_spec.joint_armature) if base_spec.joint_armature is not None else 0.0,
+        "joint_damping": float(base_spec.joint_damping) if base_spec.joint_damping is not None else 0.0,
+        "self_collision": bool(base_spec.self_collision),
+        "camera_distance": float(base_spec.camera_distance),
         "control_dt": float(first_policy_payload["control_dt"]),
         "control_hz": float(first_policy_payload["control_hz"]),
         "joints": list(first_policy_payload["joints"]),
@@ -1264,6 +1286,7 @@ def export_bundle(
             (runtime_dir / "__init__.py", '"""Standalone hardware & policy runtime."""\n'),
             (runtime_dir / "hardware.py", HARDWARE_SOURCE),
             (runtime_dir / "policy_engine.py", POLICY_ENGINE_SOURCE),
+            (runtime_dir / "sim_viewer.py", SIM_VIEWER_SOURCE),
             (runtime_dir / "h30_imu_bridge.py", H30_IMU_BRIDGE_SOURCE),
             (runtime_dir / "ros2_imu_bridge.py", ROS2_IMU_BRIDGE_SOURCE),
             (out_dir / "app.py", BUNDLE_APP_SOURCE),

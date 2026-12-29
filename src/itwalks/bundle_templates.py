@@ -39,7 +39,9 @@ description = "Standalone real-robot playground exported from ItWalks ({obj_name
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "mujoco>=3.2.0",
     "numpy>=1.26.0",
+    "pillow>=10.0.0",
     "fastapi>=0.115.0",
     "uvicorn>=0.32.0",
     "pyserial>=3.5",
@@ -73,7 +75,9 @@ def render_bundle_readme(manifest: dict[str, Any]) -> str:
     )
     return f"""# {display_name} — Standalone Hardware Deployment Bundle
 
-Exported from **ItWalks** (`{obj_name}`) with zero `itwalks`, `mujoco`, or `torch` runtime dependencies.
+Exported from **ItWalks** (`{obj_name}`) with zero `itwalks` or `torch` runtime dependencies.
+Includes a live 3D **MuJoCo** viewport, pure-NumPy multi-action policy engine, Feetech ST3215-HS
+servo bridge, and Wheeltec/Yesense H30 + ROS 2 IMU bridges.
 Use this repository as your own real-robot firmware / deployment codebase.
 
 ## Exported Actions ({control_hz:.0f} Hz)
@@ -981,36 +985,393 @@ if __name__ == "__main__":
 '''
 
 
-BUNDLE_APP_SOURCE = '''"""Standalone Real-Robot Playground for exported ItWalks deployment bundles.
+SIM_VIEWER_SOURCE = '''"""Standalone MuJoCo 3D physics + offscreen JPEG renderer for exported ItWalks bundles.
+
+Loads ``model/model.urdf`` (or ``model.xml``) using ``manifest.json`` with zero
+``itwalks`` or ``torch`` dependencies. Runs MuJoCo physics and offscreen rendering on a
+single owner thread so it works cleanly on macOS (without mjpython), Linux, and Windows.
+"""
+
+from __future__ import annotations
+
+import io
+import math
+import threading
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+import mujoco
+import numpy as np
+from PIL import Image
+
+ARENA_XML = """
+<mujoco model="bundle_arena">
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.004" gravity="0 0 -9.81" integrator="implicitfast"/>
+  <visual>
+    <headlight diffuse="0.55 0.58 0.65" ambient="0.32 0.35 0.42" specular="0.15 0.15 0.18"/>
+    <rgba haze="0.10 0.18 0.32 1"/>
+    <global offwidth="1920" offheight="1080"/>
+    <map znear="0.02" zfar="120"/>
+    <quality shadowsize="2048"/>
+  </visual>
+  <asset>
+    <texture type="skybox" builtin="gradient"
+             rgb1="0.30 0.48 0.72" rgb2="0.05 0.10 0.20"
+             width="512" height="3072"/>
+    <texture type="2d" name="floor_tex" builtin="checker" mark="edge"
+             rgb1="0.16 0.30 0.48" rgb2="0.23 0.40 0.62"
+             markrgb="0.30 0.48 0.70" width="512" height="512"/>
+    <material name="floor_mat" texture="floor_tex" texuniform="true"
+              texrepeat="2 2" reflectance="0.12" specular="0.15" shininess="0.25"/>
+    <material name="start_dot_mat" rgba="0.96 0.44 0.12 1" specular="0.2" shininess="0.3"/>
+  </asset>
+  <worldbody>
+    <light name="sun" pos="4 -6 10" dir="-0.3 0.4 -1" directional="true"
+           diffuse="0.85 0.88 0.92" specular="0.25 0.25 0.28" castshadow="true"/>
+    <light name="fill" pos="-5 5 6" dir="0.4 -0.4 -0.8" directional="true"
+           diffuse="0.30 0.35 0.45" specular="0.05 0.05 0.05" castshadow="false"/>
+    <geom name="floor" type="plane" pos="0 0 0" size="0 0 0.05"
+          material="floor_mat" friction="0.95 0.02 0.002" contype="1" conaffinity="0"/>
+    <geom name="start_dot" type="cylinder" pos="0 0 0.0015" size="0.08 0.0015"
+          material="start_dot_mat" contype="0" conaffinity="0"/>
+  </worldbody>
+</mujoco>
+"""
+
+
+def _prepare_urdf_xml(urdf_text: str) -> str:
+    root = ET.fromstring(urdf_text)
+    if root.find("mujoco") is None:
+        mj_el = ET.Element("mujoco")
+        ET.SubElement(
+            mj_el,
+            "compiler",
+            {
+                "balanceinertia": "true",
+                "discardvisual": "false",
+                "fusestatic": "false",
+                "strippath": "false",
+            },
+        )
+        root.insert(0, mj_el)
+    mat_colors: dict[str, str] = {}
+    for mat in root.findall("material"):
+        mname = mat.attrib.get("name")
+        col = mat.find("color")
+        if mname and col is not None and "rgba" in col.attrib:
+            mat_colors[mname] = col.attrib["rgba"]
+    for link in root.findall("link"):
+        for vis in link.findall("visual"):
+            mat = vis.find("material")
+            if mat is not None and mat.find("color") is None:
+                mname = mat.attrib.get("name")
+                if mname and mname in mat_colors:
+                    ET.SubElement(mat, "color", {"rgba": mat_colors[mname]})
+    return ET.tostring(root, encoding="unicode")
+
+
+class FrameHub:
+    """Thread-safe latest-JPEG broadcaster for MJPEG HTTP streaming."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._frame: bytes | None = None
+        self._seq: int = 0
+        self._closed: bool = False
+
+    def publish(self, jpeg: bytes) -> None:
+        with self._cond:
+            self._frame = jpeg
+            self._seq += 1
+            self._cond.notify_all()
+
+    def get_latest(self) -> bytes | None:
+        with self._cond:
+            return self._frame
+
+    def wait_for_next(self, last_seq: int, timeout: float = 0.5) -> tuple[bytes | None, int]:
+        with self._cond:
+            if not self._closed and self._seq == last_seq:
+                self._cond.wait(timeout=timeout)
+            return self._frame, self._seq
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+class BundleSimViewer:
+    """Standalone MuJoCo physics & offscreen renderer configured from ``manifest.json``."""
+
+    def __init__(
+        self,
+        bundle_root: Path,
+        manifest: dict[str, Any],
+        *,
+        width: int = 960,
+        height: int = 540,
+    ) -> None:
+        self.root = Path(bundle_root).resolve()
+        self.manifest = manifest
+        self.width = int(width)
+        self.height = int(height)
+        self.frame_skip = max(1, int(manifest.get("frame_skip", 5)))
+
+        model_path = self.root / str(manifest.get("model_file", "model/model.urdf"))
+        fmt = str(manifest.get("format", "urdf")).lower()
+        raw_text = model_path.read_text(encoding="utf-8")
+        prepared = _prepare_urdf_xml(raw_text) if fmt == "urdf" else raw_text
+
+        obj_spec = mujoco.MjSpec.from_string(prepared)
+        obj_spec.meshdir = str(model_path.parent / obj_spec.meshdir) if obj_spec.meshdir else str(model_path.parent)
+
+        joint_damping = float(manifest.get("joint_damping", 0.0))
+        joint_armature = float(manifest.get("joint_armature", 0.0))
+        for j in obj_spec.joints:
+            if j.type == mujoco.mjtJoint.mjJNT_FREE:
+                continue
+            if joint_damping > 0.0:
+                d_arr = np.asarray(j.damping)
+                if d_arr.ndim == 0:
+                    j.damping = max(float(d_arr), joint_damping)
+                else:
+                    j.damping[0] = max(float(d_arr[0]), joint_damping)
+            if joint_armature > 0.0:
+                a_arr = np.asarray(j.armature)
+                if a_arr.ndim == 0:
+                    j.armature = max(float(a_arr), joint_armature)
+                else:
+                    j.armature[:] = np.maximum(a_arr, joint_armature)
+
+        friction = manifest.get("friction", [0.95, 0.02, 0.002])
+        self_collision = bool(manifest.get("self_collision", False))
+        for g in obj_spec.geoms:
+            g.friction[:] = friction
+            if not self_collision and not (g.contype == 0 and g.conaffinity == 0):
+                g.contype = 0
+                g.conaffinity = 1
+        if fmt == "urdf":
+            for body in obj_spec.bodies:
+                has_vis = any(g.contype == 0 and g.conaffinity == 0 for g in body.geoms)
+                if has_vis:
+                    for g in body.geoms:
+                        if g.contype != 0 or g.conaffinity != 0:
+                            g.group = 3
+
+        existing_acts = {a.target for a in obj_spec.actuators}
+        for act_cfg in manifest.get("actuators", []):
+            jname = str(act_cfg["joint"])
+            if jname in existing_acts:
+                continue
+            act = obj_spec.add_actuator()
+            act.name = f"act_{jname}"
+            act.target = jname
+            act.trntype = mujoco.mjtTrn.mjTRN_JOINT
+            fr = act_cfg.get("forcerange", [-5.0, 5.0])
+            act.forcelimited = True
+            act.forcerange[:] = [float(fr[0]), float(fr[1])]
+            act.ctrllimited = True
+            act.ctrlrange[:] = [float(act_cfg["ctrl_low"]), float(act_cfg["ctrl_high"])]
+            kp = float(act_cfg.get("kp", 10.0))
+            kv = float(act_cfg.get("kv", 0.2))
+            act.dyntype = mujoco.mjtDyn.mjDYN_NONE
+            act.gaintype = mujoco.mjtGain.mjGAIN_FIXED
+            act.biastype = mujoco.mjtBias.mjBIAS_AFFINE
+            act.gainprm[0] = kp
+            act.biasprm[0] = 0.0
+            act.biasprm[1] = -kp
+            act.biasprm[2] = -kv
+
+        arena = mujoco.MjSpec.from_string(ARENA_XML)
+        prefix = "obj_"
+        root_body = arena.worldbody.add_body()
+        root_body.name = f"{prefix}root_body"
+        root_body.pos[:] = [0.0, 0.0, float(manifest.get("spawn_z", 0.05))]
+        yaw_deg = float(manifest.get("spawn_yaw", 0.0))
+        if yaw_deg != 0.0:
+            hy = 0.5 * math.radians(yaw_deg)
+            root_body.quat[:] = [math.cos(hy), 0.0, 0.0, math.sin(hy)]
+        free_jnt = root_body.add_freejoint()
+        free_jnt.name = f"{prefix}root_free"
+        frame = root_body.add_frame()
+        frame.name = f"{prefix}mount"
+        frame.attach_body(obj_spec.worldbody, prefix, "")
+
+        self.model = arena.compile()
+        self.data = mujoco.MjData(self.model)
+
+        self.root_body_id = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"{prefix}root_body"))
+        imu_name = manifest.get("imu_body")
+        if imu_name:
+            imu_id = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"{prefix}{imu_name}"))
+            self.imu_body_id = imu_id if imu_id >= 0 else self.root_body_id
+        else:
+            self.imu_body_id = self.root_body_id
+
+        self.joint_qpos_adrs: list[int] = []
+        self.joint_qvel_adrs: list[int] = []
+        for act_cfg in manifest.get("actuators", []):
+            jid = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, f"{prefix}{act_cfg['joint']}"))
+            self.joint_qpos_adrs.append(int(self.model.jnt_qposadr[jid]))
+            self.joint_qvel_adrs.append(int(self.model.jnt_dofadr[jid]))
+
+        self.actuator_ids = np.arange(self.model.nu, dtype=np.int32)
+        self.start_x = 0.0
+
+        self._cam_lock = threading.Lock()
+        self.cam = mujoco.MjvCamera()
+        mujoco.mjv_defaultCamera(self.cam)
+        self._default_dist = max(0.6, float(manifest.get("camera_distance", 1.5)))
+        self.set_camera_preset("3/4")
+
+        self._renderer: mujoco.Renderer | None = None
+        self.reset()
+
+    def _ensure_renderer(self) -> mujoco.Renderer:
+        if self._renderer is None:
+            self._renderer = mujoco.Renderer(self.model, height=self.height, width=self.width)
+        return self._renderer
+
+    def set_camera_preset(self, preset: str) -> None:
+        presets = {
+            "3/4": (132.0, -22.0, self._default_dist),
+            "front": (180.0, -14.0, self._default_dist),
+            "side": (90.0, -14.0, self._default_dist),
+            "back": (0.0, -18.0, self._default_dist),
+            "top": (90.0, -82.0, self._default_dist * 1.15),
+        }
+        az, el, dist = presets.get(preset, presets["3/4"])
+        with self._cam_lock:
+            self.cam.azimuth = az
+            self.cam.elevation = el
+            self.cam.distance = dist
+
+    def orbit_camera(self, d_azimuth: float = 0.0, d_elevation: float = 0.0, d_distance: float = 0.0) -> None:
+        with self._cam_lock:
+            self.cam.azimuth = (self.cam.azimuth + float(d_azimuth)) % 360.0
+            self.cam.elevation = float(np.clip(self.cam.elevation + float(d_elevation), -89.0, 45.0))
+            self.cam.distance = float(np.clip(self.cam.distance + float(d_distance), 0.25, 12.0))
+
+    def reset(self, pose_rad: np.ndarray | None = None) -> None:
+        mujoco.mj_resetData(self.model, self.data)
+        if pose_rad is not None:
+            for idx, qadr in enumerate(self.joint_qpos_adrs):
+                if idx < len(pose_rad):
+                    self.data.qpos[qadr] = float(pose_rad[idx])
+                    if idx < self.model.nu:
+                        self.data.ctrl[idx] = float(pose_rad[idx])
+        mujoco.mj_forward(self.model, self.data)
+        self.start_x = float(self.data.subtree_com[self.root_body_id, 0])
+
+    def tip_over(self) -> None:
+        """Tip the robot onto its back so self-righting actions like ``get_up`` can be tested."""
+        mujoco.mj_resetData(self.model, self.data)
+        pitch = math.radians(-95.0)
+        self.data.qpos[2] = 0.20
+        self.data.qpos[3:7] = [math.cos(pitch / 2.0), 0.0, math.sin(pitch / 2.0), 0.0]
+        mujoco.mj_forward(self.model, self.data)
+        for _ in range(30):
+            mujoco.mj_step(self.model, self.data)
+
+    def read_sim_sensors(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
+        mujoco.mj_kinematics(self.model, self.data)
+        mujoco.mj_comPos(self.model, self.data)
+        mujoco.mj_comVel(self.model, self.data)
+
+        j_pos = np.array([float(self.data.qpos[a]) for a in self.joint_qpos_adrs], dtype=np.float64)
+        j_vel = np.array([float(self.data.qvel[a]) for a in self.joint_qvel_adrs], dtype=np.float64)
+
+        rot_imu = self.data.xmat[self.imu_body_id].reshape(3, 3)
+        g_local = rot_imu.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        vel_w = np.zeros(6, dtype=np.float64)
+        mujoco.mj_objectVelocity(
+            self.model, self.data, mujoco.mjtObj.mjOBJ_BODY, self.imu_body_id, vel_w, 0
+        )
+        w_local = rot_imu.T @ vel_w[:3]
+        upright = float(-g_local[2])
+        dist_x = float(self.data.subtree_com[self.root_body_id, 0]) - self.start_x
+        return j_pos, j_vel, g_local, w_local, upright, dist_x
+
+    def step_physics(self, targets: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
+        for idx in range(min(len(targets), self.model.nu)):
+            self.data.ctrl[idx] = float(targets[idx])
+        for _ in range(self.frame_skip):
+            mujoco.mj_step(self.model, self.data)
+        return self.read_sim_sensors()
+
+    def mirror_kinematics(self, targets: np.ndarray, gravity_local: np.ndarray) -> None:
+        """Mirror real hardware targets + IMU tilt in 3D without running floor physics."""
+        for idx, qadr in enumerate(self.joint_qpos_adrs):
+            if idx < len(targets):
+                self.data.qpos[qadr] = float(targets[idx])
+        # Align body tilt with measured gravity_local (yaw=0) so real tilting shows in 3D.
+        g = np.asarray(gravity_local, dtype=np.float64)
+        g_norm = float(np.linalg.norm(g))
+        if g_norm > 1e-6:
+            gx, gy, gz = g / g_norm
+            roll = math.atan2(-gy, -gz)
+            pitch = math.atan2(gx, math.sqrt(gy * gy + gz * gz))
+            cr, sr = math.cos(roll / 2.0), math.sin(roll / 2.0)
+            cp, sp = math.cos(pitch / 2.0), math.sin(pitch / 2.0)
+            self.data.qpos[3:7] = [cr * cp, sr * cp, cr * sp, -sr * sp]
+        self.data.qpos[0] = 0.0
+        self.data.qpos[1] = 0.0
+        self.data.qpos[2] = float(self.manifest.get("spawn_z", 0.05))
+        mujoco.mj_forward(self.model, self.data)
+
+    def render_jpeg(self, quality: int = 80) -> bytes:
+        renderer = self._ensure_renderer()
+        com = self.data.subtree_com[self.root_body_id]
+        with self._cam_lock:
+            self.cam.lookat[:] = [float(com[0]), float(com[1]), max(0.08, float(com[2]))]
+            renderer.update_scene(self.data, camera=self.cam)
+        rgb = renderer.render()
+        buf = io.BytesIO()
+        Image.fromarray(rgb).save(buf, format="JPEG", quality=quality)
+        return buf.getvalue()
+
+    def close(self) -> None:
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None
+'''
+
+
+BUNDLE_APP_SOURCE = '''"""Standalone Real-Robot + 3D MuJoCo Playground for exported ItWalks bundles.
 
 Launch with:
     uv run playground
 
-Runs a 50 Hz pure-NumPy multi-action policy control loop with an ItWalks-style web UI:
-hold-to-run action buttons (1..9), manual joint sliders, smooth auto-idle return (I),
-E-Stop (Space), and live in-browser serial device selectors for Feetech ST3215-HS servos
-and IMU sources (Wheeltec/Yesense H30 USB-serial, UDP/ROS 2 forwarder, or Mock).
+Runs an ItWalks-style web UI with:
+- Live 3D MuJoCo viewport (orbit/zoom camera, Reset, Tip Over, Sim vs. Real-IMU mode)
+- Pure-NumPy 50 Hz multi-action policy engine (hold-to-run 1..9, Auto-Idle, E-Stop)
+- Live in-browser serial device selectors for ST3215-HS servos & IMU (H30 USB-serial / UDP ROS 2 / Mock)
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import threading
 import time
 import webbrowser
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Response
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from runtime.h30_imu_bridge import DEFAULT_H30_BAUDRATE, H30ImuBridge
 from runtime.hardware import ImuSource, MockImuSource, UdpImuSource
 from runtime.policy_engine import BundlePolicyEngine
+from runtime.sim_viewer import BundleSimViewer, FrameHub
 from runtime.st3215_bridge import (
     DEFAULT_BAUDRATE,
     SUPPORTED_BAUDRATES,
@@ -1032,6 +1393,17 @@ class TargetRequest(BaseModel):
 
 class AutoIdleRequest(BaseModel):
     enabled: bool
+
+
+class ModeRequest(BaseModel):
+    mode: str  # "sim" or "hardware"
+
+
+class CameraRequest(BaseModel):
+    preset: str | None = None
+    d_azimuth: float = 0.0
+    d_elevation: float = 0.0
+    d_distance: float = 0.0
 
 
 class ServoConnectRequest(BaseModel):
@@ -1060,16 +1432,26 @@ def _parse_rpy(raw: str) -> tuple[float, float, float]:
 
 
 class DeploymentRuntime:
-    """Owns the 50 Hz policy engine, hot-swappable IMU source, and ST3215 servo bridge."""
+    """Owns the 50 Hz policy engine, MuJoCo 3D viewer, IMU source, and ST3215 servo bridge."""
 
     def __init__(
         self,
         bundle_root: Path = BUNDLE_ROOT,
         *,
         imu_source: ImuSource | None = None,
+        enable_sim: bool = True,
+        width: int = 960,
+        height: int = 540,
     ) -> None:
         self.engine = BundlePolicyEngine(bundle_root)
         self.imu: ImuSource = imu_source if imu_source is not None else MockImuSource()
+        self.hub = FrameHub()
+        self.sim: BundleSimViewer | None = (
+            BundleSimViewer(bundle_root, self.engine.manifest, width=width, height=height)
+            if enable_sim
+            else None
+        )
+        self.mode: str = "sim" if self.sim is not None else "hardware"
 
         offsets_map = self.engine.manifest.get("urdf_joint_offsets_deg", {})
         joint_names = [a["joint"] for a in self.engine.actuators]
@@ -1081,26 +1463,116 @@ class DeploymentRuntime:
 
         self._lock = threading.Lock()
         self._imu_lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._pending_reset = False
+        self._pending_tip = False
         self._joint_pos = self.engine.idle_pose.copy()
         self._joint_vel = np.zeros(self.engine.num_joints, dtype=np.float64)
+        self._sim_g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        self._sim_w = np.zeros(3, dtype=np.float64)
+        self._upright = 1.0
+        self._distance_x = 0.0
         self._tick_count = 0
 
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._control_loop, name="policy-loop", daemon=True)
-        self._thread.start()
+        if self.sim is not None:
+            self.sim.reset(self.engine.idle_pose)
+            self._joint_pos, self._joint_vel, self._sim_g, self._sim_w, self._upright, self._distance_x = (
+                self.sim.read_sim_sensors()
+            )
+
+    def set_mode(self, mode: str) -> dict[str, Any]:
+        clean = mode.strip().lower()
+        if clean not in ("sim", "hardware"):
+            raise ValueError(f"Unsupported mode {mode!r}; expected 'sim' or 'hardware'.")
+        if clean == "sim" and self.sim is None:
+            raise RuntimeError("MuJoCo simulation is disabled (--no-sim).")
+        with self._lock:
+            self.mode = clean
+        return self.get_state()
+
+    def request_reset(self) -> dict[str, Any]:
+        with self._lock:
+            self._pending_reset = True
+            self.engine.estopped = False
+            self.engine.active_action = None
+            self.engine.idle_returning = False
+            self.engine.targets = self.engine.idle_pose.copy()
+        return self.get_state()
+
+    def request_tip_over(self) -> dict[str, Any]:
+        with self._lock:
+            self._pending_tip = True
+            self.engine.estopped = False
+            self.engine.active_action = None
+            self.engine.idle_returning = False
+        return self.get_state()
+
+    def step_once(self) -> None:
+        """Advance one 50 Hz control tick (must be called on the MuJoCo owner thread)."""
+        dt = self.engine.control_dt
+        with self._imu_lock:
+            imu = self.imu
+        real_g, real_w = imu.get_imu_observation()
+
+        with self._lock:
+            if self.sim is not None and self._pending_reset:
+                self._pending_reset = False
+                self.sim.reset(self.engine.idle_pose)
+                self._joint_pos, self._joint_vel, self._sim_g, self._sim_w, self._upright, self._distance_x = (
+                    self.sim.read_sim_sensors()
+                )
+            elif self.sim is not None and self._pending_tip:
+                self._pending_tip = False
+                self.sim.tip_over()
+                self._joint_pos, self._joint_vel, self._sim_g, self._sim_w, self._upright, self._distance_x = (
+                    self.sim.read_sim_sensors()
+                )
+                self.engine.targets = self._joint_pos.copy()
+
+            use_sim = self.mode == "sim" and self.sim is not None
+            g_obs = self._sim_g if use_sim else real_g
+            w_obs = self._sim_w if use_sim else real_w
+
+            prev_pos = self._joint_pos.copy()
+            targets = self.engine.step(
+                joint_pos=self._joint_pos,
+                joint_vel=self._joint_vel,
+                gravity_local=g_obs,
+                ang_vel_local=w_obs,
+                dt=dt,
+            )
+
+            if use_sim and self.sim is not None:
+                self._joint_pos, self._joint_vel, self._sim_g, self._sim_w, self._upright, self._distance_x = (
+                    self.sim.step_physics(targets)
+                )
+            else:
+                self._joint_vel = (targets - prev_pos) / max(dt, 1e-4)
+                self._joint_pos = targets.copy()
+                self._upright = float(-real_g[2])
+                if self.sim is not None:
+                    self.sim.mirror_kinematics(targets, real_g)
+
+            self._tick_count += 1
+            estopped = self.engine.estopped
+
+        if not estopped and self.servo.connected:
+            self.servo.enqueue_all(targets)
+
+    def publish_frame(self) -> bytes | None:
+        if self.sim is None:
+            return None
+        with self._lock:
+            jpeg = self.sim.render_jpeg(quality=80)
+        self.hub.publish(jpeg)
+        return jpeg
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
+        self.hub.close()
         self.servo.close()
         with self._imu_lock:
             self.imu.close()
+        if self.sim is not None:
+            self.sim.close()
 
     def connect_imu(
         self,
@@ -1153,48 +1625,25 @@ class DeploymentRuntime:
         state["calibrated_gyro_bias_rad_s"] = bias
         return state
 
-    def _control_loop(self) -> None:
-        dt = self.engine.control_dt
-        next_tick = time.monotonic()
-        while not self._stop.is_set():
-            now = time.monotonic()
-            sleep_s = next_tick - now
-            if sleep_s > 0.001:
-                self._stop.wait(timeout=sleep_s)
-                if self._stop.is_set():
-                    break
-            next_tick = max(next_tick + dt, time.monotonic())
-
-            with self._imu_lock:
-                imu = self.imu
-            g_local, w_local = imu.get_imu_observation()
-            with self._lock:
-                prev_pos = self._joint_pos.copy()
-                targets = self.engine.step(
-                    joint_pos=self._joint_pos,
-                    joint_vel=self._joint_vel,
-                    gravity_local=g_local,
-                    ang_vel_local=w_local,
-                    dt=dt,
-                )
-                self._joint_vel = (targets - prev_pos) / max(dt, 1e-4)
-                self._joint_pos = targets.copy()
-                self._tick_count += 1
-                estopped = self.engine.estopped
-
-            if not estopped and self.servo.connected:
-                self.servo.enqueue_all(targets)
-
     def get_state(self) -> dict[str, Any]:
         with self._imu_lock:
             imu_status = self.imu.get_status()
         with self._lock:
+            use_sim = self.mode == "sim" and self.sim is not None
+            active_g = self._sim_g.tolist() if use_sim else imu_status.get("gravity_local", [0.0, 0.0, -1.0])
+            active_w = self._sim_w.tolist() if use_sim else imu_status.get("ang_vel_local", [0.0, 0.0, 0.0])
             return {
                 "object_name": self.engine.object_name,
                 "display_name": self.engine.display_name,
                 "caption": self.engine.manifest.get("caption", ""),
+                "sim_available": self.sim is not None,
+                "mode": self.mode,
                 "control_hz": self.engine.control_hz,
                 "tick_count": self._tick_count,
+                "distance_x": round(self._distance_x, 3),
+                "upright": round(self._upright, 4),
+                "active_gravity_local": [round(float(v), 4) for v in active_g],
+                "active_ang_vel_local": [round(float(v), 4) for v in active_w],
                 "actions": list(self.engine.policies.keys()),
                 "active_action": self.engine.active_action,
                 "auto_idle": self.engine.auto_idle,
@@ -1202,6 +1651,7 @@ class DeploymentRuntime:
                 "estopped": self.engine.estopped,
                 "actuators": self.engine.actuators,
                 "targets": [round(float(v), 4) for v in self.engine.targets],
+                "joint_pos": [round(float(v), 4) for v in self._joint_pos],
                 "idle_pose": [round(float(v), 4) for v in self.engine.idle_pose],
                 "imu": imu_status,
                 "servo": self.servo.get_status(),
@@ -1216,7 +1666,7 @@ _HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>ItWalks Hardware Playground</title>
+<title>ItWalks Playground</title>
 <style>
   :root {
     --bg: #0b1120;
@@ -1236,9 +1686,10 @@ _HTML_PAGE = r"""<!doctype html>
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-    min-height: 100vh;
+    height: 100vh;
     display: flex;
     flex-direction: column;
+    overflow: hidden;
   }
   header {
     display: flex;
@@ -1248,7 +1699,7 @@ _HTML_PAGE = r"""<!doctype html>
     background: var(--panel);
     border-bottom: 1px solid var(--border);
     gap: 12px;
-    flex-wrap: wrap;
+    flex-shrink: 0;
   }
   .brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
   .brand h1 { margin: 0; font-size: 16px; font-weight: 700; white-space: nowrap; }
@@ -1259,7 +1710,7 @@ _HTML_PAGE = r"""<!doctype html>
   .caption { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pills {
     display: flex; align-items: center; gap: 8px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; flex-shrink: 0;
   }
   .pill { padding: 3px 9px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); }
   .pill.live { border-color: #15803d; color: #86efac; }
@@ -1268,87 +1719,117 @@ _HTML_PAGE = r"""<!doctype html>
   main {
     flex: 1;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 410px;
-    gap: 0;
+    grid-template-columns: minmax(0, 1fr) 400px;
+    min-height: 0;
   }
-  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
-  .stage { padding: 18px; display: flex; flex-direction: column; gap: 16px; }
+  @media (max-width: 960px) {
+    body { height: auto; overflow: auto; }
+    main { grid-template-columns: 1fr; }
+  }
+  .stage {
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .viewport-wrap {
+    position: relative;
+    background: #060b16;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+    max-height: 58vh;
+    width: 100%;
+    cursor: grab;
+    user-select: none;
+  }
+  .viewport-wrap:active { cursor: grabbing; }
+  .viewport-wrap img {
+    width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none;
+  }
+  .cam-bar {
+    position: absolute; bottom: 10px; left: 10px; right: 10px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    pointer-events: none;
+  }
+  .cam-bar .group { display: flex; gap: 6px; pointer-events: auto; }
+  .cam-btn {
+    background: rgba(15, 23, 42, 0.84); color: var(--text);
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 6px; padding: 4px 9px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .cam-btn:hover { border-color: var(--accent); }
+  .cam-btn.active { background: #1d4ed8; border-color: #60a5fa; }
   .sidebar {
     background: var(--panel);
     border-left: 1px solid var(--border);
-    padding: 16px;
+    padding: 14px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     overflow-y: auto;
   }
   .card {
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: 12px;
-    padding: 14px 16px;
+    padding: 12px 14px;
   }
   .card-head {
     display: flex; align-items: center; justify-content: space-between;
-    margin-bottom: 12px; gap: 8px;
+    margin-bottom: 10px; gap: 8px;
   }
   .card h2 {
-    margin: 0; font-size: 12px; font-weight: 700;
+    margin: 0; font-size: 11px; font-weight: 700;
     color: var(--muted); text-transform: uppercase; letter-spacing: .06em;
   }
-  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
   button {
     background: #0f172a; color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 8px 12px; cursor: pointer; font-size: 13px; font-weight: 600;
-    transition: background .12s, border-color .12s;
+    border-radius: 8px; padding: 7px 11px; cursor: pointer; font-size: 12px; font-weight: 600;
   }
   button:hover { border-color: var(--accent); }
   button.primary { background: #1d4ed8; border-color: #3b82f6; }
-  button.primary:hover { background: #2563eb; }
   button.action-btn {
-    padding: 11px 16px; font-size: 14px; background: #0f172a;
+    padding: 9px 14px; font-size: 13px; background: #0f172a;
     border: 1px solid #475569; user-select: none; -webkit-user-select: none;
   }
   button.action-btn.active { background: #059669; border-color: #34d399; color: #ecfdf5; }
   button.danger { background: #991b1b; border-color: #ef4444; color: #fef2f2; }
-  button.danger:hover { background: #b91c1c; }
-  button.sm { padding: 5px 9px; font-size: 12px; }
+  button.sm { padding: 4px 8px; font-size: 11px; }
   .kbd {
-    display: inline-block; font-family: ui-monospace, monospace; font-size: 11px;
-    padding: 1px 5px; margin-right: 6px; border-radius: 4px;
-    background: rgba(255,255,255,0.1); color: #cbd5e1;
+    display: inline-block; font-family: ui-monospace, monospace; font-size: 10px;
+    padding: 1px 4px; margin-right: 5px; border-radius: 4px;
+    background: rgba(255,255,255,0.12); color: #cbd5e1;
   }
-  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
-  .field label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .field { display: flex; flex-direction: column; gap: 3px; margin-bottom: 8px; }
+  .field label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
   .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .port-row { display: flex; gap: 6px; }
   select, input[type="text"], input[type="number"] {
     width: 100%; background: #0f172a; color: var(--text);
-    border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px;
+    border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px;
     font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
-  .slider-row { margin-bottom: 12px; }
+  .slider-row { margin-bottom: 8px; }
   .slider-row:last-child { margin-bottom: 0; }
-  .slider-label { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px; }
+  .slider-label { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 2px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   input[type="range"] { width: 100%; accent-color: var(--accent); }
-  .telemetry-grid {
-    display: grid; grid-template-columns: 110px 1fr; gap: 14px; align-items: center;
-  }
-  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 12px; }
+  .telemetry-grid { display: grid; grid-template-columns: 78px 1fr; gap: 12px; align-items: center; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 11px; }
   .kv .k { color: var(--muted); }
-  .ch-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-  .ch-chip {
-    font-size: 11px; padding: 3px 8px; border-radius: 6px;
-    background: #0f172a; border: 1px solid var(--border);
-  }
+  .ch-list { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+  .ch-chip { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: #0f172a; border: 1px solid var(--border); }
   .ch-chip.on { border-color: #15803d; color: #86efac; }
   .err {
-    margin-top: 8px; padding: 7px 9px; border-radius: 7px; font-size: 12px;
+    margin-top: 8px; padding: 6px 8px; border-radius: 7px; font-size: 11px;
     background: #450a0a; border: 1px solid #b91c1c; color: #fecaca; display: none;
   }
-  .hint { font-size: 11px; color: var(--muted); margin-top: 6px; line-height: 1.4; }
-  label.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+  .hint { font-size: 11px; color: var(--muted); margin-top: 5px; }
+  label.toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
 </style>
 </head>
 <body>
@@ -1359,6 +1840,7 @@ _HTML_PAGE = r"""<!doctype html>
     <span class="caption" id="caption"></span>
   </div>
   <div class="pills">
+    <span class="pill" id="dist-pill">+0.00m</span>
     <span class="pill" id="mode-pill">IDLE</span>
     <span class="pill" id="imu-pill">IMU: mock</span>
     <span class="pill" id="servo-pill">ST3215: offline</span>
@@ -1367,6 +1849,25 @@ _HTML_PAGE = r"""<!doctype html>
 
 <main>
   <section class="stage">
+    <div class="viewport-wrap" id="viewport-wrap">
+      <img id="stream-img" src="/stream.mjpg" alt="MuJoCo 3D Viewport" />
+      <div class="cam-bar">
+        <div class="group">
+          <button class="cam-btn" onclick="camPreset('3/4')">3/4</button>
+          <button class="cam-btn" onclick="camPreset('front')">Front</button>
+          <button class="cam-btn" onclick="camPreset('side')">Side</button>
+          <button class="cam-btn" onclick="camPreset('back')">Back</button>
+          <button class="cam-btn" onclick="camPreset('top')">Top</button>
+        </div>
+        <div class="group">
+          <button class="cam-btn" id="btn-sim-mode" onclick="post('/api/mode', {mode:'sim'})">Sim Physics</button>
+          <button class="cam-btn" id="btn-hw-mode" onclick="post('/api/mode', {mode:'hardware'})">Real IMU Mirror</button>
+          <button class="cam-btn" onclick="post('/api/reset', {})">Reset (R)</button>
+          <button class="cam-btn" onclick="post('/api/tip', {})">Tip Over</button>
+        </div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-head">
         <h2>Policy Actions (Hold to Run)</h2>
@@ -1376,45 +1877,22 @@ _HTML_PAGE = r"""<!doctype html>
         </label>
       </div>
       <div id="actions" class="btn-row"></div>
-      <div class="btn-row" style="margin-top: 12px;">
+      <div class="btn-row" style="margin-top: 10px;">
         <button onclick="post('/api/idle', {})"><span class="kbd">I</span>Idle Pose</button>
         <button class="danger" onclick="post('/api/estop', {})"><span class="kbd">Space</span>E-STOP / Torque Off</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h2>Manual Joint Control</h2>
-        <span class="mono" style="font-size: 11px; color: var(--muted);" id="hz-label">50 Hz</span>
-      </div>
-      <div id="sliders"></div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h2>Live IMU Attitude &amp; Gravity</h2>
-        <span class="mono" style="font-size: 11px; color: var(--muted);" id="imu-rate">0.0 Hz</span>
-      </div>
-      <div class="telemetry-grid">
-        <svg id="att-svg" viewBox="-55 -55 110 110" width="106" height="106" style="background:#0f172a;border-radius:50%;border:1px solid #334155;">
-          <circle cx="0" cy="0" r="46" fill="none" stroke="#1e293b" stroke-width="1"/>
-          <line x1="-46" y1="0" x2="46" y2="0" stroke="#334155" stroke-width="1"/>
-          <line x1="0" y1="-46" x2="0" y2="46" stroke="#334155" stroke-width="1"/>
-          <line id="g-line" x1="0" y1="0" x2="0" y2="0" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
-          <circle id="g-dot" cx="0" cy="0" r="6" fill="#22c55e"/>
-        </svg>
-        <div class="kv mono">
-          <span class="k">source</span><span id="imu-src">-</span>
-          <span class="k">upright</span><span id="imu-up">-</span>
-          <span class="k">gravity_local</span><span id="imu-g">-</span>
-          <span class="k">ang_vel_local</span><span id="imu-w">-</span>
-          <span class="k">frames / errs</span><span id="imu-frames">-</span>
-        </div>
       </div>
     </div>
   </section>
 
   <aside class="sidebar">
+    <div class="card">
+      <div class="card-head">
+        <h2>Joint Sliders</h2>
+        <span class="mono" style="font-size: 11px; color: var(--muted);" id="hz-label">50 Hz</span>
+      </div>
+      <div id="sliders"></div>
+    </div>
+
     <div class="card">
       <div class="card-head">
         <h2>ST3215-HS Servo Bridge</h2>
@@ -1454,8 +1932,22 @@ _HTML_PAGE = r"""<!doctype html>
 
     <div class="card">
       <div class="card-head">
-        <h2>IMU Bridge</h2>
+        <h2>IMU Bridge &amp; Attitude</h2>
         <button class="sm" onclick="refreshPorts()">&#8635; Ports</button>
+      </div>
+      <div class="telemetry-grid" style="margin-bottom: 10px;">
+        <svg viewBox="-50 -50 100 100" width="76" height="76" style="background:#0f172a;border-radius:50%;border:1px solid #334155;">
+          <line x1="-42" y1="0" x2="42" y2="0" stroke="#334155" stroke-width="1"/>
+          <line x1="0" y1="-42" x2="0" y2="42" stroke="#334155" stroke-width="1"/>
+          <line id="g-line" x1="0" y1="0" x2="0" y2="0" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+          <circle id="g-dot" cx="0" cy="0" r="5" fill="#22c55e"/>
+        </svg>
+        <div class="kv mono">
+          <span class="k">upright</span><span id="imu-up">-</span>
+          <span class="k">g_local</span><span id="imu-g">-</span>
+          <span class="k">w_local</span><span id="imu-w">-</span>
+          <span class="k">rate</span><span id="imu-rate">-</span>
+        </div>
       </div>
       <div class="field">
         <label>IMU Source</label>
@@ -1496,7 +1988,7 @@ _HTML_PAGE = r"""<!doctype html>
       <div class="btn-row" style="margin-top: 8px;">
         <button class="primary sm" onclick="connectImu()">Connect IMU</button>
         <button class="sm" onclick="post('/api/imu/disconnect', {})">Disconnect</button>
-        <button class="sm" onclick="calibrateImu()">Calibrate Gyro</button>
+        <button class="sm" onclick="post('/api/imu/calibrate', {}, 'imu-err')">Calibrate Gyro</button>
       </div>
       <div class="err" id="imu-err"></div>
     </div>
@@ -1506,6 +1998,8 @@ _HTML_PAGE = r"""<!doctype html>
 <script>
 let initialized = false;
 let actionList = [];
+let dragging = false;
+let lastX = 0, lastY = 0;
 
 async function post(url, body, errElId) {
   if (errElId) { const el = document.getElementById(errElId); el.style.display = 'none'; }
@@ -1523,14 +2017,33 @@ async function post(url, body, errElId) {
   return data;
 }
 
+function camPreset(preset) { post('/api/camera', { preset }); }
+
+const vp = document.getElementById('viewport-wrap');
+vp.addEventListener('pointerdown', (e) => {
+  if (e.target.closest('button')) return;
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+});
+window.addEventListener('pointerup', () => { dragging = false; });
+window.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  post('/api/camera', { d_azimuth: -dx * 0.4, d_elevation: -dy * 0.35 });
+});
+vp.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  post('/api/camera', { d_distance: e.deltaY * 0.002 });
+}, { passive: false });
+
 function populatePortSelect(selectId, ports) {
   const sel = document.getElementById(selectId);
   const prev = sel.value;
   sel.innerHTML = '';
   if (!ports || ports.length === 0) {
     const opt = document.createElement('option');
-    opt.value = '';
-    opt.textContent = '(no serial devices detected)';
+    opt.value = ''; opt.textContent = '(no serial devices detected)';
     sel.appendChild(opt);
     return;
   }
@@ -1574,16 +2087,16 @@ function connectImu() {
   }, 'imu-err');
 }
 
-function calibrateImu() {
-  post('/api/imu/calibrate', {}, 'imu-err');
-}
-
 async function poll() {
   const res = await fetch('/api/state');
   const st = await res.json();
   document.getElementById('obj-badge').textContent = st.object_name;
   document.getElementById('caption').textContent = st.display_name;
-  document.getElementById('hz-label').textContent = `${st.control_hz.toFixed(0)} Hz loop`;
+  document.getElementById('hz-label').textContent = `${st.control_hz.toFixed(0)} Hz`;
+  document.getElementById('dist-pill').textContent = `${st.distance_x >= 0 ? '+' : ''}${Number(st.distance_x).toFixed(2)}m`;
+  document.getElementById('viewport-wrap').style.display = st.sim_available ? 'block' : 'none';
+  document.getElementById('btn-sim-mode').classList.toggle('active', st.mode === 'sim');
+  document.getElementById('btn-hw-mode').classList.toggle('active', st.mode === 'hardware');
 
   if (!initialized) {
     initialized = true;
@@ -1616,17 +2129,13 @@ async function poll() {
   document.getElementById('auto-idle').checked = !!st.auto_idle;
   const modePill = document.getElementById('mode-pill');
   if (st.estopped) {
-    modePill.textContent = 'E-STOP';
-    modePill.className = 'pill estop';
+    modePill.textContent = 'E-STOP'; modePill.className = 'pill estop';
   } else if (st.active_action) {
-    modePill.textContent = `POLICY · ${st.active_action}`;
-    modePill.className = 'pill policy';
+    modePill.textContent = `POLICY · ${st.active_action}`; modePill.className = 'pill policy';
   } else if (st.idle_returning) {
-    modePill.textContent = 'IDLE…';
-    modePill.className = 'pill live';
+    modePill.textContent = 'IDLE…'; modePill.className = 'pill live';
   } else {
-    modePill.textContent = 'LIVE · IDLE';
-    modePill.className = 'pill live';
+    modePill.textContent = st.mode === 'sim' ? 'SIM · IDLE' : 'HW · IDLE'; modePill.className = 'pill live';
   }
 
   st.actions.forEach((name) => {
@@ -1636,7 +2145,7 @@ async function poll() {
   st.targets.forEach((v, i) => {
     const el = document.getElementById('val-' + i);
     const sl = document.getElementById('sl-' + i);
-    if (el) el.textContent = `${v >= 0 ? '+' : ''}${v.toFixed(3)} rad (${(v * 57.2958).toFixed(1)}°)`;
+    if (el) el.textContent = `${v >= 0 ? '+' : ''}${v.toFixed(3)} rad (${(v * 57.2958).toFixed(0)}°)`;
     if (sl && document.activeElement !== sl) sl.value = v;
   });
 
@@ -1644,21 +2153,19 @@ async function poll() {
   const imuPill = document.getElementById('imu-pill');
   imuPill.textContent = `IMU: ${imu.source || 'mock'} (${imu.connected ? 'ok' : 'wait'})`;
   imuPill.className = imu.connected ? 'pill live' : 'pill';
-  document.getElementById('imu-src').textContent = imu.port ? `${imu.source} (${imu.port})` : (imu.listen ? `${imu.source} (${imu.listen})` : (imu.source || '-'));
-  document.getElementById('imu-up').textContent = imu.upright !== undefined ? Number(imu.upright).toFixed(3) : '-';
-  document.getElementById('imu-g').textContent = imu.gravity_local ? '[' + imu.gravity_local.map((x) => Number(x).toFixed(3)).join(', ') + ']' : '-';
-  document.getElementById('imu-w').textContent = imu.ang_vel_local ? '[' + imu.ang_vel_local.map((x) => Number(x).toFixed(3)).join(', ') + '] rad/s' : '-';
-  document.getElementById('imu-frames').textContent = `${imu.frames ?? 0} / ${imu.checksum_errors ?? 0}`;
-  document.getElementById('imu-rate').textContent = `${Number(imu.hz || 0).toFixed(1)} Hz`;
-  if (imu.gravity_local && imu.gravity_local.length === 3) {
-    const gx = Math.max(-1, Math.min(1, imu.gravity_local[0])) * 40;
-    const gy = Math.max(-1, Math.min(1, imu.gravity_local[1])) * 40;
-    document.getElementById('g-line').setAttribute('x2', gx.toFixed(1));
-    document.getElementById('g-line').setAttribute('y2', gy.toFixed(1));
-    document.getElementById('g-dot').setAttribute('cx', gx.toFixed(1));
-    document.getElementById('g-dot').setAttribute('cy', gy.toFixed(1));
-    document.getElementById('g-dot').setAttribute('fill', (imu.upright ?? 1) > 0.7 ? '#22c55e' : '#ef4444');
-  }
+  const g = st.active_gravity_local || [0, 0, -1];
+  const w = st.active_ang_vel_local || [0, 0, 0];
+  document.getElementById('imu-up').textContent = Number(st.upright).toFixed(3);
+  document.getElementById('imu-g').textContent = g.map((x) => Number(x).toFixed(2)).join(', ');
+  document.getElementById('imu-w').textContent = w.map((x) => Number(x).toFixed(2)).join(', ');
+  document.getElementById('imu-rate').textContent = `${Number(imu.hz || 0).toFixed(1)} Hz (${imu.frames ?? 0})`;
+  const gx = Math.max(-1, Math.min(1, g[0])) * 36;
+  const gy = Math.max(-1, Math.min(1, g[1])) * 36;
+  document.getElementById('g-line').setAttribute('x2', gx.toFixed(1));
+  document.getElementById('g-line').setAttribute('y2', gy.toFixed(1));
+  document.getElementById('g-dot').setAttribute('cx', gx.toFixed(1));
+  document.getElementById('g-dot').setAttribute('cy', gy.toFixed(1));
+  document.getElementById('g-dot').setAttribute('fill', st.upright > 0.7 ? '#22c55e' : '#ef4444');
 
   const sv = st.servo || {};
   const svPill = document.getElementById('servo-pill');
@@ -1678,6 +2185,7 @@ window.addEventListener('keydown', (e) => {
   if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
   if (e.code === 'Space') { e.preventDefault(); post('/api/estop', {}); return; }
   if (e.key === 'i' || e.key === 'I') { post('/api/idle', {}); return; }
+  if (e.key === 'r' || e.key === 'R') { post('/api/reset', {}); return; }
   const idx = parseInt(e.key, 10) - 1;
   if (!e.repeat && idx >= 0 && idx < actionList.length) {
     post('/api/action', { name: actionList[idx] });
@@ -1700,19 +2208,38 @@ poll();
 
 
 def create_app(runtime: DeploymentRuntime) -> FastAPI:
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI):
-        runtime.start()
-        try:
-            yield
-        finally:
-            runtime.stop()
-
-    app = FastAPI(title="ItWalks Hardware Playground", lifespan=lifespan)
+    app = FastAPI(title="ItWalks Playground")
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return _HTML_PAGE
+
+    @app.get("/frame.jpg")
+    def frame_jpg() -> Response:
+        jpeg = runtime.hub.get_latest()
+        if jpeg is None:
+            jpeg = runtime.publish_frame()
+        if jpeg is None:
+            raise HTTPException(status_code=404, detail="MuJoCo simulation is disabled.")
+        return Response(content=jpeg, media_type="image/jpeg")
+
+    @app.get("/stream.mjpg")
+    async def stream_mjpg() -> StreamingResponse:
+        async def _gen() -> AsyncIterator[bytes]:
+            last_seq = -1
+            while True:
+                jpeg, last_seq = await asyncio.to_thread(runtime.hub.wait_for_next, last_seq, 0.5)
+                if jpeg is None:
+                    break
+                yield (
+                    b"--frame\\r\\nContent-Type: image/jpeg\\r\\nContent-Length: "
+                    + str(len(jpeg)).encode("ascii")
+                    + b"\\r\\n\\r\\n"
+                    + jpeg
+                    + b"\\r\\n"
+                )
+
+        return StreamingResponse(_gen(), media_type="multipart/x-mixed-replace; boundary=frame")
 
     @app.get("/api/ports")
     def get_ports() -> dict[str, Any]:
@@ -1721,6 +2248,30 @@ def create_app(runtime: DeploymentRuntime) -> FastAPI:
     @app.get("/api/state")
     def get_state() -> dict[str, Any]:
         return runtime.get_state()
+
+    @app.post("/api/mode")
+    def set_mode(req: ModeRequest) -> dict[str, Any]:
+        try:
+            return runtime.set_mode(req.mode)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/reset")
+    def reset_sim() -> dict[str, Any]:
+        return runtime.request_reset()
+
+    @app.post("/api/tip")
+    def tip_sim() -> dict[str, Any]:
+        return runtime.request_tip_over()
+
+    @app.post("/api/camera")
+    def update_camera(req: CameraRequest) -> dict[str, Any]:
+        if runtime.sim is not None:
+            if req.preset:
+                runtime.sim.set_camera_preset(req.preset)
+            else:
+                runtime.sim.orbit_camera(req.d_azimuth, req.d_elevation, req.d_distance)
+        return {"ok": True}
 
     @app.post("/api/action")
     def set_action(req: ActionRequest) -> dict[str, Any]:
@@ -1817,10 +2368,17 @@ def create_app(runtime: DeploymentRuntime) -> FastAPI:
     return app
 
 
+class _ThreadedUvicornServer(uvicorn.Server):
+    def install_signal_handlers(self) -> None:
+        return
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="ItWalks standalone real-robot playground.")
+    parser = argparse.ArgumentParser(description="ItWalks standalone real-robot + MuJoCo playground.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--fps", type=int, default=30, help="3D MJPEG render FPS (default: 30).")
+    parser.add_argument("--no-sim", action="store_true", help="Run headless without MuJoCo 3D viewport.")
     parser.add_argument("--imu", choices=["mock", "h30", "udp"], default="mock")
     parser.add_argument("--imu-port", default=None, help="USB serial port for --imu h30.")
     parser.add_argument("--imu-baud", type=int, default=DEFAULT_H30_BAUDRATE)
@@ -1829,7 +2387,7 @@ def main() -> None:
     parser.add_argument("--no-open", action="store_true", help="Do not auto-open browser window.")
     args = parser.parse_args()
 
-    runtime = DeploymentRuntime(BUNDLE_ROOT)
+    runtime = DeploymentRuntime(BUNDLE_ROOT, enable_sim=not args.no_sim)
     if args.imu != "mock":
         runtime.connect_imu(
             source=args.imu,
@@ -1838,14 +2396,44 @@ def main() -> None:
             mount_rpy_deg=args.mount_rpy,
             udp_port=args.udp_port,
         )
+        runtime.set_mode("hardware")
+
+    app = create_app(runtime)
+    server = _ThreadedUvicornServer(
+        uvicorn.Config(app, host=args.host, port=args.port, log_level="warning", access_log=False)
+    )
+    server_thread = threading.Thread(target=server.run, name="playground-uvicorn", daemon=True)
+    server_thread.start()
 
     url = f"http://{args.host}:{args.port}/"
-    print(f"[ItWalks Hardware Playground] Serving '{runtime.engine.display_name}' at {url}", flush=True)
+    print(f"[ItWalks Playground] Serving '{runtime.engine.display_name}' at {url}", flush=True)
     if not args.no_open:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
-    app = create_app(runtime)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    # Main thread owns MuJoCo physics & offscreen rendering (macOS-safe without mjpython).
+    sim_dt = runtime.engine.control_dt
+    render_period = 1.0 / max(1, int(args.fps))
+    runtime.publish_frame()
+    next_sim = time.perf_counter()
+    next_render = next_sim
+    try:
+        while server_thread.is_alive():
+            now = time.perf_counter()
+            if now >= next_sim:
+                runtime.step_once()
+                next_sim = max(next_sim + sim_dt, now)
+            if now >= next_render:
+                runtime.publish_frame()
+                next_render = max(next_render + render_period, now)
+            sleep_for = min(next_sim, next_render) - time.perf_counter()
+            if sleep_for > 0.001:
+                time.sleep(sleep_for)
+    except KeyboardInterrupt:
+        print("\\n[ItWalks Playground] Shutting down...")
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=1.5)
+        runtime.stop()
 
 
 if __name__ == "__main__":

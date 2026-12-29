@@ -391,7 +391,7 @@ Generate a deterministic procedural articulated creature (`random_blob_<seed>`).
 | `--save / --no-save` | `--save` | Save `model.xml` + `object.yaml` into `objects/random_blob_<seed>/` |
 
 ### `itwalks export <object_name>`
-Export a trained `.pt` checkpoint into a standalone deployment directory (`policy.h`, `policy.json`, `policy.py`, `policy_torch.py`, `policy.pt`, `README.md`) for MCUs (ESP32, RP2040, STM32) and SBCs — or pass `--bundle` to scaffold a complete, self-contained real-robot deployment repository containing all trained actions, a pure-NumPy multi-action playground UI (`app.py`), CAD assets, and hardware IMU/servo bridges with **zero `itwalks`, `mujoco`, or `torch` runtime dependencies**.
+Export a trained `.pt` checkpoint into a standalone deployment directory (`policy.h`, `policy.json`, `policy.py`, `policy_torch.py`, `policy.pt`, `README.md`) for MCUs (ESP32, RP2040, STM32) and SBCs — or pass `--bundle` to scaffold a complete, self-contained real-robot Playground repository containing all trained actions, a live 3D **MuJoCo** viewport + pure-NumPy multi-action playground UI (`app.py`), CAD assets, and hardware IMU/servo bridges with **zero `itwalks` or `torch` runtime dependencies**.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
