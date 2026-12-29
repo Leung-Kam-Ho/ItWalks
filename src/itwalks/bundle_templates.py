@@ -1440,8 +1440,8 @@ class DeploymentRuntime:
         *,
         imu_source: ImuSource | None = None,
         enable_sim: bool = True,
-        width: int = 960,
-        height: int = 540,
+        width: int = 1280,
+        height: int = 720,
     ) -> None:
         self.engine = BundlePolicyEngine(bundle_root)
         self.imu: ImuSource = imu_source if imu_source is not None else MockImuSource()
@@ -1727,64 +1727,85 @@ _HTML_PAGE = r"""<!doctype html>
     main { grid-template-columns: 1fr; }
   }
   .stage {
-    padding: 14px;
+    padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 12px;
     min-height: 0;
-    overflow-y: auto;
+    position: relative;
+    background: #060b16;
   }
   .viewport-wrap {
     position: relative;
-    background: #060b16;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    overflow: hidden;
-    aspect-ratio: 16 / 9;
-    max-height: 58vh;
+    flex: 1;
     width: 100%;
+    height: 100%;
+    min-height: 0;
+    background: #060b16;
+    overflow: hidden;
     cursor: grab;
     user-select: none;
   }
   .viewport-wrap:active { cursor: grabbing; }
   .viewport-wrap img {
-    width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none;
+    width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none;
   }
   .cam-bar {
-    position: absolute; bottom: 10px; left: 10px; right: 10px;
+    position: absolute; bottom: 14px; left: 14px; right: 14px;
     display: flex; justify-content: space-between; align-items: center; gap: 8px;
     pointer-events: none;
   }
-  .cam-bar .group { display: flex; gap: 6px; pointer-events: auto; }
+  .cam-bar .group { display: flex; gap: 6px; pointer-events: auto; flex-wrap: wrap; }
   .cam-btn {
     background: rgba(15, 23, 42, 0.84); color: var(--text);
     border: 1px solid rgba(148, 163, 184, 0.35);
-    border-radius: 6px; padding: 4px 9px; font-size: 11px; font-weight: 600; cursor: pointer;
+    border-radius: 6px; padding: 5px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+    backdrop-filter: blur(6px);
   }
   .cam-btn:hover { border-color: var(--accent); }
   .cam-btn.active { background: #1d4ed8; border-color: #60a5fa; }
   .sidebar {
     background: var(--panel);
     border-left: 1px solid var(--border);
-    padding: 14px;
+    padding: 12px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
     overflow-y: auto;
   }
-  .card {
+  details.card {
     background: var(--card);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 12px 14px;
+    border-radius: 10px;
+    padding: 0;
+    overflow: hidden;
+    flex-shrink: 0;
   }
-  .card-head {
-    display: flex; align-items: center; justify-content: space-between;
-    margin-bottom: 10px; gap: 8px;
+  details.card > summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px;
+    cursor: pointer;
+    user-select: none;
+    gap: 8px;
   }
-  .card h2 {
-    margin: 0; font-size: 11px; font-weight: 700;
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card > summary:hover { background: rgba(255,255,255,0.03); }
+  .sum-title {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 11px; font-weight: 700;
     color: var(--muted); text-transform: uppercase; letter-spacing: .06em;
+  }
+  .chev {
+    display: inline-block; font-size: 10px; color: var(--muted);
+    transition: transform .15s ease;
+  }
+  details.card[open] > summary .chev { transform: rotate(90deg); }
+  .card-body {
+    padding: 0 12px 12px;
+    border-top: 1px solid rgba(51, 65, 85, 0.55);
+    padding-top: 10px;
   }
   .btn-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
   button {
@@ -1867,131 +1888,139 @@ _HTML_PAGE = r"""<!doctype html>
         </div>
       </div>
     </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h2>Policy Actions (Hold to Run)</h2>
-        <label class="toggle">
-          <input type="checkbox" id="auto-idle" checked onchange="post('/api/auto-idle', {enabled: this.checked})" />
-          Auto Idle
-        </label>
-      </div>
-      <div id="actions" class="btn-row"></div>
-      <div class="btn-row" style="margin-top: 10px;">
-        <button onclick="post('/api/idle', {})"><span class="kbd">I</span>Idle Pose</button>
-        <button class="danger" onclick="post('/api/estop', {})"><span class="kbd">Space</span>E-STOP / Torque Off</button>
-      </div>
-    </div>
   </section>
 
   <aside class="sidebar">
-    <div class="card">
-      <div class="card-head">
-        <h2>Joint Sliders</h2>
+    <details class="card" open>
+      <summary>
+        <span class="sum-title"><span class="chev">&#9654;</span>Policy Actions (Hold)</span>
+        <label class="toggle" onclick="event.stopPropagation()">
+          <input type="checkbox" id="auto-idle" checked onchange="post('/api/auto-idle', {enabled: this.checked})" />
+          Auto Idle
+        </label>
+      </summary>
+      <div class="card-body">
+        <div id="actions" class="btn-row"></div>
+        <div class="btn-row" style="margin-top: 9px;">
+          <button onclick="post('/api/idle', {})"><span class="kbd">I</span>Idle Pose</button>
+          <button class="danger" onclick="post('/api/estop', {})"><span class="kbd">Space</span>E-STOP</button>
+        </div>
+      </div>
+    </details>
+
+    <details class="card" open>
+      <summary>
+        <span class="sum-title"><span class="chev">&#9654;</span>Joint Sliders</span>
         <span class="mono" style="font-size: 11px; color: var(--muted);" id="hz-label">50 Hz</span>
+      </summary>
+      <div class="card-body">
+        <div id="sliders"></div>
       </div>
-      <div id="sliders"></div>
-    </div>
+    </details>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>ST3215-HS Servo Bridge</h2>
-        <button class="sm" onclick="refreshPorts()">&#8635; Ports</button>
-      </div>
-      <div class="field">
-        <label>Serial Device</label>
-        <select id="servo-port"></select>
-      </div>
-      <div class="row-2">
-        <div class="field">
-          <label>Transport</label>
-          <select id="servo-transport">
-            <option value="esp32_s3">esp32_s3 (USB CDC)</option>
-            <option value="usb_ttl">usb_ttl (scservo_sdk)</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>Bus Baud</label>
-          <select id="servo-baud">
-            <option value="1000000" selected>1000000</option>
-            <option value="500000">500000</option>
-            <option value="250000">250000</option>
-            <option value="115200">115200</option>
-          </select>
-        </div>
-      </div>
-      <div class="btn-row">
-        <button class="primary sm" onclick="connectServo()">Connect</button>
-        <button class="sm" onclick="post('/api/servo/disconnect', {})">Disconnect</button>
-        <button class="sm" onclick="post('/api/servo/torque', {enabled: false})">Torque Off</button>
-        <button class="sm" onclick="post('/api/servo/torque', {enabled: true})">Torque On</button>
-      </div>
-      <div class="ch-list mono" id="servo-channels"></div>
-      <div class="err" id="servo-err"></div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h2>IMU Bridge &amp; Attitude</h2>
-        <button class="sm" onclick="refreshPorts()">&#8635; Ports</button>
-      </div>
-      <div class="telemetry-grid" style="margin-bottom: 10px;">
-        <svg viewBox="-50 -50 100 100" width="76" height="76" style="background:#0f172a;border-radius:50%;border:1px solid #334155;">
-          <line x1="-42" y1="0" x2="42" y2="0" stroke="#334155" stroke-width="1"/>
-          <line x1="0" y1="-42" x2="0" y2="42" stroke="#334155" stroke-width="1"/>
-          <line id="g-line" x1="0" y1="0" x2="0" y2="0" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
-          <circle id="g-dot" cx="0" cy="0" r="5" fill="#22c55e"/>
-        </svg>
-        <div class="kv mono">
-          <span class="k">upright</span><span id="imu-up">-</span>
-          <span class="k">g_local</span><span id="imu-g">-</span>
-          <span class="k">w_local</span><span id="imu-w">-</span>
-          <span class="k">rate</span><span id="imu-rate">-</span>
-        </div>
-      </div>
-      <div class="field">
-        <label>IMU Source</label>
-        <select id="imu-source" onchange="syncImuForm()">
-          <option value="h30">H30 USB-Serial (Yesense 0x59 0x53)</option>
-          <option value="udp">UDP (ROS 2 / Wi-Fi forwarder)</option>
-          <option value="mock">Mock (upright dry-run)</option>
-        </select>
-      </div>
-      <div id="imu-h30-fields">
+    <details class="card" open>
+      <summary>
+        <span class="sum-title"><span class="chev">&#9654;</span>ST3215-HS Servo Bridge</span>
+        <button class="sm" onclick="event.preventDefault(); event.stopPropagation(); refreshPorts()">&#8635; Ports</button>
+      </summary>
+      <div class="card-body">
         <div class="field">
           <label>Serial Device</label>
-          <select id="imu-port"></select>
+          <select id="servo-port"></select>
         </div>
         <div class="row-2">
           <div class="field">
-            <label>Baudrate</label>
-            <select id="imu-baud">
-              <option value="460800" selected>460800</option>
-              <option value="921600">921600</option>
-              <option value="230400">230400</option>
-              <option value="115200">115200</option>
+            <label>Transport</label>
+            <select id="servo-transport">
+              <option value="esp32_s3">esp32_s3 (USB CDC)</option>
+              <option value="usb_ttl">usb_ttl (scservo_sdk)</option>
             </select>
           </div>
           <div class="field">
-            <label>Mount RPY (deg)</label>
-            <input type="text" id="imu-rpy" value="0,0,0" />
+            <label>Bus Baud</label>
+            <select id="servo-baud">
+              <option value="1000000" selected>1000000</option>
+              <option value="500000">500000</option>
+              <option value="250000">250000</option>
+              <option value="115200">115200</option>
+            </select>
           </div>
         </div>
-      </div>
-      <div id="imu-udp-fields" style="display:none;">
-        <div class="field">
-          <label>UDP Listen Port</label>
-          <input type="number" id="imu-udp-port" value="9870" min="1" max="65535" />
+        <div class="btn-row">
+          <button class="primary sm" onclick="connectServo()">Connect</button>
+          <button class="sm" onclick="post('/api/servo/disconnect', {})">Disconnect</button>
+          <button class="sm" onclick="post('/api/servo/torque', {enabled: false})">Torque Off</button>
+          <button class="sm" onclick="post('/api/servo/torque', {enabled: true})">Torque On</button>
         </div>
-        <div class="hint mono">python3 runtime/ros2_imu_bridge.py --topic /imu/data --udp-port 9870</div>
+        <div class="ch-list mono" id="servo-channels"></div>
+        <div class="err" id="servo-err"></div>
       </div>
-      <div class="btn-row" style="margin-top: 8px;">
-        <button class="primary sm" onclick="connectImu()">Connect IMU</button>
-        <button class="sm" onclick="post('/api/imu/disconnect', {})">Disconnect</button>
-        <button class="sm" onclick="post('/api/imu/calibrate', {}, 'imu-err')">Calibrate Gyro</button>
+    </details>
+
+    <details class="card" open>
+      <summary>
+        <span class="sum-title"><span class="chev">&#9654;</span>IMU Bridge &amp; Attitude</span>
+        <button class="sm" onclick="event.preventDefault(); event.stopPropagation(); refreshPorts()">&#8635; Ports</button>
+      </summary>
+      <div class="card-body">
+        <div class="telemetry-grid" style="margin-bottom: 10px;">
+          <svg viewBox="-50 -50 100 100" width="76" height="76" style="background:#0f172a;border-radius:50%;border:1px solid #334155;">
+            <line x1="-42" y1="0" x2="42" y2="0" stroke="#334155" stroke-width="1"/>
+            <line x1="0" y1="-42" x2="0" y2="42" stroke="#334155" stroke-width="1"/>
+            <line id="g-line" x1="0" y1="0" x2="0" y2="0" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+            <circle id="g-dot" cx="0" cy="0" r="5" fill="#22c55e"/>
+          </svg>
+          <div class="kv mono">
+            <span class="k">upright</span><span id="imu-up">-</span>
+            <span class="k">g_local</span><span id="imu-g">-</span>
+            <span class="k">w_local</span><span id="imu-w">-</span>
+            <span class="k">rate</span><span id="imu-rate">-</span>
+          </div>
+        </div>
+        <div class="field">
+          <label>IMU Source</label>
+          <select id="imu-source" onchange="syncImuForm()">
+            <option value="h30">H30 USB-Serial (Yesense 0x59 0x53)</option>
+            <option value="udp">UDP (ROS 2 / Wi-Fi forwarder)</option>
+            <option value="mock">Mock (upright dry-run)</option>
+          </select>
+        </div>
+        <div id="imu-h30-fields">
+          <div class="field">
+            <label>Serial Device</label>
+            <select id="imu-port"></select>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label>Baudrate</label>
+              <select id="imu-baud">
+                <option value="460800" selected>460800</option>
+                <option value="921600">921600</option>
+                <option value="230400">230400</option>
+                <option value="115200">115200</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Mount RPY (deg)</label>
+              <input type="text" id="imu-rpy" value="0,0,0" />
+            </div>
+          </div>
+        </div>
+        <div id="imu-udp-fields" style="display:none;">
+          <div class="field">
+            <label>UDP Listen Port</label>
+            <input type="number" id="imu-udp-port" value="9870" min="1" max="65535" />
+          </div>
+          <div class="hint mono">python3 runtime/ros2_imu_bridge.py --topic /imu/data --udp-port 9870</div>
+        </div>
+        <div class="btn-row" style="margin-top: 8px;">
+          <button class="primary sm" onclick="connectImu()">Connect IMU</button>
+          <button class="sm" onclick="post('/api/imu/disconnect', {})">Disconnect</button>
+          <button class="sm" onclick="post('/api/imu/calibrate', {}, 'imu-err')">Calibrate Gyro</button>
+        </div>
+        <div class="err" id="imu-err"></div>
       </div>
-      <div class="err" id="imu-err"></div>
-    </div>
+    </details>
   </aside>
 </main>
 
