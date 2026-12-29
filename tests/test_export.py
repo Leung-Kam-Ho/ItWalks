@@ -706,6 +706,12 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
 
     bundle_dir = tmp_path / "laptop_bundle"
     runner = CliRunner()
+    help_res = runner.invoke(cli_app, ["export", "--help"])
+    assert help_res.exit_code == 0, help_res.output
+    assert "--bundle" in help_res.output
+    assert "--policies-only" in help_res.output
+    assert "--git-init" in help_res.output
+
     res = runner.invoke(
         cli_app,
         [

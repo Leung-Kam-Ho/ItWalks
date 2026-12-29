@@ -505,7 +505,10 @@ def export_cmd(
         help="Optional named action under objects/<object>/actions/<action>/.",
     ),
     out: Path | None = typer.Option(
-        None, "--out", "-o", help="Output directory (default: exports/<object>[/<action>] or exports/<object>_bundle)."
+        None,
+        "--out",
+        "-o",
+        help="Output directory (default: exports/<object>, exports/<object>/<action>, or exports/<object>_bundle with --bundle).",
     ),
     checkpoint: Path | None = typer.Option(None, help="Explicit path to a .pt checkpoint."),
     checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
