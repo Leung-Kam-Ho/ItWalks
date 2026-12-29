@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,17 @@ import mujoco
 import numpy as np
 import torch
 
+from itwalks.bundle_templates import (
+    BUNDLE_APP_SOURCE,
+    BUNDLE_GITIGNORE,
+    H30_IMU_BRIDGE_SOURCE,
+    HARDWARE_SOURCE,
+    POLICY_ENGINE_SOURCE,
+    ROS2_IMU_BRIDGE_SOURCE,
+    SIM_VIEWER_SOURCE,
+    render_bundle_pyproject,
+    render_bundle_readme,
+)
 from itwalks.ppo import (
     default_checkpoint_path,
     load_policy,
@@ -23,6 +35,7 @@ from itwalks.registry import (
     ObsMode,
     format_cli_target,
     get_object_spec,
+    list_object_actions,
     validate_action_name,
     validate_obs_mode,
     validate_phase_clock_hz,
@@ -33,6 +46,7 @@ from itwalks.scene_builder import (
     extract_actuator_labels,
     extract_ctrlrange,
 )
+from itwalks.st3215_bridge import extract_urdf_joint_offsets_deg
 
 _OBS_CLIP = 10.0
 _JOINT_VEL_CLIP = 20.0
@@ -1071,4 +1085,252 @@ def export_policy(
         imu_body=imu_body,
         phase_clock_hz=phase_clock_hz,
         action=spec.action,
+    )
+
+
+@dataclass(frozen=True)
+class BundleExportResult:
+    """Summary of a standalone multi-action deployment bundle export."""
+
+    output_dir: Path
+    object_name: str
+    actions: tuple[str, ...]
+    manifest_path: Path
+    policies_only: bool
+    git_initialized: bool
+    files: tuple[Path, ...]
+
+
+def default_bundle_dir(object_name: str) -> Path:
+    """Return the default standalone deployment bundle directory for an object."""
+    return Path("exports") / f"{object_name}_bundle"
+
+
+def _resolve_idle_pose_for_bundle(
+    spec_idle_pose: tuple[float, ...] | dict[str, float] | None,
+    actuators: list[dict[str, Any]],
+) -> list[float]:
+    if spec_idle_pose is None:
+        return [
+            float(np.clip(0.0, float(a["ctrl_low"]), float(a["ctrl_high"])))
+            for a in actuators
+        ]
+    if isinstance(spec_idle_pose, dict):
+        out: list[float] = []
+        for a in actuators:
+            raw = spec_idle_pose.get(str(a["joint"]), spec_idle_pose.get(str(a["name"]), 0.0))
+            out.append(float(np.clip(float(raw), float(a["ctrl_low"]), float(a["ctrl_high"]))))
+        return out
+    return [
+        float(np.clip(float(val), float(a["ctrl_low"]), float(a["ctrl_high"])))
+        for val, a in zip(spec_idle_pose, actuators, strict=True)
+    ]
+
+
+def _copy_model_assets(spec: Any, model_dir: Path) -> list[Path]:
+    copied: list[Path] = []
+    if spec.model_path is None:
+        return copied
+    src_model = Path(spec.model_path)
+    src_dir = src_model.parent
+    model_dir.mkdir(parents=True, exist_ok=True)
+    if src_model.is_file():
+        dst_model = model_dir / src_model.name
+        shutil.copy2(src_model, dst_model)
+        copied.append(dst_model)
+    obj_yaml = src_dir / "object.yaml"
+    if obj_yaml.is_file():
+        dst_yaml = model_dir / "object.yaml"
+        shutil.copy2(obj_yaml, dst_yaml)
+        copied.append(dst_yaml)
+    meshes_dir = src_dir / "meshes"
+    if meshes_dir.is_dir():
+        dst_meshes = model_dir / "meshes"
+        if dst_meshes.exists():
+            shutil.rmtree(dst_meshes)
+        shutil.copytree(meshes_dir, dst_meshes)
+        copied.extend(sorted(p for p in dst_meshes.rglob("*") if p.is_file()))
+    return copied
+
+
+def export_bundle(
+    object_name: str,
+    output_dir: str | Path | None = None,
+    *,
+    checkpoint_dir: str | Path = "checkpoints",
+    actions: list[str] | None = None,
+    policies_only: bool = False,
+    git_init: bool = False,
+) -> BundleExportResult:
+    """Export a standalone real-robot deployment project with all trained actions and playground UI.
+
+    When ``policies_only=True``, only ``policies/``, ``model/``, and ``manifest.json`` are
+    refreshed so custom edits in ``app.py`` or ``runtime/`` are preserved.
+    When ``git_init=True``, initializes a Git repository with an initial commit if one does
+    not already exist in ``output_dir``.
+    """
+    base_spec = get_object_spec(object_name)
+    out_dir = Path(output_dir) if output_dir is not None else default_bundle_dir(base_spec.name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Discover all actions to export ("default" + named actions under objects/<obj>/actions/).
+    requested_names: list[str | None]
+    if actions is not None:
+        requested_names = [None if a == "default" else validate_action_name(a) for a in actions]
+    else:
+        requested_names = []
+        if default_checkpoint_path(base_spec.name, checkpoint_dir, action=None).is_file():
+            requested_names.append(None)
+        for act_name in list_object_actions(base_spec.name):
+            if default_checkpoint_path(base_spec.name, checkpoint_dir, action=act_name).is_file():
+                requested_names.append(act_name)
+
+    if not requested_names:
+        raise FileNotFoundError(
+            f"No trained checkpoints found for '{base_spec.name}' under {checkpoint_dir}. "
+            f"Train at least one action with `itwalks train {base_spec.name}` first."
+        )
+
+    policies_dir = out_dir / "policies"
+    policies_dir.mkdir(parents=True, exist_ok=True)
+
+    exported_files: list[Path] = []
+    exported_actions_meta: list[dict[str, Any]] = []
+    exported_action_names: list[str] = []
+    first_policy_payload: dict[str, Any] | None = None
+
+    for act in requested_names:
+        label = "default" if act is None else act
+        res = export_policy(
+            object_name=base_spec.name,
+            output_dir=policies_dir / label,
+            checkpoint_dir=checkpoint_dir,
+            action=act,
+        )
+        exported_files.extend(res.files)
+        exported_action_names.append(label)
+        pol_payload = json.loads((policies_dir / label / "policy.json").read_text(encoding="utf-8"))
+        if first_policy_payload is None:
+            first_policy_payload = pol_payload
+        exported_actions_meta.append(
+            {
+                "name": label,
+                "obs_mode": res.obs_mode,
+                "obs_dim": res.obs_dim,
+                "act_dim": res.act_dim,
+                "hidden_dim": res.hidden_dim,
+                "phase_clock_hz": list(res.phase_clock_hz),
+                "fp32_bytes": res.fp32_bytes,
+                "policy_json": f"policies/{label}/policy.json",
+                "policy_h": f"policies/{label}/policy.h",
+                "policy_pt": f"policies/{label}/policy.pt",
+            }
+        )
+
+    assert first_policy_payload is not None
+    actuators_meta = list(first_policy_payload["actuators"])
+    act_cfg_by_joint = {a.joint: a for a in base_spec.actuators}
+    for act_meta in actuators_meta:
+        cfg = act_cfg_by_joint.get(str(act_meta["joint"]))
+        if cfg is not None:
+            act_meta["kp"] = float(cfg.kp)
+            act_meta["kv"] = float(cfg.kv)
+            act_meta["forcerange"] = [float(cfg.forcerange[0]), float(cfg.forcerange[1])]
+
+    idle_pose = _resolve_idle_pose_for_bundle(base_spec.idle_pose, actuators_meta)
+    urdf_offsets_deg: dict[str, float] = {}
+    if base_spec.format == "urdf" and base_spec.model_path is not None and base_spec.model_path.is_file():
+        urdf_offsets_deg = extract_urdf_joint_offsets_deg(base_spec.model_path)
+
+    model_filename = (
+        Path(base_spec.model_path).name if base_spec.model_path is not None else "model.urdf"
+    )
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "object_name": base_spec.name,
+        "display_name": base_spec.display_name,
+        "caption": base_spec.caption,
+        "format": base_spec.format,
+        "model_file": f"model/{model_filename}",
+        "imu_body": base_spec.imu_body,
+        "spawn_z": float(base_spec.spawn_z),
+        "spawn_yaw": float(base_spec.spawn_yaw),
+        "frame_skip": int(base_spec.frame_skip),
+        "friction": list(base_spec.friction) if base_spec.friction is not None else [0.95, 0.02, 0.002],
+        "joint_armature": float(base_spec.joint_armature) if base_spec.joint_armature is not None else 0.0,
+        "joint_damping": float(base_spec.joint_damping) if base_spec.joint_damping is not None else 0.0,
+        "self_collision": bool(base_spec.self_collision),
+        "camera_distance": float(base_spec.camera_distance),
+        "control_dt": float(first_policy_payload["control_dt"]),
+        "control_hz": float(first_policy_payload["control_hz"]),
+        "joints": list(first_policy_payload["joints"]),
+        "actuators": actuators_meta,
+        "idle_pose": idle_pose,
+        "urdf_joint_offsets_deg": urdf_offsets_deg,
+        "actions": exported_actions_meta,
+    }
+    manifest_path = out_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    exported_files.append(manifest_path)
+
+    exported_files.extend(_copy_model_assets(base_spec, out_dir / "model"))
+
+    if not policies_only:
+        runtime_dir = out_dir / "runtime"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        st3215_src = Path(__file__).resolve().parent / "st3215_bridge.py"
+        st3215_dst = runtime_dir / "st3215_bridge.py"
+        shutil.copy2(st3215_src, st3215_dst)
+
+        generated_texts: list[tuple[Path, str]] = [
+            (runtime_dir / "__init__.py", '"""Standalone hardware & policy runtime."""\n'),
+            (runtime_dir / "hardware.py", HARDWARE_SOURCE),
+            (runtime_dir / "policy_engine.py", POLICY_ENGINE_SOURCE),
+            (runtime_dir / "sim_viewer.py", SIM_VIEWER_SOURCE),
+            (runtime_dir / "h30_imu_bridge.py", H30_IMU_BRIDGE_SOURCE),
+            (runtime_dir / "ros2_imu_bridge.py", ROS2_IMU_BRIDGE_SOURCE),
+            (out_dir / "app.py", BUNDLE_APP_SOURCE),
+            (out_dir / "pyproject.toml", render_bundle_pyproject(manifest)),
+            (out_dir / "README.md", render_bundle_readme(manifest)),
+            (out_dir / ".gitignore", BUNDLE_GITIGNORE),
+        ]
+        exported_files.append(st3215_dst)
+        for path, text in generated_texts:
+            path.write_text(text, encoding="utf-8")
+            exported_files.append(path)
+
+    git_initialized = False
+    if git_init and not (out_dir / ".git").exists():
+        subprocess.run(["git", "init"], cwd=out_dir, check=True, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=out_dir, check=True, capture_output=True)
+        commit_env = {
+            "GIT_AUTHOR_NAME": "ItWalks Exporter",
+            "GIT_AUTHOR_EMAIL": "itwalks@local",
+            "GIT_COMMITTER_NAME": "ItWalks Exporter",
+            "GIT_COMMITTER_EMAIL": "itwalks@local",
+        }
+        import os
+
+        env = dict(os.environ)
+        env.setdefault("GIT_AUTHOR_NAME", commit_env["GIT_AUTHOR_NAME"])
+        env.setdefault("GIT_AUTHOR_EMAIL", commit_env["GIT_AUTHOR_EMAIL"])
+        env.setdefault("GIT_COMMITTER_NAME", commit_env["GIT_COMMITTER_NAME"])
+        env.setdefault("GIT_COMMITTER_EMAIL", commit_env["GIT_COMMITTER_EMAIL"])
+        subprocess.run(
+            ["git", "commit", "-m", f"Initial ItWalks deployment bundle for {base_spec.name}"],
+            cwd=out_dir,
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        git_initialized = True
+
+    return BundleExportResult(
+        output_dir=out_dir,
+        object_name=base_spec.name,
+        actions=tuple(exported_action_names),
+        manifest_path=manifest_path,
+        policies_only=policies_only,
+        git_initialized=git_initialized,
+        files=tuple(exported_files),
     )
