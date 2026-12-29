@@ -116,7 +116,7 @@ The browser UI opens at `http://127.0.0.1:8765` with a full-bleed 3D MuJoCo view
 - **Policy Actions** provides hold-to-run buttons with hotkeys `1` through `9`, an **Auto Idle** toggle, **Idle Pose (`I`)**, and **E-STOP (`Space`)** to stop actions and disable servo torque.
 - **Joint Sliders** moves individual joints manually inside `ctrl_low` and `ctrl_high`.
 - **ST3215-HS Servo Bridge** lets you refresh and pick a serial device, choose `esp32_s3` or `usb_ttl` transport and bus baudrate, connect or disconnect, and toggle holding torque.
-- **IMU Bridge & Attitude** displays live `upright`, `gravity_local`, `ang_vel_local`, and packet rate. Switch live between **H30 USB-Serial** (serial device, baudrate, **Mount RPY**, and **Calibrate Gyro**), **UDP**, and **Mock**.
+- **IMU Bridge & Attitude** displays live `upright`, `gravity_local`, `ang_vel_local`, and packet rate. Switch live between **H30 USB-Serial** (serial device, baudrate, **Mount RPY**, and **Zero Level & Gyro**), **UDP**, and **Mock**.
 
 ## CLI options
 
@@ -177,6 +177,7 @@ HARDWARE_SOURCE = '''"""Pluggable IMU and servo hardware interfaces (Mock, UDP/R
 from __future__ import annotations
 
 import json
+import math
 import socket
 import threading
 import time
@@ -185,29 +186,28 @@ from typing import Any, Protocol
 import numpy as np
 
 
+def level_rotation_from_gravity(g_vec: np.ndarray) -> np.ndarray:
+    """Return shortest-arc SO(3) rotation mapping resting ``g_vec`` to ``[0, 0, -1]``."""
+    u = np.asarray(g_vec, dtype=np.float64).reshape(3)
+    norm = float(np.linalg.norm(u))
+    if norm <= 1e-12:
+        return np.eye(3, dtype=np.float64)
+    u = u / norm
+    v = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    axis = np.cross(u, v)
+    s = float(np.linalg.norm(axis))
+    c = float(np.dot(u, v))
+    if s < 1e-9:
+        if c >= 0.0:
+            return np.eye(3, dtype=np.float64)
+        return np.diag([1.0, -1.0, -1.0]).astype(np.float64)
+    kx, ky, kz = axis
+    k_mat = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + k_mat + (k_mat @ k_mat) * ((1.0 - c) / (s * s))
+
+
 class ImuSource(Protocol):
     """Minimal IMU interface matching ItWalks obs_mode='imu'."""
-
-    def calibrate_gyro_bias(self, *, samples: int = 50, timeout: float = 3.0) -> list[float]:
-        """Average incoming raw gyro readings while still and apply static bias."""
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        collected: list[np.ndarray] = []
-        last_frames = -1
-        while len(collected) < samples and time.monotonic() < deadline:
-            with self._lock:
-                if not self._connected:
-                    raise RuntimeError("H30 IMU is not connected.")
-                cur = self._parser.frames_parsed
-                if cur != last_frames and cur > 0:
-                    last_frames = cur
-                    collected.append(self._last_raw_gyro.copy())
-            time.sleep(0.01)
-        if not collected:
-            raise TimeoutError("No H30 IMU frames received during gyro calibration.")
-        bias = np.mean(np.stack(collected, axis=0), axis=0)
-        with self._lock:
-            self._gyro_bias = bias
-        return [round(float(v), 6) for v in bias]
 
     def get_imu_observation(self) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(gravity_local (3,), ang_vel_local (3,))`` in the mounted imu_body frame."""
@@ -227,27 +227,6 @@ class MockImuSource:
     def __init__(self) -> None:
         self._g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         self._w = np.zeros(3, dtype=np.float64)
-
-    def calibrate_gyro_bias(self, *, samples: int = 50, timeout: float = 3.0) -> list[float]:
-        """Average incoming raw gyro readings while still and apply static bias."""
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        collected: list[np.ndarray] = []
-        last_frames = -1
-        while len(collected) < samples and time.monotonic() < deadline:
-            with self._lock:
-                if not self._connected:
-                    raise RuntimeError("H30 IMU is not connected.")
-                cur = self._parser.frames_parsed
-                if cur != last_frames and cur > 0:
-                    last_frames = cur
-                    collected.append(self._last_raw_gyro.copy())
-            time.sleep(0.01)
-        if not collected:
-            raise TimeoutError("No H30 IMU frames received during gyro calibration.")
-        bias = np.mean(np.stack(collected, axis=0), axis=0)
-        with self._lock:
-            self._gyro_bias = bias
-        return [round(float(v), 6) for v in bias]
 
     def get_imu_observation(self) -> tuple[np.ndarray, np.ndarray]:
         return self._g.copy(), self._w.copy()
@@ -281,6 +260,11 @@ class UdpImuSource:
         self._stop = threading.Event()
         self._g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         self._w = np.zeros(3, dtype=np.float64)
+        self._last_raw_g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        self._last_raw_w = np.zeros(3, dtype=np.float64)
+        self._level_rot = np.eye(3, dtype=np.float64)
+        self._gyro_bias = np.zeros(3, dtype=np.float64)
+        self._level_offset_rpy_deg = (0.0, 0.0, 0.0)
         self._frames = 0
         self._hz = 0.0
         self._win_start = time.monotonic()
@@ -320,8 +304,12 @@ class UdpImuSource:
 
             now = time.monotonic()
             with self._lock:
-                self._g = g
-                self._w = w
+                self._last_raw_g = g.copy()
+                self._last_raw_w = w.copy()
+                g_loc = self._level_rot @ g
+                g_loc = g_loc / max(1e-12, float(np.linalg.norm(g_loc)))
+                self._g = g_loc
+                self._w = self._level_rot @ (w - self._gyro_bias)
                 self._frames += 1
                 self._last_rx = time.time()
                 self._win_frames += 1
@@ -332,26 +320,39 @@ class UdpImuSource:
                     self._win_frames = 0
                 self._last_error = None
 
-    def calibrate_gyro_bias(self, *, samples: int = 50, timeout: float = 3.0) -> list[float]:
-        """Average incoming raw gyro readings while still and apply static bias."""
+    def calibrate_level_and_gyro(self, *, samples: int = 50, timeout: float = 3.0) -> dict[str, Any]:
+        """Average resting UDP gravity + gyro and align resting gravity to ``[0, 0, -1]``."""
         deadline = time.monotonic() + max(0.2, float(timeout))
-        collected: list[np.ndarray] = []
+        g_samples: list[np.ndarray] = []
+        w_samples: list[np.ndarray] = []
         last_frames = -1
-        while len(collected) < samples and time.monotonic() < deadline:
+        while len(g_samples) < samples and time.monotonic() < deadline:
             with self._lock:
-                if not self._connected:
-                    raise RuntimeError("H30 IMU is not connected.")
-                cur = self._parser.frames_parsed
+                cur = self._frames
                 if cur != last_frames and cur > 0:
                     last_frames = cur
-                    collected.append(self._last_raw_gyro.copy())
+                    g_samples.append(self._last_raw_g.copy())
+                    w_samples.append(self._last_raw_w.copy())
             time.sleep(0.01)
-        if not collected:
-            raise TimeoutError("No H30 IMU frames received during gyro calibration.")
-        bias = np.mean(np.stack(collected, axis=0), axis=0)
+        if not g_samples:
+            raise TimeoutError("No UDP IMU frames received during calibration.")
+        mean_g = np.mean(np.stack(g_samples, axis=0), axis=0)
+        mean_g = mean_g / max(1e-12, float(np.linalg.norm(mean_g)))
+        level_rot = level_rotation_from_gravity(mean_g)
+        roll_deg = math.degrees(math.atan2(-float(mean_g[1]), -float(mean_g[2])))
+        pitch_deg = math.degrees(math.atan2(float(mean_g[0]), math.hypot(float(mean_g[1]), float(mean_g[2]))))
+        bias = np.mean(np.stack(w_samples, axis=0), axis=0)
         with self._lock:
+            self._level_rot = level_rot
             self._gyro_bias = bias
-        return [round(float(v), 6) for v in bias]
+            self._level_offset_rpy_deg = (round(roll_deg, 2), round(pitch_deg, 2), 0.0)
+            g_loc = self._level_rot @ self._last_raw_g
+            self._g = g_loc / max(1e-12, float(np.linalg.norm(g_loc)))
+            self._w = self._level_rot @ (self._last_raw_w - self._gyro_bias)
+        return {
+            "gyro_bias_rad_s": [round(float(v), 6) for v in bias],
+            "level_offset_rpy_deg": list(self._level_offset_rpy_deg),
+        }
 
     def get_imu_observation(self) -> tuple[np.ndarray, np.ndarray]:
         with self._lock:
@@ -368,6 +369,7 @@ class UdpImuSource:
                 "upright": round(float(-self._g[2]), 4),
                 "gravity_local": [round(float(v), 5) for v in self._g],
                 "ang_vel_local": [round(float(v), 5) for v in self._w],
+                "level_offset_rpy_deg": list(self._level_offset_rpy_deg),
                 "last_rx": self._last_rx,
                 "last_error": self._last_error,
             }
@@ -501,6 +503,97 @@ class LoadedActionPolicy:
         return action, ctrl
 
 
+class ServoDynamicsEstimator:
+    """Sub-stepped 2nd-order PD actuator tracker matching MuJoCo joint dynamics.
+
+    Prevents unphysical single-tick joint teleportation and Nyquist joint-velocity
+    oscillations when running closed-loop policies in hardware / Real IMU Mirror mode
+    without blocking the 50 Hz loop on half-duplex servo position reads.
+    """
+
+    def __init__(
+        self,
+        *,
+        ctrl_low: np.ndarray,
+        ctrl_high: np.ndarray,
+        kp: np.ndarray,
+        kv: np.ndarray,
+        fmin: np.ndarray,
+        fmax: np.ndarray,
+        inertia: np.ndarray,
+        damping: float = 0.04,
+        substeps: int = 5,
+        max_vel_rad_s: float = 11.1,
+    ) -> None:
+        self.ctrl_low = np.asarray(ctrl_low, dtype=np.float64)
+        self.ctrl_high = np.asarray(ctrl_high, dtype=np.float64)
+        self.kp = np.asarray(kp, dtype=np.float64)
+        self.kv = np.asarray(kv, dtype=np.float64)
+        self.fmin = np.asarray(fmin, dtype=np.float64)
+        self.fmax = np.asarray(fmax, dtype=np.float64)
+        self.inertia = np.maximum(np.asarray(inertia, dtype=np.float64), 1e-4)
+        self.damping = max(0.0, float(damping))
+        self.substeps = max(1, int(substeps))
+        self.max_vel_rad_s = max(0.1, float(max_vel_rad_s))
+
+    @classmethod
+    def from_manifest(
+        cls,
+        manifest: dict[str, Any],
+        *,
+        inertia_override: np.ndarray | None = None,
+    ) -> ServoDynamicsEstimator:
+        acts = list(manifest.get("actuators", []))
+        n = len(acts)
+        ctrl_low = np.asarray([float(a["ctrl_low"]) for a in acts], dtype=np.float64)
+        ctrl_high = np.asarray([float(a["ctrl_high"]) for a in acts], dtype=np.float64)
+        kp = np.asarray([float(a.get("kp", 10.0)) for a in acts], dtype=np.float64)
+        kv = np.asarray([float(a.get("kv", 0.2)) for a in acts], dtype=np.float64)
+        fmin = np.asarray([float(a.get("forcerange", [-5.0, 5.0])[0]) for a in acts], dtype=np.float64)
+        fmax = np.asarray([float(a.get("forcerange", [-5.0, 5.0])[1]) for a in acts], dtype=np.float64)
+        armature = float(manifest.get("joint_armature", 0.0))
+        damping = float(manifest.get("joint_damping", 0.04))
+        substeps = max(1, int(manifest.get("frame_skip", 5)))
+        raw_inertia = inertia_override if inertia_override is not None else manifest.get("joint_inertia_diag")
+        if raw_inertia is not None and len(raw_inertia) == n:
+            inertia = np.asarray(raw_inertia, dtype=np.float64)
+        else:
+            inertia = np.full(n, max(armature * 4.0, 0.005), dtype=np.float64)
+        return cls(
+            ctrl_low=ctrl_low,
+            ctrl_high=ctrl_high,
+            kp=kp,
+            kv=kv,
+            fmin=fmin,
+            fmax=fmax,
+            inertia=inertia,
+            damping=damping,
+            substeps=substeps,
+        )
+
+    def step(
+        self,
+        joint_pos: np.ndarray,
+        joint_vel: np.ndarray,
+        targets: np.ndarray,
+        dt: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        pos = np.asarray(joint_pos, dtype=np.float64).copy()
+        vel = np.asarray(joint_vel, dtype=np.float64).copy()
+        tgt = np.clip(np.asarray(targets, dtype=np.float64), self.ctrl_low, self.ctrl_high)
+        h = max(float(dt), 1e-4) / float(self.substeps)
+        for _ in range(self.substeps):
+            tau = np.clip(self.kp * (tgt - pos) - self.kv * vel, self.fmin, self.fmax)
+            acc = (tau - self.damping * vel) / self.inertia
+            vel = np.clip(vel + acc * h, -self.max_vel_rad_s, self.max_vel_rad_s)
+            pos = pos + vel * h
+            low_hit = pos < self.ctrl_low
+            high_hit = pos > self.ctrl_high
+            pos = np.clip(pos, self.ctrl_low, self.ctrl_high)
+            vel = np.where((low_hit & (vel < 0.0)) | (high_hit & (vel > 0.0)), 0.0, vel)
+        return pos, vel
+
+
 class BundlePolicyEngine:
     """Multi-action controller with smooth auto-idle pose return and E-stop."""
 
@@ -526,7 +619,7 @@ class BundlePolicyEngine:
             self.policies[name] = LoadedActionPolicy.from_json(name, policy_json)
 
         self.targets: np.ndarray = self.idle_pose.copy()
-        self.prev_action: np.ndarray = np.zeros(self.num_joints, dtype=np.float64)
+        self.prev_action: np.ndarray = self.targets_to_normalized(self.targets)
         self.active_action: str | None = None
         self.phase_time: float = 0.0
         self.auto_idle: bool = True
@@ -536,10 +629,21 @@ class BundlePolicyEngine:
         self.idle_min_upright: float = 0.70
         self.estopped: bool = False
 
-    def set_active_action(self, name: str | None) -> None:
+    def targets_to_normalized(self, targets: np.ndarray) -> np.ndarray:
+        span = np.maximum(self.ctrl_high - self.ctrl_low, 1e-6)
+        return np.clip(2.0 * (np.asarray(targets, dtype=np.float64) - self.ctrl_low) / span - 1.0, -1.0, 1.0)
+
+    def set_active_action(
+        self, name: str | None, *, hold_pos: np.ndarray | None = None
+    ) -> None:
         if name is None:
             if self.active_action is not None:
                 self.active_action = None
+                if hold_pos is not None:
+                    self.targets = np.clip(
+                        np.asarray(hold_pos, dtype=np.float64), self.ctrl_low, self.ctrl_high
+                    )
+                    self.prev_action = self.targets_to_normalized(self.targets)
                 if self.auto_idle:
                     self.idle_delay_remaining = 0.20
                     self.idle_returning = True
@@ -552,7 +656,7 @@ class BundlePolicyEngine:
         if self.active_action != name:
             self.active_action = name
             self.phase_time = 0.0
-            self.prev_action = np.zeros(self.num_joints, dtype=np.float64)
+            self.prev_action = self.targets_to_normalized(self.targets)
 
     def go_to_idle(self) -> None:
         self.estopped = False
@@ -772,6 +876,26 @@ class YesenseFrameParser:
         return fields
 
 
+def _level_rotation_from_gravity(g_vec: np.ndarray) -> np.ndarray:
+    """Return shortest-arc SO(3) rotation mapping resting ``g_vec`` to ``[0, 0, -1]``."""
+    u = np.asarray(g_vec, dtype=np.float64).reshape(3)
+    norm = float(np.linalg.norm(u))
+    if norm <= 1e-12:
+        return np.eye(3, dtype=np.float64)
+    u = u / norm
+    v = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    axis = np.cross(u, v)
+    s = float(np.linalg.norm(axis))
+    c = float(np.dot(u, v))
+    if s < 1e-9:
+        if c >= 0.0:
+            return np.eye(3, dtype=np.float64)
+        return np.diag([1.0, -1.0, -1.0]).astype(np.float64)
+    kx, ky, kz = axis
+    k_mat = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + k_mat + (k_mat @ k_mat) * ((1.0 - c) / (s * s))
+
+
 class H30ImuBridge:
     """Thread-safe Yesense H30 serial reader implementing ``ImuSource``."""
 
@@ -783,6 +907,8 @@ class H30ImuBridge:
     ) -> None:
         self._mount_rpy_deg = tuple(float(v) for v in mount_rpy_deg)
         self._mount_rot = _rpy_deg_to_matrix(self._mount_rpy_deg)
+        self._level_rot = np.eye(3, dtype=np.float64)
+        self._level_offset_rpy_deg = (0.0, 0.0, 0.0)
         self._serial_factory = serial_factory
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -794,6 +920,7 @@ class H30ImuBridge:
         self._baudrate = DEFAULT_H30_BAUDRATE
         self._gyro_bias = np.zeros(3, dtype=np.float64)
         self._last_raw_gyro = np.zeros(3, dtype=np.float64)
+        self._last_mounted_g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         self._g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         self._w = np.zeros(3, dtype=np.float64)
         self._latest: H30ImuReading | None = None
@@ -868,13 +995,16 @@ class H30ImuBridge:
                 g_sensor = (-a / nrm) if nrm > 1e-6 else g_world
             else:
                 g_sensor = g_world
-            g_loc = self._mount_rot @ g_sensor
-            g_loc = g_loc / max(1e-12, float(np.linalg.norm(g_loc)))
+            g_mounted = self._mount_rot @ g_sensor
+            g_mounted = g_mounted / max(1e-12, float(np.linalg.norm(g_mounted)))
             w_raw = np.asarray(f.get("gyro_rad", (0.0, 0.0, 0.0)), dtype=np.float64)
             now = time.monotonic()
             with self._lock:
+                self._last_mounted_g = g_mounted.copy()
                 self._last_raw_gyro = w_raw.copy()
-                w_loc = self._mount_rot @ (w_raw - self._gyro_bias)
+                g_loc = self._level_rot @ g_mounted
+                g_loc = g_loc / max(1e-12, float(np.linalg.norm(g_loc)))
+                w_loc = self._level_rot @ (self._mount_rot @ (w_raw - self._gyro_bias))
                 self._g = g_loc
                 self._w = w_loc
                 self._win_frames += len(frames)
@@ -894,6 +1024,46 @@ class H30ImuBridge:
                     accel_m_s2=f.get("accel"),
                     temp_c=f.get("temp_c"),
                 )
+
+    def calibrate_level_and_gyro(self, *, samples: int = 50, timeout: float = 3.0) -> dict[str, Any]:
+        """Average resting gravity + gyro while upright & still, and remove static mount tilt.
+
+        Computes the shortest-arc SO(3) rotation aligning the measured resting gravity to
+        ``[0, 0, -1]`` while preserving yaw and true dynamic/tip-over tilt.
+        """
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        g_samples: list[np.ndarray] = []
+        w_samples: list[np.ndarray] = []
+        last_frames = -1
+        while len(g_samples) < samples and time.monotonic() < deadline:
+            with self._lock:
+                if not self._connected:
+                    raise RuntimeError("H30 IMU is not connected.")
+                cur = self._parser.frames_parsed
+                if cur != last_frames and cur > 0:
+                    last_frames = cur
+                    g_samples.append(self._last_mounted_g.copy())
+                    w_samples.append(self._last_raw_gyro.copy())
+            time.sleep(0.01)
+        if not g_samples:
+            raise TimeoutError("No H30 IMU frames received during calibration.")
+        mean_g = np.mean(np.stack(g_samples, axis=0), axis=0)
+        mean_g = mean_g / max(1e-12, float(np.linalg.norm(mean_g)))
+        level_rot = _level_rotation_from_gravity(mean_g)
+        roll_deg = math.degrees(math.atan2(-float(mean_g[1]), -float(mean_g[2])))
+        pitch_deg = math.degrees(math.atan2(float(mean_g[0]), math.hypot(float(mean_g[1]), float(mean_g[2]))))
+        bias = np.mean(np.stack(w_samples, axis=0), axis=0)
+        with self._lock:
+            self._level_rot = level_rot
+            self._gyro_bias = bias
+            self._level_offset_rpy_deg = (round(roll_deg, 2), round(pitch_deg, 2), 0.0)
+            g_loc = self._level_rot @ self._last_mounted_g
+            self._g = g_loc / max(1e-12, float(np.linalg.norm(g_loc)))
+            self._w = self._level_rot @ (self._mount_rot @ (self._last_raw_gyro - self._gyro_bias))
+        return {
+            "gyro_bias_rad_s": [round(float(v), 6) for v in bias],
+            "level_offset_rpy_deg": list(self._level_offset_rpy_deg),
+        }
 
     def calibrate_gyro_bias(self, *, samples: int = 50, timeout: float = 3.0) -> list[float]:
         """Average incoming raw gyro readings while still and apply static bias."""
@@ -928,6 +1098,7 @@ class H30ImuBridge:
                 "port": self._port,
                 "baudrate": self._baudrate,
                 "mount_rpy_deg": list(self._mount_rpy_deg),
+                "level_offset_rpy_deg": list(self._level_offset_rpy_deg),
                 "hz": round(self._hz, 1),
                 "frames": self._parser.frames_parsed,
                 "checksum_errors": self._parser.checksum_errors,
@@ -1368,6 +1539,12 @@ class BundleSimViewer:
         self.data.qpos[2] = float(self.manifest.get("spawn_z", 0.05))
         mujoco.mj_forward(self.model, self.data)
 
+    def joint_inertia_diag(self) -> np.ndarray:
+        """Return effective joint inertia diagonal at the current pose."""
+        full_m = np.zeros((self.model.nv, self.model.nv), dtype=np.float64)
+        mujoco.mj_fullM(self.model, self.data, full_m)
+        return np.array([max(float(full_m[d, d]), 1e-4) for d in self.joint_qvel_adrs], dtype=np.float64)
+
     def render_jpeg(self, quality: int = 80) -> bytes:
         renderer = self._ensure_renderer()
         com = self.data.subtree_com[self.root_body_id]
@@ -1416,7 +1593,7 @@ from pydantic import BaseModel
 
 from runtime.h30_imu_bridge import DEFAULT_H30_BAUDRATE, H30ImuBridge
 from runtime.hardware import ImuSource, MockImuSource, UdpImuSource
-from runtime.policy_engine import BundlePolicyEngine
+from runtime.policy_engine import BundlePolicyEngine, ServoDynamicsEstimator
 from runtime.sim_viewer import BundleSimViewer, FrameHub
 from runtime.st3215_bridge import (
     DEFAULT_BAUDRATE,
@@ -1524,6 +1701,15 @@ class DeploymentRuntime:
             self._joint_pos, self._joint_vel, self._sim_g, self._sim_w, self._upright, self._distance_x = (
                 self.sim.read_sim_sensors()
             )
+            inertia_override = (
+                None if self.engine.manifest.get("joint_inertia_diag") else self.sim.joint_inertia_diag()
+            )
+        else:
+            inertia_override = None
+        self._servo_estimator = ServoDynamicsEstimator.from_manifest(
+            self.engine.manifest,
+            inertia_override=inertia_override,
+        )
 
     def set_mode(self, mode: str) -> dict[str, Any]:
         clean = mode.strip().lower()
@@ -1533,6 +1719,8 @@ class DeploymentRuntime:
             raise RuntimeError("MuJoCo simulation is disabled (--no-sim).")
         with self._lock:
             self.mode = clean
+            if clean == "hardware":
+                self._joint_vel = np.zeros(self.engine.num_joints, dtype=np.float64)
         return self.get_state()
 
     def request_reset(self) -> dict[str, Any]:
@@ -1578,7 +1766,6 @@ class DeploymentRuntime:
             g_obs = self._sim_g if use_sim else real_g
             w_obs = self._sim_w if use_sim else real_w
 
-            prev_pos = self._joint_pos.copy()
             targets = self.engine.step(
                 joint_pos=self._joint_pos,
                 joint_vel=self._joint_vel,
@@ -1592,11 +1779,15 @@ class DeploymentRuntime:
                     self.sim.step_physics(targets)
                 )
             else:
-                self._joint_vel = (targets - prev_pos) / max(dt, 1e-4)
-                self._joint_pos = targets.copy()
+                self._joint_pos, self._joint_vel = self._servo_estimator.step(
+                    self._joint_pos,
+                    self._joint_vel,
+                    targets,
+                    dt=dt,
+                )
                 self._upright = float(-real_g[2])
                 if self.sim is not None:
-                    self.sim.mirror_kinematics(targets, real_g)
+                    self.sim.mirror_kinematics(self._joint_pos, real_g)
 
             self._tick_count += 1
             estopped = self.engine.estopped
@@ -1664,11 +1855,13 @@ class DeploymentRuntime:
     def calibrate_imu_gyro(self) -> dict[str, Any]:
         with self._imu_lock:
             imu = self.imu
-        if not isinstance(imu, H30ImuBridge):
-            raise RuntimeError("Gyro bias calibration is only supported when H30 USB-Serial IMU is connected.")
-        bias = imu.calibrate_gyro_bias(samples=50, timeout=3.0)
+        cal_fn = getattr(imu, "calibrate_level_and_gyro", None)
+        if not callable(cal_fn):
+            raise RuntimeError("Level & gyro calibration requires an H30 USB-Serial or UDP IMU connection.")
+        cal = cal_fn(samples=50, timeout=3.0)
         state = self.get_state()
-        state["calibrated_gyro_bias_rad_s"] = bias
+        state["calibrated_gyro_bias_rad_s"] = cal["gyro_bias_rad_s"]
+        state["calibrated_level_offset_rpy_deg"] = cal["level_offset_rpy_deg"]
         return state
 
     def get_state(self) -> dict[str, Any]:
@@ -2062,8 +2255,9 @@ _HTML_PAGE = r"""<!doctype html>
         <div class="btn-row" style="margin-top: 8px;">
           <button class="primary sm" onclick="connectImu()">Connect IMU</button>
           <button class="sm" onclick="post('/api/imu/disconnect', {})">Disconnect</button>
-          <button class="sm" onclick="post('/api/imu/calibrate', {}, 'imu-err')">Calibrate Gyro</button>
+          <button class="sm" onclick="post('/api/imu/calibrate', {}, 'imu-err')">Zero Level &amp; Gyro</button>
         </div>
+        <div class="hint mono" id="imu-cal-info"></div>
         <div class="err" id="imu-err"></div>
       </div>
     </details>
@@ -2187,6 +2381,7 @@ async function poll() {
       b.onpointerdown = () => post('/api/action', { name });
       b.onpointerup = () => post('/api/action', { name: null });
       b.onpointerleave = () => { if (b.classList.contains('active')) post('/api/action', { name: null }); };
+      b.onpointercancel = () => { if (b.classList.contains('active')) post('/api/action', { name: null }); };
       actDiv.appendChild(b);
     });
     const slDiv = document.getElementById('sliders');
@@ -2234,6 +2429,12 @@ async function poll() {
   document.getElementById('imu-g').textContent = g.map((x) => Number(x).toFixed(2)).join(', ');
   document.getElementById('imu-w').textContent = w.map((x) => Number(x).toFixed(2)).join(', ');
   document.getElementById('imu-rate').textContent = `${Number(imu.hz || 0).toFixed(1)} Hz (${imu.frames ?? 0})`;
+  const lvl = imu.level_offset_rpy_deg || [0, 0, 0];
+  const calEl = document.getElementById('imu-cal-info');
+  if (calEl) {
+    const hasLvl = Math.abs(lvl[0]) > 0.01 || Math.abs(lvl[1]) > 0.01;
+    calEl.textContent = hasLvl ? `Level offset: roll ${lvl[0] >= 0 ? '+' : ''}${Number(lvl[0]).toFixed(1)}°, pitch ${lvl[1] >= 0 ? '+' : ''}${Number(lvl[1]).toFixed(1)}°` : '';
+  }
   const gx = Math.max(-1, Math.min(1, g[0])) * 36;
   const gy = Math.max(-1, Math.min(1, g[1])) * 36;
   document.getElementById('g-line').setAttribute('x2', gx.toFixed(1));
@@ -2352,7 +2553,8 @@ def create_app(runtime: DeploymentRuntime) -> FastAPI:
     def set_action(req: ActionRequest) -> dict[str, Any]:
         try:
             with runtime._lock:
-                runtime.engine.set_active_action(req.name)
+                hold = runtime._joint_pos if req.name is None else None
+                runtime.engine.set_active_action(req.name, hold_pos=hold)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return runtime.get_state()
@@ -2436,6 +2638,8 @@ def create_app(runtime: DeploymentRuntime) -> FastAPI:
     def servo_torque(req: ServoTorqueRequest) -> dict[str, Any]:
         try:
             runtime.servo.set_torque(req.enabled)
+            if req.enabled:
+                runtime.servo.configure(live_sync=True)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return runtime.get_state()

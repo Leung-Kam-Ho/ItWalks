@@ -378,18 +378,63 @@ def evaluate_joint_feasibility(
     )
 
 
-def _load_plot_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = (
+def _load_plot_font(
+    size: int,
+    *,
+    bold: bool = False,
+    italic: bool = False,
+    serif: bool = True,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    if serif:
+        if bold and italic:
+            candidates = [
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia Bold Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf",
+            ]
+        elif bold:
+            candidates = [
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+            ]
+        elif italic:
+            candidates = [
+                "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia Italic.ttf",
+                "/System/Library/Fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+            ]
+        else:
+            candidates = [
+                "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            ]
+    else:
+        candidates = (
+            [
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            ]
+            if bold
+            else [
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ]
+        )
+    # Universal sans fallbacks in case serif fonts are absent on minimal Linux containers.
+    candidates.extend(
         [
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
             "/System/Library/Fonts/Helvetica.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        ]
-        if bold
-        else [
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+            if bold
+            else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
     )
     for path in candidates:
@@ -407,9 +452,9 @@ def _draw_dashed_line(
     p1: tuple[float, float],
     *,
     fill: tuple[int, int, int, int],
-    width: int = 1,
-    dash: int = 6,
-    gap: int = 4,
+    width: int = 2,
+    dash: int = 10,
+    gap: int = 6,
 ) -> None:
     x0, y0 = p0
     x1, y1 = p1
@@ -428,6 +473,43 @@ def _draw_dashed_line(
         pos += dash + gap
 
 
+def _draw_dashdot_line(
+    draw: ImageDraw.ImageDraw,
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    *,
+    fill: tuple[int, int, int, int],
+    width: int = 2,
+    dash: int = 12,
+    dot: int = 3,
+    gap: int = 5,
+) -> None:
+    x0, y0 = p0
+    x1, y1 = p1
+    dist = math.hypot(x1 - x0, y1 - y0)
+    if dist <= 1e-6:
+        return
+    ux, uy = (x1 - x0) / dist, (y1 - y0) / dist
+    pos = 0.0
+    while pos < dist:
+        end = min(pos + dash, dist)
+        draw.line(
+            [(x0 + ux * pos, y0 + uy * pos), (x0 + ux * end, y0 + uy * end)],
+            fill=fill,
+            width=width,
+        )
+        pos += dash + gap
+        if pos >= dist:
+            break
+        end_dot = min(pos + dot, dist)
+        draw.line(
+            [(x0 + ux * pos, y0 + uy * pos), (x0 + ux * end_dot, y0 + uy * end_dot)],
+            fill=fill,
+            width=width,
+        )
+        pos += dot + gap
+
+
 def _nice_upper_bound(value: float) -> float:
     """Round a positive axis upper bound to a clean engineering tick ceiling."""
     if not math.isfinite(value) or value <= 1e-6:
@@ -441,12 +523,67 @@ def _nice_upper_bound(value: float) -> float:
     return 10.0 * base
 
 
+def _nice_ticks(upper: float, *, target_intervals: int = 4) -> tuple[float, list[float]]:
+    """Choose a clean human-readable tick step and upper bound with 4-6 intervals."""
+    if not math.isfinite(upper) or upper <= 1e-6:
+        return 1.0, [0.0, 0.25, 0.5, 0.75, 1.0]
+    raw_step = upper / max(2, target_intervals)
+    exp = math.floor(math.log10(raw_step))
+    base = 10.0**exp
+    step = base
+    for mult in (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0):
+        cand = mult * base
+        if cand >= raw_step - 1e-12:
+            step = cand
+            break
+    n_steps = max(2, math.ceil((upper - 1e-9) / step))
+    if n_steps > 6:
+        step *= 2.0
+        n_steps = max(2, math.ceil((upper - 1e-9) / step))
+    ceil_val = round(n_steps * step, 9)
+    ticks = [round(i * step, 9) for i in range(n_steps + 1)]
+    return ceil_val, ticks
+
+
+def _format_tick(val: float, step: float, *, signed: bool = False) -> str:
+    if abs(val) < 1e-9:
+        val = 0.0
+    if step >= 1.0 - 1e-9 and abs(step - round(step)) < 1e-6:
+        return f"{val:+.0f}" if (signed and val != 0.0) else f"{val:.0f}"
+    if step >= 0.1 - 1e-9 and abs(step * 10.0 - round(step * 10.0)) < 1e-5:
+        return f"{val:+.1f}" if (signed and val != 0.0) else f"{val:.1f}"
+    return f"{val:+.2f}" if (signed and val != 0.0) else f"{val:.2f}"
+
+
+def _draw_rotated_label(
+    canvas: Image.Image,
+    text: str,
+    *,
+    center_x: int,
+    center_y: int,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    fill: tuple[int, int, int, int],
+) -> None:
+    """Render an anti-aliased 90-degree CCW vertical Y-axis label onto ``canvas``."""
+    dummy = ImageDraw.Draw(canvas)
+    bbox = dummy.textbbox((0, 0), text, font=font)
+    tw = max(1, int(bbox[2] - bbox[0]) + 8)
+    th = max(1, int(bbox[3] - bbox[1]) + 8)
+    txt_img = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+    txt_draw = ImageDraw.Draw(txt_img)
+    txt_draw.text((4 - bbox[0], 4 - bbox[1]), text, font=font, fill=fill)
+    rot = txt_img.rotate(90, expand=True)
+    px = round(center_x - rot.width / 2)
+    py = round(center_y - rot.height / 2)
+    canvas.paste(rot, (px, py), rot)
+
+
 def _status_rgba(status: FeasibilityStatus | None) -> tuple[int, int, int, int]:
     if status == "OVERLOAD":
-        return (239, 68, 68, 255)
+        return (185, 28, 28, 255)
     if status == "THERMAL WARN":
-        return (245, 158, 11, 255)
-    return (34, 197, 94, 255)
+        return (180, 83, 9, 255)
+    return (4, 120, 87, 255)
 
 
 def _map_env_point(
@@ -497,93 +634,151 @@ def render_torque_envelope_plot(
     waveform_torques: dict[str, np.ndarray],
     waveform_saturated: dict[str, np.ndarray],
 ) -> Path:
-    """Render a self-contained Pillow PNG of per-joint torque-speed envelopes and waveforms."""
+    """Render a publication-style (IEEE/ICRA) PNG of per-joint torque-speed envelopes and waveforms."""
     out = Path(plot_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    bg_color = (15, 23, 42, 255)
-    card_color = (26, 36, 56, 255)
-    plot_bg = (19, 28, 46, 255)
-    grid_color = (51, 65, 85, 255)
-    axis_color = (100, 116, 139, 255)
-    text_primary = (241, 245, 249, 255)
-    text_muted = (148, 163, 184, 255)
-    blue_point = (56, 189, 248, 220)
-    blue_line = (56, 189, 248, 110)
-    red_point = (239, 68, 68, 245)
-    green_line = (34, 197, 94, 235)
-    green_fill = (34, 197, 94, 38)
-    amber_line = (245, 158, 11, 220)
-    amber_fill = (245, 158, 11, 24)
-    purple_line = (167, 139, 250, 200)
+    # Academic paper palette (white canvas, Okabe-Ito colorblind-safe accents)
+    bg_color = (255, 255, 255, 255)
+    plot_bg = (255, 255, 255, 255)
+    grid_color = (226, 232, 240, 255)
+    zero_axis_color = (148, 163, 184, 255)
+    spine_color = (30, 41, 59, 255)
+    rule_color = (203, 213, 225, 255)
+    text_primary = (15, 23, 42, 255)
+    text_secondary = (71, 85, 105, 255)
+    stat_box_bg = (255, 255, 255, 238)
+    stat_box_border = (203, 213, 225, 255)
 
-    width = 1240
-    header_h = 84
-    footer_h = 20
-    margin_x = 24
-    row_gap = 18
+    # Colorblind-safe Okabe-Ito data colors
+    blue_point = (0, 114, 178, 170)
+    blue_line = (0, 114, 178, 65)
+    blue_wf = (0, 114, 178, 240)
+    red_point = (204, 51, 17, 245)
+    green_line = (0, 158, 115, 245)
+    green_fill = (0, 158, 115, 24)
+    amber_line = (213, 94, 0, 230)
+    amber_fill = (213, 94, 0, 18)
+    purple_line = (109, 40, 217, 200)
+
+    # Render at 2x supersampled resolution and downsample with LANCZOS for crisp anti-aliasing.
+    aa = 2
+    out_width = 1360
+    width = out_width * aa
+    margin_x = 40 * aa
+    header_h = 112 * aa
+    footer_h = 22 * aa
+    row_gap = 26 * aa
     n_joints = len(joint_telemetry)
-    row_h = 270 if n_joints <= 6 else 235
+    row_h = (275 if n_joints <= 6 else 240) * aa
 
-    title_font = _load_plot_font(22, bold=True)
-    sub_font = _load_plot_font(13, bold=False)
-    panel_title_font = _load_plot_font(14, bold=True)
-    label_font = _load_plot_font(11, bold=False)
-    badge_font = _load_plot_font(12, bold=True)
+    title_font = _load_plot_font(20 * aa, bold=True, serif=True)
+    sub_font = _load_plot_font(12 * aa, italic=False, serif=True)
+    legend_font = _load_plot_font(11 * aa, serif=True)
+    panel_title_font = _load_plot_font(13 * aa, bold=True, serif=True)
+    axis_title_font = _load_plot_font(12 * aa, serif=True)
+    tick_font = _load_plot_font(11 * aa, serif=True)
+    stat_font = _load_plot_font(11 * aa, serif=True)
+    stat_bold_font = _load_plot_font(11 * aa, bold=True, serif=True)
 
     if n_joints == 0:
-        img = Image.new("RGBA", (800, 180), bg_color)
-        draw = ImageDraw.Draw(img)
+        img = Image.new("RGB", (800, 180), bg_color[:3])
+        draw = ImageDraw.Draw(img, "RGBA")
         draw.text(
-            (24, 24),
-            f"ItWalks Servo Audit — {display_name} ({object_name})",
-            font=title_font,
+            (28, 28),
+            f"Servo Torque–Speed Audit: {display_name} ({object_name})",
+            font=_load_plot_font(18, bold=True, serif=True),
             fill=text_primary,
         )
         draw.text(
-            (24, 80),
+            (28, 84),
             "No actuated internal hinge/slide joints available to plot.",
-            font=sub_font,
-            fill=text_muted,
+            font=_load_plot_font(13, serif=True),
+            fill=text_secondary,
         )
-        img.convert("RGB").save(out, format="PNG")
+        img.save(out, format="PNG", dpi=(300, 300))
         return out
 
     height = header_h + n_joints * row_h + max(0, n_joints - 1) * row_gap + footer_h
-    # Draw onto an RGB canvas with mode="RGBA" so Pillow alpha-blends translucent fills
-    # (envelope polygons, thermal bands, status badges) instead of overwriting alpha pixels.
     img = Image.new("RGB", (width, height), bg_color[:3])
     draw = ImageDraw.Draw(img, "RGBA")
 
-    # Top banner
+    # Academic figure header
     draw.text(
-        (margin_x, 18),
-        f"ItWalks Servo Audit — {display_name} ({object_name})",
+        (margin_x, 18 * aa),
+        f"Servo Torque–Speed Feasibility Audit: {display_name} ({object_name})",
         font=title_font,
         fill=text_primary,
     )
     if servo is not None:
-        spec_parts = [f"Servo: {servo.label}"]
+        spec_parts = [f"Actuator: {servo.label}"]
         if servo.stall_torque is not None:
             spec_parts.append(f"Stall {servo.stall_torque:.2f} N·m")
         if servo.no_load_rpm is not None and servo.no_load_rad_s is not None:
-            spec_parts.append(f"No-Load {servo.no_load_rpm:.0f} RPM ({servo.no_load_rad_s:.2f} rad/s)")
+            spec_parts.append(f"No-load {servo.no_load_rpm:.0f} RPM ({servo.no_load_rad_s:.2f} rad/s)")
         if servo.continuous_torque is not None:
             spec_parts.append(
-                f"Cont {100.0 * servo.continuous_ratio:.0f}% = {servo.continuous_torque:.2f} N·m"
+                f"Cont. ({100.0 * servo.continuous_ratio:.0f}%): {servo.continuous_torque:.2f} N·m"
             )
-        ref_str = " | ".join(spec_parts)
+        ref_str = "  |  ".join(spec_parts)
     else:
-        ref_str = "Reference: model actuator forcerange bounds (pass --servo or --stall-torque for servo envelope)"
+        ref_str = "Reference: model actuator forcerange bounds"
 
     draw.text(
-        (margin_x, 50),
-        f"Policy: {policy_mode} | Seeds: {num_seeds} | Max steps: {max_steps}   •   {ref_str}",
+        (margin_x, 48 * aa),
+        f"Policy: {policy_mode}  |  Seeds: {num_seeds}  |  Steps/seed: {max_steps}    —    {ref_str}",
         font=sub_font,
-        fill=text_muted,
+        fill=text_secondary,
     )
 
-    col_gap = 18
+    # Shared figure legend row
+    leg_y = 76 * aa
+    leg_x = margin_x
+    swatch_w = 24 * aa
+    item_gap = 20 * aa
+
+    def _draw_legend_item(kind: str, label: str) -> None:
+        nonlocal leg_x
+        mid_y = leg_y + 7 * aa
+        if kind == "points":
+            draw.line([(leg_x, mid_y), (leg_x + swatch_w, mid_y)], fill=blue_line, width=2 * aa)
+            cx = leg_x + swatch_w // 2
+            draw.ellipse([cx - 3 * aa, mid_y - 3 * aa, cx + 3 * aa, mid_y + 3 * aa], fill=blue_point)
+        elif kind == "envelope":
+            draw.polygon(
+                [(leg_x, mid_y + 5 * aa), (leg_x + swatch_w, mid_y + 5 * aa), (leg_x, mid_y - 5 * aa)],
+                fill=green_fill,
+            )
+            draw.line([(leg_x, mid_y - 5 * aa), (leg_x + swatch_w, mid_y + 5 * aa)], fill=green_line, width=2 * aa)
+        elif kind == "cont":
+            draw.rectangle([leg_x, mid_y - 3 * aa, leg_x + swatch_w, mid_y + 4 * aa], fill=amber_fill)
+            _draw_dashed_line(
+                draw, (leg_x, mid_y), (leg_x + swatch_w, mid_y), fill=amber_line, width=2 * aa, dash=6 * aa, gap=4 * aa
+            )
+        elif kind == "forcerange":
+            _draw_dashdot_line(
+                draw, (leg_x, mid_y), (leg_x + swatch_w, mid_y), fill=purple_line, width=2 * aa, dash=7 * aa, dot=2 * aa, gap=4 * aa
+            )
+        elif kind == "violation":
+            cx = leg_x + swatch_w // 2
+            draw.ellipse([cx - 3.5 * aa, mid_y - 3.5 * aa, cx + 3.5 * aa, mid_y + 3.5 * aa], fill=red_point)
+        draw.text((leg_x + swatch_w + 7 * aa, leg_y), label, font=legend_font, fill=text_primary)
+        lb = draw.textbbox((0, 0), label, font=legend_font)
+        leg_x += swatch_w + 7 * aa + int(lb[2] - lb[0]) + item_gap
+
+    _draw_legend_item("points", "Operating trajectory")
+    if servo is not None:
+        _draw_legend_item("envelope", "Linear motor envelope")
+        if servo.continuous_torque is not None:
+            _draw_legend_item("cont", "Continuous thermal limit")
+    if any(jt.forcerange_torque_limit is not None for jt in joint_telemetry):
+        _draw_legend_item("forcerange", "Actuator forcerange")
+    _draw_legend_item("violation", "Envelope / saturation exceed")
+
+    # Crisp horizontal rule separating header from figure panels
+    draw.line([(margin_x, header_h - 10 * aa), (width - margin_x, header_h - 10 * aa)], fill=rule_color, width=1 * aa)
+
+    col_gap = 44 * aa
     left_w = (width - 2 * margin_x - col_gap) // 2
 
     for idx, jt in enumerate(joint_telemetry):
@@ -591,39 +786,23 @@ def render_torque_envelope_plot(
         y_bot = y_top + row_h
         torque_unit = "N·m" if jt.joint_type == "hinge" else "N"
         vel_unit = "rad/s" if jt.joint_type == "hinge" else "m/s"
+        tag_left = chr(ord("a") + 2 * idx) if 2 * idx < 26 else str(2 * idx + 1)
+        tag_right = chr(ord("a") + 2 * idx + 1) if 2 * idx + 1 < 26 else str(2 * idx + 2)
 
-        # Left card: Torque-Speed Envelope
+        # ==================== Left Panel: Torque-Speed Envelope ====================
         lx0, lx1 = margin_x, margin_x + left_w
-        draw.rounded_rectangle([lx0, y_top, lx1, y_bot], radius=10, fill=card_color)
+        px0, py0 = lx0 + 70 * aa, y_top + 30 * aa
+        px1, py1 = lx1 - 12 * aa, y_bot - 44 * aa
+
         draw.text(
-            (lx0 + 14, y_top + 10),
-            f"{jt.joint}  —  Torque–Speed Envelope",
+            (px0, y_top + 4 * aa),
+            f"({tag_left}) {jt.joint} — Torque–Speed Envelope",
             font=panel_title_font,
             fill=text_primary,
         )
 
-        # Status badge on left card header
-        if jt.feasibility is not None:
-            badge_text = jt.feasibility.status
-            badge_col = _status_rgba(jt.feasibility.status)
-            bb = draw.textbbox((0, 0), badge_text, font=badge_font)
-            bw, bh = bb[2] - bb[0], bb[3] - bb[1]
-            bx1 = lx1 - 14
-            bx0 = bx1 - bw - 16
-            by0 = y_top + 8
-            draw.rounded_rectangle(
-                [bx0, by0, bx1, by0 + bh + 8],
-                radius=6,
-                fill=(badge_col[0], badge_col[1], badge_col[2], 45),
-                outline=badge_col,
-                width=1,
-            )
-            draw.text((bx0 + 8, by0 + 4), badge_text, font=badge_font, fill=badge_col)
-
-        # Plot area inside left card
-        px0, py0 = lx0 + 60, y_top + 46
-        px1, py1 = lx1 - 18, y_bot - 36
-        draw.rectangle([px0, py0, px1, py1], fill=plot_bg, outline=grid_color, width=1)
+        # Pure white plot region with subtle top/right frame
+        draw.rectangle([px0, py0, px1, py1], fill=plot_bg)
 
         speeds = np.abs(all_speeds.get(jt.joint, np.empty(0, dtype=np.float64)))
         torques = np.abs(all_torques.get(jt.joint, np.empty(0, dtype=np.float64)))
@@ -632,72 +811,88 @@ def render_torque_envelope_plot(
         x_candidates = [float(np.max(speeds)) if speeds.size > 0 else 0.0]
         if servo is not None and servo.no_load_rad_s is not None:
             x_candidates.append(servo.no_load_rad_s)
-        x_max = _nice_upper_bound(max(x_candidates) * 1.12)
+        x_max, x_ticks = _nice_ticks(max(x_candidates) * 1.08, target_intervals=4)
+        x_step = x_ticks[1] - x_ticks[0] if len(x_ticks) > 1 else 1.0
 
         y_candidates = [float(np.max(torques)) if torques.size > 0 else 0.0]
         if servo is not None and servo.stall_torque is not None:
             y_candidates.append(servo.stall_torque)
         if jt.forcerange_torque_limit is not None:
             y_candidates.append(jt.forcerange_torque_limit)
-        y_max = _nice_upper_bound(max(y_candidates) * 1.12)
+        y_max, y_ticks = _nice_ticks(max(y_candidates) * 1.12, target_intervals=5)
+        y_step = y_ticks[1] - y_ticks[0] if len(y_ticks) > 1 else 0.5
 
         env_bounds = (px0, py0, px1, py1, x_max, y_max)
 
-        # Grid lines + tick labels (4 ticks each)
-        for frac in (0.25, 0.5, 0.75, 1.0):
-            gx = px0 + frac * (px1 - px0)
-            gy = py1 - frac * (py1 - py0)
-            draw.line([(gx, py0), (gx, py1)], fill=grid_color, width=1)
-            draw.line([(px0, gy), (px1, gy)], fill=grid_color, width=1)
-            xt = f"{x_max * frac:.1f}"
-            yt = f"{y_max * frac:.2f}" if y_max < 10.0 else f"{y_max * frac:.1f}"
-            draw.text((gx - 12, py1 + 4), xt, font=label_font, fill=text_muted)
-            yb = draw.textbbox((0, 0), yt, font=label_font)
-            draw.text((px0 - (yb[2] - yb[0]) - 6, gy - 6), yt, font=label_font, fill=text_muted)
-        draw.text((px0 - 12, py1 + 4), "0", font=label_font, fill=text_muted)
+        # Subtle academic gridlines + crisp outward ticks
+        tick_len = 5 * aa
+        for xv in x_ticks:
+            gx = _map_env_point(xv, 0.0, *env_bounds)[0]
+            if xv > 0.0:
+                draw.line([(gx, py0), (gx, py1)], fill=grid_color, width=1 * aa)
+            draw.line([(gx, py1), (gx, py1 + tick_len)], fill=spine_color, width=1 * aa)
+            xt = _format_tick(xv, x_step)
+            xb = draw.textbbox((0, 0), xt, font=tick_font)
+            draw.text((gx - (xb[2] - xb[0]) / 2, py1 + tick_len + 4 * aa), xt, font=tick_font, fill=text_primary)
 
-        # Envelope overlay
+        for yv in y_ticks:
+            gy = _map_env_point(0.0, yv, *env_bounds)[1]
+            if yv > 0.0:
+                draw.line([(px0, gy), (px1, gy)], fill=grid_color, width=1 * aa)
+            draw.line([(px0 - tick_len, gy), (px0, gy)], fill=spine_color, width=1 * aa)
+            yt = _format_tick(yv, y_step)
+            yb = draw.textbbox((0, 0), yt, font=tick_font)
+            draw.text(
+                (px0 - tick_len - (yb[2] - yb[0]) - 6 * aa, gy - (yb[3] - yb[1]) / 2 - 1 * aa),
+                yt,
+                font=tick_font,
+                fill=text_primary,
+            )
+
+        # Feasible motor envelope overlay
         if servo is not None:
             if servo.stall_torque is not None and servo.no_load_rad_s is not None:
                 p_origin = _map_env_point(0.0, 0.0, *env_bounds)
                 p_speed = _map_env_point(servo.no_load_rad_s, 0.0, *env_bounds)
                 p_stall = _map_env_point(0.0, servo.stall_torque, *env_bounds)
                 draw.polygon([p_origin, p_speed, p_stall], fill=green_fill)
-                draw.line([p_stall, p_speed], fill=green_line, width=2)
+                draw.line([p_stall, p_speed], fill=green_line, width=2 * aa)
             elif servo.stall_torque is not None:
                 y_s = _map_env_point(0.0, servo.stall_torque, *env_bounds)[1]
                 draw.rectangle([px0, y_s, px1, py1], fill=green_fill)
-                draw.line([(px0, y_s), (px1, y_s)], fill=green_line, width=2)
+                draw.line([(px0, y_s), (px1, y_s)], fill=green_line, width=2 * aa)
             elif servo.no_load_rad_s is not None:
                 x_s = _map_env_point(servo.no_load_rad_s, 0.0, *env_bounds)[0]
                 draw.rectangle([px0, py0, x_s, py1], fill=green_fill)
-                draw.line([(x_s, py0), (x_s, py1)], fill=green_line, width=2)
+                draw.line([(x_s, py0), (x_s, py1)], fill=green_line, width=2 * aa)
 
             if servo.continuous_torque is not None and servo.continuous_torque <= y_max:
                 y_c = _map_env_point(0.0, servo.continuous_torque, *env_bounds)[1]
-                _draw_dashed_line(draw, (px0, y_c), (px1, y_c), fill=amber_line, width=1)
-                draw.text((px1 - 68, max(py0 + 2, y_c - 14)), "Cont limit", font=label_font, fill=amber_line)
+                _draw_dashed_line(
+                    draw, (px0, y_c), (px1, y_c), fill=amber_line, width=2 * aa, dash=8 * aa, gap=5 * aa
+                )
 
         if jt.forcerange_torque_limit is not None and jt.forcerange_torque_limit <= y_max:
             y_fr = _map_env_point(0.0, jt.forcerange_torque_limit, *env_bounds)[1]
             if servo is None:
                 draw.rectangle([px0, y_fr, px1, py1], fill=green_fill)
-            _draw_dashed_line(draw, (px0, y_fr), (px1, y_fr), fill=purple_line, width=1)
-            draw.text((px0 + 6, max(py0 + 2, y_fr - 14)), "forcerange", font=label_font, fill=purple_line)
+            _draw_dashdot_line(
+                draw, (px0, y_fr), (px1, y_fr), fill=purple_line, width=2 * aa, dash=10 * aa, dot=3 * aa, gap=5 * aa
+            )
 
-        # Scatter + trajectory points
+        # Operating trajectory + translucent scatter points
         if speeds.size > 0:
-            # Draw subtle trajectory for first seed (up to waveform length)
             n_traj = min(len(waveform_times), speeds.size)
             if n_traj >= 2:
                 traj_pts = [
                     _map_env_point(float(speeds[i]), float(torques[i]), *env_bounds)
                     for i in range(n_traj)
                 ]
-                draw.line(traj_pts, fill=blue_line, width=1)
+                draw.line(traj_pts, fill=blue_line, width=1 * aa)
 
-            # Subsample scatter if huge so rendering stays snappy
             step_stride = max(1, speeds.size // 4000)
+            rad_ok = 2.0 * aa
+            rad_bad = 2.6 * aa
             for i in range(0, speeds.size, step_stride):
                 v_i = float(speeds[i])
                 t_i = float(torques[i])
@@ -712,37 +907,79 @@ def render_torque_envelope_plot(
                 elif i < sats.size:
                     is_bad = bool(sats[i])
                 cx, cy = _map_env_point(v_i, t_i, *env_bounds)
-                col = red_point if is_bad else blue_point
-                draw.ellipse([cx - 2.0, cy - 2.0, cx + 2.0, cy + 2.0], fill=col)
+                r = rad_bad if is_bad else rad_ok
+                draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=red_point if is_bad else blue_point)
 
-        # Axis titles and summary footer on left card
+        # Classic IEEE/publication spines (crisp black left+bottom, hairline top+right)
+        draw.line([(px0, py0), (px1, py0)], fill=rule_color, width=1 * aa)
+        draw.line([(px1, py0), (px1, py1)], fill=rule_color, width=1 * aa)
+        draw.line([(px0, py0), (px0, py1)], fill=spine_color, width=2 * aa)
+        draw.line([(px0, py1), (px1, py1)], fill=spine_color, width=2 * aa)
+
+        # Clean publication stat callout box (upper-right)
+        if jt.feasibility is not None:
+            stat_prefix = (
+                f"Peak {jt.peak_torque:.2f} | RMS {jt.rms_torque:.2f} {torque_unit} "
+                f"| Env {jt.feasibility.max_envelope_utilization:.2f} | "
+            )
+            status_lbl = jt.feasibility.status
+            status_col = _status_rgba(status_lbl)
+        else:
+            stat_prefix = f"Peak {jt.peak_torque:.2f} | RMS {jt.rms_torque:.2f} {torque_unit} | Sat {jt.saturation_pct:.1f}%"
+            status_lbl = ""
+            status_col = text_primary
+
+        b_pre = draw.textbbox((0, 0), stat_prefix, font=stat_font)
+        b_st = draw.textbbox((0, 0), status_lbl, font=stat_bold_font) if status_lbl else (0, 0, 0, 0)
+        box_w = int((b_pre[2] - b_pre[0]) + (b_st[2] - b_st[0])) + 16 * aa
+        box_h = max(int(b_pre[3] - b_pre[1]), int(b_st[3] - b_st[1])) + 10 * aa
+        bx1 = px1 - 8 * aa
+        bx0 = bx1 - box_w
+        by0 = py0 + 8 * aa
+        draw.rectangle([bx0, by0, bx1, by0 + box_h], fill=stat_box_bg, outline=stat_box_border, width=1 * aa)
+        draw.text((bx0 + 8 * aa, by0 + 4 * aa), stat_prefix, font=stat_font, fill=text_primary)
+        if status_lbl:
+            draw.text(
+                (bx0 + 8 * aa + int(b_pre[2] - b_pre[0]), by0 + 4 * aa),
+                status_lbl,
+                font=stat_bold_font,
+                fill=status_col,
+            )
+
+        # Axis titles (rotated Y label + centered X label)
+        xlabel = f"|Speed| ({vel_unit})"
+        xlb = draw.textbbox((0, 0), xlabel, font=axis_title_font)
         draw.text(
-            ((px0 + px1) // 2 - 48, y_bot - 18),
-            f"|Speed| ({vel_unit})",
-            font=label_font,
-            fill=text_muted,
+            ((px0 + px1) / 2 - (xlb[2] - xlb[0]) / 2, y_bot - 20 * aa),
+            xlabel,
+            font=axis_title_font,
+            fill=text_primary,
         )
-        draw.text((lx0 + 10, py0 - 18), f"|Tq| ({torque_unit})", font=label_font, fill=text_muted)
-        stat_str = f"Peak {jt.peak_torque:.2f} | RMS {jt.rms_torque:.2f} {torque_unit} | Sat {jt.saturation_pct:.1f}%"
-        sb = draw.textbbox((0, 0), stat_str, font=label_font)
-        draw.text((px1 - (sb[2] - sb[0]) - 6, py0 + 6), stat_str, font=label_font, fill=text_primary)
+        _draw_rotated_label(
+            img,
+            f"|Torque| ({torque_unit})",
+            center_x=int(lx0 + 16 * aa),
+            center_y=int((py0 + py1) / 2),
+            font=axis_title_font,
+            fill=text_primary,
+        )
 
-        # Right card: Signed Torque vs Time waveform (seed 0)
+        # ==================== Right Panel: Signed Torque vs. Time ====================
         rx0, rx1 = lx1 + col_gap, width - margin_x
-        draw.rounded_rectangle([rx0, y_top, rx1, y_bot], radius=10, fill=card_color)
+        wx0, wy0 = rx0 + 70 * aa, y_top + 30 * aa
+        wx1, wy1 = rx1 - 12 * aa, y_bot - 44 * aa
+
         draw.text(
-            (rx0 + 14, y_top + 10),
-            f"{jt.joint}  —  Torque vs. Time (Seed 0)",
+            (wx0, y_top + 4 * aa),
+            f"({tag_right}) {jt.joint} — Torque vs. Time (Seed 0)",
             font=panel_title_font,
             fill=text_primary,
         )
-        pwr_str = f"Peak {jt.peak_power:.2f} W | Mean {jt.mean_power:.2f} W"
-        pb = draw.textbbox((0, 0), pwr_str, font=label_font)
-        draw.text((rx1 - (pb[2] - pb[0]) - 14, y_top + 13), pwr_str, font=label_font, fill=text_muted)
+        pwr_str = f"Peak {jt.peak_power:.2f} W  |  Mean {jt.mean_power:.2f} W"
+        pb = draw.textbbox((0, 0), pwr_str, font=stat_font)
+        draw.text((wx1 - (pb[2] - pb[0]), y_top + 6 * aa), pwr_str, font=stat_font, fill=text_secondary)
 
-        wx0, wy0 = rx0 + 60, y_top + 46
-        wx1, wy1 = rx1 - 18, y_bot - 36
-        draw.rectangle([wx0, wy0, wx1, wy1], fill=plot_bg, outline=grid_color, width=1)
+        draw.rectangle([wx0, wy0, wx1, wy1], fill=plot_bg)
 
         wf_t = waveform_times
         wf_tq = waveform_torques.get(jt.joint, np.empty(0, dtype=np.float64))
@@ -751,56 +988,82 @@ def render_torque_envelope_plot(
         t_max = float(np.max(wf_t)) if wf_t.size > 0 else 1.0
         if t_max <= 1e-6:
             t_max = 1.0
+        _t_ceil, t_ticks = _nice_ticks(t_max, target_intervals=5)
+        t_step = t_ticks[1] - t_ticks[0] if len(t_ticks) > 1 else 1.0
+        t_plot_max = t_max
+        t_ticks = [tv for tv in t_ticks if tv <= t_plot_max + 1e-6]
+        if not t_ticks or abs(t_ticks[-1] - t_plot_max) > 0.15 * t_step:
+            t_ticks.append(t_plot_max)
 
         wy_candidates = [float(np.max(np.abs(wf_tq))) if wf_tq.size > 0 else 0.0]
         if servo is not None and servo.stall_torque is not None:
             wy_candidates.append(servo.stall_torque)
         if jt.forcerange_torque_limit is not None:
             wy_candidates.append(jt.forcerange_torque_limit)
-        wy_lim = _nice_upper_bound(max(wy_candidates) * 1.12)
+        wy_lim, wy_pos_ticks = _nice_ticks(max(wy_candidates) * 1.12, target_intervals=3)
+        wy_step = wy_pos_ticks[1] - wy_pos_ticks[0] if len(wy_pos_ticks) > 1 else 0.5
+        if len(wy_pos_ticks) > 3:
+            wy_pos_ticks = wy_pos_ticks[::2] if (len(wy_pos_ticks) - 1) % 2 == 0 else [0.0, wy_lim / 2.0, wy_lim]
+            wy_step = wy_pos_ticks[1] - wy_pos_ticks[0] if len(wy_pos_ticks) > 1 else 0.5
+        wy_ticks = sorted({-v for v in wy_pos_ticks} | set(wy_pos_ticks))
 
-        wf_bounds = (wx0, wy0, wx1, wy1, t_max, wy_lim)
+        wf_bounds = (wx0, wy0, wx1, wy1, t_plot_max, wy_lim)
 
-        # Horizontal grid & Y labels
-        for frac in (-1.0, -0.5, 0.0, 0.5, 1.0):
-            val = frac * wy_lim
+        # Horizontal gridlines & Y ticks
+        for val in wy_ticks:
             gy = _map_wf_point(0.0, val, *wf_bounds)[1]
-            col = axis_color if frac == 0.0 else grid_color
-            draw.line([(wx0, gy), (wx1, gy)], fill=col, width=1)
-            yt = f"{val:+.2f}" if wy_lim < 10.0 else f"{val:+.1f}"
-            yb = draw.textbbox((0, 0), yt, font=label_font)
-            draw.text((wx0 - (yb[2] - yb[0]) - 6, gy - 6), yt, font=label_font, fill=text_muted)
+            col = zero_axis_color if abs(val) < 1e-9 else grid_color
+            draw.line([(wx0, gy), (wx1, gy)], fill=col, width=1 * aa)
+            draw.line([(wx0 - tick_len, gy), (wx0, gy)], fill=spine_color, width=1 * aa)
+            yt = _format_tick(val, wy_step, signed=True)
+            yb = draw.textbbox((0, 0), yt, font=tick_font)
+            draw.text(
+                (wx0 - tick_len - (yb[2] - yb[0]) - 6 * aa, gy - (yb[3] - yb[1]) / 2 - 1 * aa),
+                yt,
+                font=tick_font,
+                fill=text_primary,
+            )
 
-        # Vertical grid & time labels
-        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-            gx = wx0 + frac * (wx1 - wx0)
-            if 0.0 < frac < 1.0:
-                draw.line([(gx, wy0), (gx, wy1)], fill=grid_color, width=1)
-            xt = f"{t_max * frac:.1f}s"
-            draw.text((gx - 12, wy1 + 4), xt, font=label_font, fill=text_muted)
+        # Vertical gridlines & time ticks
+        for tv in t_ticks:
+            gx = _map_wf_point(tv, 0.0, *wf_bounds)[0]
+            if 0.0 < tv < t_plot_max:
+                draw.line([(gx, wy0), (gx, wy1)], fill=grid_color, width=1 * aa)
+            draw.line([(gx, wy1), (gx, wy1 + tick_len)], fill=spine_color, width=1 * aa)
+            xt = _format_tick(tv, t_step)
+            xb = draw.textbbox((0, 0), xt, font=tick_font)
+            draw.text((gx - (xb[2] - xb[0]) / 2, wy1 + tick_len + 4 * aa), xt, font=tick_font, fill=text_primary)
 
-        # Reference bands / lines on waveform
+        # Reference thermal band & stall bounds
         if servo is not None and servo.continuous_torque is not None and servo.continuous_torque <= wy_lim:
             y_cp = _map_wf_point(0.0, servo.continuous_torque, *wf_bounds)[1]
             y_cn = _map_wf_point(0.0, -servo.continuous_torque, *wf_bounds)[1]
             draw.rectangle([wx0, y_cp, wx1, y_cn], fill=amber_fill)
-            _draw_dashed_line(draw, (wx0, y_cp), (wx1, y_cp), fill=amber_line, width=1)
-            _draw_dashed_line(draw, (wx0, y_cn), (wx1, y_cn), fill=amber_line, width=1)
+            _draw_dashed_line(
+                draw, (wx0, y_cp), (wx1, y_cp), fill=amber_line, width=2 * aa, dash=8 * aa, gap=5 * aa
+            )
+            _draw_dashed_line(
+                draw, (wx0, y_cn), (wx1, y_cn), fill=amber_line, width=2 * aa, dash=8 * aa, gap=5 * aa
+            )
 
         if servo is not None and servo.stall_torque is not None and servo.stall_torque <= wy_lim:
             for sign in (1.0, -1.0):
                 y_s = _map_wf_point(0.0, sign * servo.stall_torque, *wf_bounds)[1]
-                _draw_dashed_line(draw, (wx0, y_s), (wx1, y_s), fill=green_line, width=1)
+                _draw_dashed_line(
+                    draw, (wx0, y_s), (wx1, y_s), fill=green_line, width=2 * aa, dash=10 * aa, gap=5 * aa
+                )
         elif jt.forcerange_torque_limit is not None and jt.forcerange_torque_limit <= wy_lim:
             for sign in (1.0, -1.0):
                 y_f = _map_wf_point(0.0, sign * jt.forcerange_torque_limit, *wf_bounds)[1]
-                _draw_dashed_line(draw, (wx0, y_f), (wx1, y_f), fill=purple_line, width=1)
+                _draw_dashdot_line(
+                    draw, (wx0, y_f), (wx1, y_f), fill=purple_line, width=2 * aa, dash=10 * aa, dot=3 * aa, gap=5 * aa
+                )
 
         # Waveform polyline + overload/saturation highlights
         n_wf = min(wf_t.size, wf_tq.size)
         if n_wf >= 2:
             pts = [_map_wf_point(float(wf_t[i]), float(wf_tq[i]), *wf_bounds) for i in range(n_wf)]
-            draw.line(pts, fill=blue_point, width=2)
+            draw.line(pts, fill=blue_wf, width=2 * aa)
             for i in range(n_wf):
                 t_val = abs(float(wf_tq[i]))
                 over_stall = (
@@ -811,13 +1074,37 @@ def render_torque_envelope_plot(
                 sat_i = bool(wf_sat[i]) if i < wf_sat.size else False
                 if over_stall or sat_i:
                     cx, cy = pts[i]
-                    draw.ellipse([cx - 2.5, cy - 2.5, cx + 2.5, cy + 2.5], fill=red_point)
+                    r = 3.0 * aa
+                    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=red_point)
         elif n_wf == 1:
             cx, cy = _map_wf_point(float(wf_t[0]), float(wf_tq[0]), *wf_bounds)
-            draw.ellipse([cx - 3.0, cy - 3.0, cx + 3.0, cy + 3.0], fill=blue_point)
+            r = 3.0 * aa
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=blue_wf)
 
-        draw.text(((wx0 + wx1) // 2 - 28, y_bot - 18), "Time (s)", font=label_font, fill=text_muted)
-        draw.text((rx0 + 10, wy0 - 18), f"Tq ({torque_unit})", font=label_font, fill=text_muted)
+        # Spines on top so lines never bleed over axes
+        draw.line([(wx0, wy0), (wx1, wy0)], fill=rule_color, width=1 * aa)
+        draw.line([(wx1, wy0), (wx1, wy1)], fill=rule_color, width=1 * aa)
+        draw.line([(wx0, wy0), (wx0, wy1)], fill=spine_color, width=2 * aa)
+        draw.line([(wx0, wy1), (wx1, wy1)], fill=spine_color, width=2 * aa)
 
-    img.save(out, format="PNG")
+        # Axis titles
+        txlabel = "Time (s)"
+        txlb = draw.textbbox((0, 0), txlabel, font=axis_title_font)
+        draw.text(
+            ((wx0 + wx1) / 2 - (txlb[2] - txlb[0]) / 2, y_bot - 20 * aa),
+            txlabel,
+            font=axis_title_font,
+            fill=text_primary,
+        )
+        _draw_rotated_label(
+            img,
+            f"Torque ({torque_unit})",
+            center_x=int(rx0 + 16 * aa),
+            center_y=int((wy0 + wy1) / 2),
+            font=axis_title_font,
+            fill=text_primary,
+        )
+
+    final_img = img.resize((out_width, height // aa), Image.Resampling.LANCZOS)
+    final_img.save(out, format="PNG", dpi=(300, 300))
     return out

@@ -429,10 +429,10 @@ uv run itwalks export real_desk_lamp --bundle --policies-only --out <path-to-you
 
 Generated bundle contents:
 - `pyproject.toml` defines the `uv run playground` console script and lightweight runtime dependencies (`mujoco`, `numpy`, `pillow`, `fastapi`, `uvicorn`, `pyserial`, plus optional `stservo`).
-- `manifest.json` stores physics parameters (`spawn_z`, `friction`, `kp`, `kv`, `forcerange`, `imu_body`), `idle_pose`, `ctrlrange`, URDF joint offsets, `phase_clock_hz`, and action metadata.
+- `manifest.json` stores physics parameters (`spawn_z`, `friction`, `kp`, `kv`, `forcerange`, `joint_inertia_diag`, `imu_body`), `idle_pose`, `ctrlrange`, URDF joint offsets, `phase_clock_hz`, and action metadata.
 - `policies/<action>/` holds `policy.json`, `policy.h`, `policy.py`, `policy_torch.py`, `policy.pt`, and `README.md` for each trained action.
 - `model/` holds the copied URDF or MJCF file, `object.yaml`, and `meshes/`.
-- `app.py` serves a 50 Hz FastAPI playground with a maximized 3D MuJoCo viewport (`/stream.mjpg`, orbit/zoom/presets, **Sim Physics** vs. **Real IMU Mirror**, **Reset (`R`)**, **Tip Over**) and a collapsible sidebar containing **Policy Actions** (`1..9`, **Auto Idle**, **Idle Pose (`I`)**, **E-STOP (`Space`)**), **Joint Sliders**, **ST3215-HS Servo Bridge** (serial port picker, `esp32_s3`/`usb_ttl`, baudrate, Torque On/Off), and **IMU Bridge & Attitude** (live switch across **H30 USB-Serial** with **Calibrate Gyro**, **UDP**, and **Mock**).
+- `app.py` serves a 50 Hz FastAPI playground with a maximized 3D MuJoCo viewport (`/stream.mjpg`, orbit/zoom/presets, **Sim Physics** vs. **Real IMU Mirror**, **Reset (`R`)**, **Tip Over**) and a collapsible sidebar containing **Policy Actions** (`1..9`, **Auto Idle**, **Idle Pose (`I`)**, **E-STOP (`Space`)**), **Joint Sliders**, **ST3215-HS Servo Bridge** (serial port picker, `esp32_s3`/`usb_ttl`, baudrate, Torque On/Off), and **IMU Bridge & Attitude** (live switch across **H30 USB-Serial** with **Zero Level & Gyro**, **UDP**, and **Mock**).
 - `runtime/` holds `sim_viewer.py`, `policy_engine.py`, `hardware.py`, `st3215_bridge.py`, `h30_imu_bridge.py`, and `ros2_imu_bridge.py`.
 
 **Observation modes (`obs_mode`, configurable via `object.yaml` or `itwalks train --obs-mode`):**

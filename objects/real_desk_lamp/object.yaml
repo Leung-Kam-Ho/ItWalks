@@ -15,6 +15,9 @@ action_rate_cost_weight: 0.22
 phase_clock_hz:
 - 1.0
 - 2.0
+domain_randomization:
+  enabled: true
+  imu_noise_std: 0.04
 default_steps: 1500000
 default_envs: 16
 camera_distance: 1.65
