@@ -407,31 +407,33 @@ Export a trained `.pt` checkpoint into a standalone deployment directory (`polic
 Keep `ItWalks` lean as your sim/training studio while developing real-hardware firmware, ROS 2 nodes, and safety logic in an exported standalone repository:
 
 ```bash
-# 1. Export all trained actions (default, get_up, hop_back, nod) + standalone playground + git repo
+# 1. Export all trained actions (default, get_up, hop_back, nod) + standalone 3D MuJoCo playground + git repo
 uv run itwalks export real_desk_lamp --bundle --git-init --out exports/real_desk_lamp_bundle
 
-# 2. Run the exported real-robot playground (zero MuJoCo / PyTorch required)
+# 2. Launch the exported standalone Playground (live 3D MuJoCo viewport, zero ItWalks / PyTorch required)
 cd exports/real_desk_lamp_bundle
 uv sync
 uv run playground   # Opens the Playground UI — select ST3215 & IMU serial ports live in the sidebar!
 
-# Or connect an IMU directly on startup:
-uv run playground --imu h30 --imu-port /dev/cu.usbserial-...   # Direct Wheeltec/Yesense H30 USB-TTL (no ROS)
+# Optional flags:
+uv run playground --no-sim                                      # Headless hardware-only mode (e.g. Raspberry Pi)
+uv run playground --imu h30 --imu-port /dev/cu.usbserial-...    # Auto-connect Wheeltec/Yesense H30 USB-TTL (no ROS)
 
 # Or keep your existing ROS 2 H30 node and forward /imu/data -> localhost UDP:
 python3 runtime/ros2_imu_bridge.py --topic /imu/data --udp-port 9870
 uv run playground --imu udp --udp-port 9870
 
-# 3. Later, after retraining in ItWalks, refresh only policies/ & manifest.json without overwriting app.py/runtime/:
+# 3. Later, after retraining in ItWalks, refresh only policies/, model/, & manifest.json without overwriting app.py/runtime/:
 uv run itwalks export real_desk_lamp --bundle --policies-only --out <path-to-your-robot-repo>
 ```
 
 Generated bundle layout:
-- `manifest.json` — object metadata, `idle_pose`, `ctrlrange`, URDF joint neutral offsets, `phase_clock_hz`, and action list
+- `pyproject.toml` — standalone `uv` project exposing the `uv run playground` entrypoint (`mujoco`, `numpy`, `pillow`, `fastapi`, `uvicorn`, `pyserial` — zero `itwalks` or `torch` deps)
+- `manifest.json` — object metadata, physics config (`spawn_z`, `friction`, `kp`/`kv`/`forcerange`, `imu_body`), `idle_pose`, `ctrlrange`, URDF joint neutral offsets, `phase_clock_hz`, and action list
 - `policies/<action>/` — `policy.json`, `policy.h`, `policy.py`, `policy_torch.py`, `policy.pt`, `README.md` for every trained action
 - `model/` — copied URDF/MJCF, `object.yaml`, and `meshes/`
-- `app.py` — standalone 50 Hz FastAPI real-robot playground (hold-to-run buttons, auto-idle return, manual sliders, live IMU & ST3215 telemetry, E-Stop)
-- `runtime/` — `policy_engine.py` (pure-NumPy multi-action switcher), `hardware.py` (`MockImuSource`, `UdpImuSource`), `st3215_bridge.py`, `h30_imu_bridge.py` (Yesense `0x59 0x53` USB serial), and `ros2_imu_bridge.py` (optional ROS 2 → UDP forwarder)
+- `app.py` — standalone 50 Hz FastAPI + 3D MuJoCo playground (live `/stream.mjpg` viewport with orbit/zoom/presets, **Sim Physics** vs **Real IMU Mirror** toggle, Reset (`R`), Tip Over, hold-to-run action buttons `1..9`, Auto-Idle (`I`), E-Stop (`Space`), manual joint sliders, and in-app serial device selectors for ST3215 & IMU)
+- `runtime/` — `sim_viewer.py` (standalone MuJoCo arena + offscreen renderer), `policy_engine.py` (pure-NumPy multi-action switcher), `hardware.py` (`MockImuSource`, `UdpImuSource`), `st3215_bridge.py`, `h30_imu_bridge.py` (Yesense `0x59 0x53` USB serial), and `ros2_imu_bridge.py` (optional ROS 2 → UDP forwarder)
 
 **Observation modes (`obs_mode`, configurable via `object.yaml` or `itwalks train --obs-mode`):**
 - `imu` *(default, hardware-ready)*: `[gravity_local(3), ang_vel_local(3), joint_pos, joint_vel, prev_action, phase_clock(4)]` — 6-axis IMU + servo feedback
