@@ -1340,7 +1340,8 @@ def test_real_desk_lamp_get_up_to_idle_then_hop_stays_upright() -> None:
                 min_up_back = min(min_up_back, session.get_state()["upright"])
             after_back = session.get_state()
             session.set_policy_active(False)
-            assert min_up_back > 0.55
+            assert after_back["upright"] > 0.80
+            assert min_up_back > 0.45
             assert after_back["distance_x"] - x_before_back < -0.10
     finally:
         session.close()

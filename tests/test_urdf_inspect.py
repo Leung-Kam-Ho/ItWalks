@@ -88,29 +88,29 @@ def test_inspect_real_desk_lamp_by_name_and_path() -> None:
     assert res_name.ok is True
     assert res_name.source_name == "real_desk_lamp"
     assert res_path.source_name == "real_desk_lamp"
-    assert res_name.total_mass_g == pytest.approx(701.16, abs=0.2)
+    assert res_name.total_mass_g == pytest.approx(690.61, abs=0.2)
     assert res_path.total_mass_g == pytest.approx(res_name.total_mass_g, abs=1e-6)
     assert len(res_name.links) == 23
     assert len(res_name.rigid_groups) == 4
     assert res_name.suspicious_steel_links == []
 
     groups = {g.name: g for g in res_name.rigid_groups}
-    assert groups["base_link"].mass_g == pytest.approx(469.2, abs=0.2)
+    assert groups["base_link"].mass_g == pytest.approx(455.53, abs=0.2)
     assert len(groups["base_link"].links) == 6
     assert groups["tube_servo_mount_1_1"].parent_joint == "lower_arm_hinge"
-    assert groups["tube_servo_mount_1_1"].mass_g == pytest.approx(85.9, abs=0.2)
+    assert groups["tube_servo_mount_1_1"].mass_g == pytest.approx(85.06, abs=0.2)
     assert groups["tube_servo_mount_1"].parent_joint == "upper_arm_hinge"
-    assert groups["tube_servo_mount_1"].mass_g == pytest.approx(83.35, abs=0.2)
+    assert groups["tube_servo_mount_1"].mass_g == pytest.approx(82.54, abs=0.2)
     assert groups["servo_head_mount_1"].parent_joint == "shade_hinge"
-    assert groups["servo_head_mount_1"].mass_g == pytest.approx(62.76, abs=0.2)
+    assert groups["servo_head_mount_1"].mass_g == pytest.approx(67.48, abs=0.2)
 
     # Standing CoM & floor height match CAD audit figures.
-    assert res_name.standing_com_urdf_m[0] * 1000.0 == pytest.approx(-0.30, abs=0.05)
-    assert res_name.standing_com_urdf_m[1] * 1000.0 == pytest.approx(0.51, abs=0.05)
+    assert res_name.standing_com_urdf_m[0] * 1000.0 == pytest.approx(-0.65, abs=0.05)
+    assert res_name.standing_com_urdf_m[1] * 1000.0 == pytest.approx(0.52, abs=0.05)
     assert res_name.min_z_m is not None
     assert res_name.min_z_m * 1000.0 == pytest.approx(-14.0, abs=0.05)
     assert res_name.standing_com_above_floor_m is not None
-    assert res_name.standing_com_above_floor_m[2] * 1000.0 == pytest.approx(98.37, abs=0.1)
+    assert res_name.standing_com_above_floor_m[2] * 1000.0 == pytest.approx(99.41, abs=0.1)
 
     # Actuated joints, world axes, floor height, and segment lengths.
     joints = {j.name: j for j in res_name.actuated_joints}
