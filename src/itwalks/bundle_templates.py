@@ -28,10 +28,14 @@ venv/
 def render_bundle_pyproject(manifest: dict[str, Any]) -> str:
     obj_name = str(manifest["object_name"])
     pkg_name = f"{obj_name.replace('_', '-')}-deploy"
-    return f"""[project]
+    return f"""[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
 name = "{pkg_name}"
 version = "0.1.0"
-description = "Standalone real-robot deployment playground exported from ItWalks ({obj_name})."
+description = "Standalone real-robot playground exported from ItWalks ({obj_name})."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -45,6 +49,15 @@ dependencies = [
 stservo = [
     "stservo-python @ git+https://github.com/Leung-Kam-Ho/STServo_Python.git ; python_version >= '3.12'",
 ]
+
+[project.scripts]
+playground = "app:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+only-include = ["app.py", "runtime"]
 """
 
 
@@ -79,20 +92,24 @@ Each folder under `policies/<action>/` contains:
 
 ```bash
 uv sync
-# Dry-run playground (Mock IMU + Mock Servos, no hardware required)
-uv run python app.py
-
-# With Wheeltec / Yesense H30 IMU directly over USB-TTL (no ROS required)
-uv run python app.py --imu h30 --imu-port /dev/cu.usbserial-... --imu-baud 460800
-
-# With ROS 2 IMU topic (run in your ROS 2 terminal to forward /imu/data -> localhost UDP)
-python3 runtime/ros2_imu_bridge.py --topic /imu/data --udp-port 9870
-# Then start the playground listening on UDP:
-uv run python app.py --imu udp --udp-port 9870
+uv run playground
 ```
 
-Open `http://127.0.0.1:8765` to hold-to-run actions (`1..9`), drag manual sliders, trigger
-auto-idle (`I`), connect Feetech ST3215-HS servos, or hit E-Stop (`Space`).
+Open `http://127.0.0.1:8765` (opens automatically) to:
+- Select your **ST3215-HS** serial device (`esp32_s3` or `usb_ttl`) and connect live from the sidebar
+- Select your **IMU** source live in the sidebar: **H30 USB-Serial** (pick serial port + baud `460800` + mount RPY), **UDP (ROS 2 / Wi-Fi)**, or **Mock**
+- Hold-to-run actions (`1..9`), drag manual sliders, toggle **Auto-Idle** / press `I`, or hit **E-Stop** (`Space`)
+
+CLI flags are also supported if you want auto-connect on startup:
+
+```bash
+# Direct Wheeltec / Yesense H30 IMU over USB-TTL (no ROS required)
+uv run playground --imu h30 --imu-port /dev/cu.usbserial-... --imu-baud 460800
+
+# Or keep your existing ROS 2 H30 node and forward /imu/data -> localhost UDP:
+python3 runtime/ros2_imu_bridge.py --topic /imu/data --udp-port 9870
+uv run playground --imu udp --udp-port 9870
+```
 
 ## Refreshing Policies After Retraining in ItWalks
 
@@ -121,6 +138,27 @@ import numpy as np
 class ImuSource(Protocol):
     """Minimal IMU interface matching ItWalks obs_mode='imu'."""
 
+    def calibrate_gyro_bias(self, *, samples: int = 50, timeout: float = 3.0) -> list[float]:
+        """Average incoming raw gyro readings while still and apply static bias."""
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        collected: list[np.ndarray] = []
+        last_frames = -1
+        while len(collected) < samples and time.monotonic() < deadline:
+            with self._lock:
+                if not self._connected:
+                    raise RuntimeError("H30 IMU is not connected.")
+                cur = self._parser.frames_parsed
+                if cur != last_frames and cur > 0:
+                    last_frames = cur
+                    collected.append(self._last_raw_gyro.copy())
+            time.sleep(0.01)
+        if not collected:
+            raise TimeoutError("No H30 IMU frames received during gyro calibration.")
+        bias = np.mean(np.stack(collected, axis=0), axis=0)
+        with self._lock:
+            self._gyro_bias = bias
+        return [round(float(v), 6) for v in bias]
+
     def get_imu_observation(self) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(gravity_local (3,), ang_vel_local (3,))`` in the mounted imu_body frame."""
         ...
@@ -139,6 +177,27 @@ class MockImuSource:
     def __init__(self) -> None:
         self._g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         self._w = np.zeros(3, dtype=np.float64)
+
+    def calibrate_gyro_bias(self, *, samples: int = 50, timeout: float = 3.0) -> list[float]:
+        """Average incoming raw gyro readings while still and apply static bias."""
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        collected: list[np.ndarray] = []
+        last_frames = -1
+        while len(collected) < samples and time.monotonic() < deadline:
+            with self._lock:
+                if not self._connected:
+                    raise RuntimeError("H30 IMU is not connected.")
+                cur = self._parser.frames_parsed
+                if cur != last_frames and cur > 0:
+                    last_frames = cur
+                    collected.append(self._last_raw_gyro.copy())
+            time.sleep(0.01)
+        if not collected:
+            raise TimeoutError("No H30 IMU frames received during gyro calibration.")
+        bias = np.mean(np.stack(collected, axis=0), axis=0)
+        with self._lock:
+            self._gyro_bias = bias
+        return [round(float(v), 6) for v in bias]
 
     def get_imu_observation(self) -> tuple[np.ndarray, np.ndarray]:
         return self._g.copy(), self._w.copy()
@@ -222,6 +281,27 @@ class UdpImuSource:
                     self._win_start = now
                     self._win_frames = 0
                 self._last_error = None
+
+    def calibrate_gyro_bias(self, *, samples: int = 50, timeout: float = 3.0) -> list[float]:
+        """Average incoming raw gyro readings while still and apply static bias."""
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        collected: list[np.ndarray] = []
+        last_frames = -1
+        while len(collected) < samples and time.monotonic() < deadline:
+            with self._lock:
+                if not self._connected:
+                    raise RuntimeError("H30 IMU is not connected.")
+                cur = self._parser.frames_parsed
+                if cur != last_frames and cur > 0:
+                    last_frames = cur
+                    collected.append(self._last_raw_gyro.copy())
+            time.sleep(0.01)
+        if not collected:
+            raise TimeoutError("No H30 IMU frames received during gyro calibration.")
+        bias = np.mean(np.stack(collected, axis=0), axis=0)
+        with self._lock:
+            self._gyro_bias = bias
+        return [round(float(v), 6) for v in bias]
 
     def get_imu_observation(self) -> tuple[np.ndarray, np.ndarray]:
         with self._lock:
@@ -663,6 +743,7 @@ class H30ImuBridge:
         self._port: str | None = None
         self._baudrate = DEFAULT_H30_BAUDRATE
         self._gyro_bias = np.zeros(3, dtype=np.float64)
+        self._last_raw_gyro = np.zeros(3, dtype=np.float64)
         self._g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         self._w = np.zeros(3, dtype=np.float64)
         self._latest: H30ImuReading | None = None
@@ -742,6 +823,7 @@ class H30ImuBridge:
             w_raw = np.asarray(f.get("gyro_rad", (0.0, 0.0, 0.0)), dtype=np.float64)
             now = time.monotonic()
             with self._lock:
+                self._last_raw_gyro = w_raw.copy()
                 w_loc = self._mount_rot @ (w_raw - self._gyro_bias)
                 self._g = g_loc
                 self._w = w_loc
@@ -762,6 +844,27 @@ class H30ImuBridge:
                     accel_m_s2=f.get("accel"),
                     temp_c=f.get("temp_c"),
                 )
+
+    def calibrate_gyro_bias(self, *, samples: int = 50, timeout: float = 3.0) -> list[float]:
+        """Average incoming raw gyro readings while still and apply static bias."""
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        collected: list[np.ndarray] = []
+        last_frames = -1
+        while len(collected) < samples and time.monotonic() < deadline:
+            with self._lock:
+                if not self._connected:
+                    raise RuntimeError("H30 IMU is not connected.")
+                cur = self._parser.frames_parsed
+                if cur != last_frames and cur > 0:
+                    last_frames = cur
+                    collected.append(self._last_raw_gyro.copy())
+            time.sleep(0.01)
+        if not collected:
+            raise TimeoutError("No H30 IMU frames received during gyro calibration.")
+        bias = np.mean(np.stack(collected, axis=0), axis=0)
+        with self._lock:
+            self._gyro_bias = bias
+        return [round(float(v), 6) for v in bias]
 
     def get_imu_observation(self) -> tuple[np.ndarray, np.ndarray]:
         with self._lock:
@@ -880,10 +983,13 @@ if __name__ == "__main__":
 
 BUNDLE_APP_SOURCE = '''"""Standalone Real-Robot Playground for exported ItWalks deployment bundles.
 
-Runs a 50 Hz pure-NumPy multi-action policy control loop with a local FastAPI web UI,
-hold-to-run action buttons, manual joint sliders, smooth auto-idle return, live IMU
-telemetry (Mock / Yesense H30 USB-serial / UDP ROS 2 bridge), and Feetech ST3215-HS
-servo streaming — with zero MuJoCo or PyTorch dependencies.
+Launch with:
+    uv run playground
+
+Runs a 50 Hz pure-NumPy multi-action policy control loop with an ItWalks-style web UI:
+hold-to-run action buttons (1..9), manual joint sliders, smooth auto-idle return (I),
+E-Stop (Space), and live in-browser serial device selectors for Feetech ST3215-HS servos
+and IMU sources (Wheeltec/Yesense H30 USB-serial, UDP/ROS 2 forwarder, or Mock).
 """
 
 from __future__ import annotations
@@ -891,6 +997,7 @@ from __future__ import annotations
 import argparse
 import threading
 import time
+import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -904,7 +1011,12 @@ from pydantic import BaseModel
 from runtime.h30_imu_bridge import DEFAULT_H30_BAUDRATE, H30ImuBridge
 from runtime.hardware import ImuSource, MockImuSource, UdpImuSource
 from runtime.policy_engine import BundlePolicyEngine
-from runtime.st3215_bridge import ST3215Bridge, list_serial_ports
+from runtime.st3215_bridge import (
+    DEFAULT_BAUDRATE,
+    SUPPORTED_BAUDRATES,
+    ST3215Bridge,
+    list_serial_ports,
+)
 
 BUNDLE_ROOT = Path(__file__).resolve().parent
 
@@ -928,8 +1040,27 @@ class ServoConnectRequest(BaseModel):
     baudrate: int | None = None
 
 
+class ServoTorqueRequest(BaseModel):
+    enabled: bool
+
+
+class ImuConnectRequest(BaseModel):
+    source: str = "h30"  # "h30", "udp", or "mock"
+    port: str | None = None
+    baudrate: int = DEFAULT_H30_BAUDRATE
+    mount_rpy_deg: str = "0,0,0"
+    udp_port: int = 9870
+
+
+def _parse_rpy(raw: str) -> tuple[float, float, float]:
+    parts = [p.strip() for p in str(raw or "0,0,0").replace(" ", ",").split(",") if p.strip()]
+    if len(parts) != 3:
+        raise ValueError(f"Expected 3 comma-separated angles (roll,pitch,yaw), got {raw!r}.")
+    return (float(parts[0]), float(parts[1]), float(parts[2]))
+
+
 class DeploymentRuntime:
-    """Owns the 50 Hz policy engine, IMU source, and ST3215 servo bridge."""
+    """Owns the 50 Hz policy engine, hot-swappable IMU source, and ST3215 servo bridge."""
 
     def __init__(
         self,
@@ -949,6 +1080,7 @@ class DeploymentRuntime:
         )
 
         self._lock = threading.Lock()
+        self._imu_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._joint_pos = self.engine.idle_pose.copy()
@@ -967,7 +1099,59 @@ class DeploymentRuntime:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
         self.servo.close()
-        self.imu.close()
+        with self._imu_lock:
+            self.imu.close()
+
+    def connect_imu(
+        self,
+        *,
+        source: str,
+        port: str | None = None,
+        baudrate: int = DEFAULT_H30_BAUDRATE,
+        mount_rpy_deg: str = "0,0,0",
+        udp_port: int = 9870,
+    ) -> dict[str, Any]:
+        mode = source.strip().lower()
+        new_imu: ImuSource
+        if mode == "mock":
+            new_imu = MockImuSource()
+        elif mode == "udp":
+            new_imu = UdpImuSource(port=int(udp_port))
+        elif mode == "h30":
+            clean_port = (port or "").strip()
+            if not clean_port:
+                ports = list_serial_ports()
+                if not ports:
+                    raise ValueError("No serial ports found for H30 IMU.")
+                clean_port = str(ports[0]["device"])
+            rpy = _parse_rpy(mount_rpy_deg)
+            bridge = H30ImuBridge(mount_rpy_deg=rpy)
+            bridge.connect(port=clean_port, baudrate=int(baudrate))
+            new_imu = bridge
+        else:
+            raise ValueError(f"Unsupported IMU source {source!r}; expected mock, h30, or udp.")
+
+        with self._imu_lock:
+            old_imu = self.imu
+            self.imu = new_imu
+        try:
+            old_imu.close()
+        except Exception:
+            pass
+        return self.get_state()
+
+    def disconnect_imu(self) -> dict[str, Any]:
+        return self.connect_imu(source="mock")
+
+    def calibrate_imu_gyro(self) -> dict[str, Any]:
+        with self._imu_lock:
+            imu = self.imu
+        if not isinstance(imu, H30ImuBridge):
+            raise RuntimeError("Gyro bias calibration is only supported when H30 USB-Serial IMU is connected.")
+        bias = imu.calibrate_gyro_bias(samples=50, timeout=3.0)
+        state = self.get_state()
+        state["calibrated_gyro_bias_rad_s"] = bias
+        return state
 
     def _control_loop(self) -> None:
         dt = self.engine.control_dt
@@ -981,10 +1165,11 @@ class DeploymentRuntime:
                     break
             next_tick = max(next_tick + dt, time.monotonic())
 
-            g_local, w_local = self.imu.get_imu_observation()
+            with self._imu_lock:
+                imu = self.imu
+            g_local, w_local = imu.get_imu_observation()
             with self._lock:
                 prev_pos = self._joint_pos.copy()
-                # Open-loop / target-tracked joint estimate; replace with servo feedback when desired.
                 targets = self.engine.step(
                     joint_pos=self._joint_pos,
                     joint_vel=self._joint_vel,
@@ -1001,10 +1186,13 @@ class DeploymentRuntime:
                 self.servo.enqueue_all(targets)
 
     def get_state(self) -> dict[str, Any]:
+        with self._imu_lock:
+            imu_status = self.imu.get_status()
         with self._lock:
             return {
                 "object_name": self.engine.object_name,
                 "display_name": self.engine.display_name,
+                "caption": self.engine.manifest.get("caption", ""),
                 "control_hz": self.engine.control_hz,
                 "tick_count": self._tick_count,
                 "actions": list(self.engine.policies.keys()),
@@ -1015,77 +1203,399 @@ class DeploymentRuntime:
                 "actuators": self.engine.actuators,
                 "targets": [round(float(v), 4) for v in self.engine.targets],
                 "idle_pose": [round(float(v), 4) for v in self.engine.idle_pose],
-                "imu": self.imu.get_status(),
+                "imu": imu_status,
                 "servo": self.servo.get_status(),
                 "serial_ports": list_serial_ports(),
+                "supported_servo_baudrates": list(SUPPORTED_BAUDRATES),
+                "default_servo_baudrate": DEFAULT_BAUDRATE,
             }
 
 
-_HTML_PAGE = """<!doctype html>
+_HTML_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <title>ItWalks Real-Robot Playground</title>
-  <style>
-    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; max-width: 1100px; margin: 0 auto; }
-    .card { background: #1e293b; border-radius: 12px; padding: 16px; border: 1px solid #334155; }
-    h1 { max-width: 1100px; margin: 0 auto 16px; font-size: 20px; }
-    h2 { margin: 0 0 12px; font-size: 15px; color: #94a3b8; text-transform: uppercase; letter-spacing: .05em; }
-    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
-    button { background: #334155; color: #f8fafc; border: 1px solid #475569; border-radius: 8px; padding: 10px 14px; cursor: pointer; font-weight: 600; }
-    button.active { background: #2563eb; border-color: #60a5fa; }
-    button.estop { background: #dc2626; border-color: #f87171; }
-    .slider-row { margin-bottom: 10px; }
-    .slider-row label { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px; }
-    input[type=range] { width: 100%; }
-    pre { background: #0b1220; padding: 10px; border-radius: 8px; font-size: 12px; overflow-x: auto; margin: 0; }
-  </style>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ItWalks Hardware Playground</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --card: #1e293b;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 18px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; white-space: nowrap; }
+  .obj-badge {
+    font-size: 12px; padding: 2px 8px; border-radius: 999px;
+    background: #172554; color: var(--accent); border: 1px solid #1d4ed8;
+  }
+  .caption { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pills {
+    display: flex; align-items: center; gap: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  }
+  .pill { padding: 3px 9px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); }
+  .pill.live { border-color: #15803d; color: #86efac; }
+  .pill.policy { border-color: #10b981; background: #064e3b; color: #a7f3d0; }
+  .pill.estop { border-color: #b91c1c; background: #450a0a; color: #fca5a5; }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 410px;
+    gap: 0;
+  }
+  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  .stage { padding: 18px; display: flex; flex-direction: column; gap: 16px; }
+  .sidebar {
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 12px; gap: 8px;
+  }
+  .card h2 {
+    margin: 0; font-size: 12px; font-weight: 700;
+    color: var(--muted); text-transform: uppercase; letter-spacing: .06em;
+  }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button {
+    background: #0f172a; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 12px; cursor: pointer; font-size: 13px; font-weight: 600;
+    transition: background .12s, border-color .12s;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1d4ed8; border-color: #3b82f6; }
+  button.primary:hover { background: #2563eb; }
+  button.action-btn {
+    padding: 11px 16px; font-size: 14px; background: #0f172a;
+    border: 1px solid #475569; user-select: none; -webkit-user-select: none;
+  }
+  button.action-btn.active { background: #059669; border-color: #34d399; color: #ecfdf5; }
+  button.danger { background: #991b1b; border-color: #ef4444; color: #fef2f2; }
+  button.danger:hover { background: #b91c1c; }
+  button.sm { padding: 5px 9px; font-size: 12px; }
+  .kbd {
+    display: inline-block; font-family: ui-monospace, monospace; font-size: 11px;
+    padding: 1px 5px; margin-right: 6px; border-radius: 4px;
+    background: rgba(255,255,255,0.1); color: #cbd5e1;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .field label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .port-row { display: flex; gap: 6px; }
+  select, input[type="text"], input[type="number"] {
+    width: 100%; background: #0f172a; color: var(--text);
+    border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px;
+    font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .slider-row { margin-bottom: 12px; }
+  .slider-row:last-child { margin-bottom: 0; }
+  .slider-label { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .telemetry-grid {
+    display: grid; grid-template-columns: 110px 1fr; gap: 14px; align-items: center;
+  }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 12px; }
+  .kv .k { color: var(--muted); }
+  .ch-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .ch-chip {
+    font-size: 11px; padding: 3px 8px; border-radius: 6px;
+    background: #0f172a; border: 1px solid var(--border);
+  }
+  .ch-chip.on { border-color: #15803d; color: #86efac; }
+  .err {
+    margin-top: 8px; padding: 7px 9px; border-radius: 7px; font-size: 12px;
+    background: #450a0a; border: 1px solid #b91c1c; color: #fecaca; display: none;
+  }
+  .hint { font-size: 11px; color: var(--muted); margin-top: 6px; line-height: 1.4; }
+  label.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+</style>
 </head>
 <body>
-  <h1 id="title">ItWalks Real-Robot Playground</h1>
-  <div class="grid">
+<header>
+  <div class="brand">
+    <h1>ItWalks Playground</h1>
+    <span class="obj-badge" id="obj-badge">loading...</span>
+    <span class="caption" id="caption"></span>
+  </div>
+  <div class="pills">
+    <span class="pill" id="mode-pill">IDLE</span>
+    <span class="pill" id="imu-pill">IMU: mock</span>
+    <span class="pill" id="servo-pill">ST3215: offline</span>
+  </div>
+</header>
+
+<main>
+  <section class="stage">
     <div class="card">
-      <h2>Actions (Hold to Run)</h2>
+      <div class="card-head">
+        <h2>Policy Actions (Hold to Run)</h2>
+        <label class="toggle">
+          <input type="checkbox" id="auto-idle" checked onchange="post('/api/auto-idle', {enabled: this.checked})" />
+          Auto Idle
+        </label>
+      </div>
       <div id="actions" class="btn-row"></div>
       <div class="btn-row" style="margin-top: 12px;">
-        <button onclick="post('/api/idle', {})">Idle Pose (I)</button>
-        <button class="estop" onclick="post('/api/estop', {})">E-STOP / Torque Off (Space)</button>
+        <button onclick="post('/api/idle', {})"><span class="kbd">I</span>Idle Pose</button>
+        <button class="danger" onclick="post('/api/estop', {})"><span class="kbd">Space</span>E-STOP / Torque Off</button>
       </div>
     </div>
+
     <div class="card">
-      <h2>Manual Joint Sliders (rad)</h2>
+      <div class="card-head">
+        <h2>Manual Joint Control</h2>
+        <span class="mono" style="font-size: 11px; color: var(--muted);" id="hz-label">50 Hz</span>
+      </div>
       <div id="sliders"></div>
     </div>
+
     <div class="card">
-      <h2>IMU Telemetry</h2>
-      <pre id="imu">loading...</pre>
-    </div>
-    <div class="card">
-      <h2>ST3215 Servo Bridge</h2>
-      <div class="btn-row" style="margin-bottom: 10px;">
-        <button onclick="post('/api/servo/connect', {})">Connect</button>
-        <button onclick="post('/api/servo/disconnect', {})">Disconnect</button>
+      <div class="card-head">
+        <h2>Live IMU Attitude &amp; Gravity</h2>
+        <span class="mono" style="font-size: 11px; color: var(--muted);" id="imu-rate">0.0 Hz</span>
       </div>
-      <pre id="servo">loading...</pre>
+      <div class="telemetry-grid">
+        <svg id="att-svg" viewBox="-55 -55 110 110" width="106" height="106" style="background:#0f172a;border-radius:50%;border:1px solid #334155;">
+          <circle cx="0" cy="0" r="46" fill="none" stroke="#1e293b" stroke-width="1"/>
+          <line x1="-46" y1="0" x2="46" y2="0" stroke="#334155" stroke-width="1"/>
+          <line x1="0" y1="-46" x2="0" y2="46" stroke="#334155" stroke-width="1"/>
+          <line id="g-line" x1="0" y1="0" x2="0" y2="0" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+          <circle id="g-dot" cx="0" cy="0" r="6" fill="#22c55e"/>
+        </svg>
+        <div class="kv mono">
+          <span class="k">source</span><span id="imu-src">-</span>
+          <span class="k">upright</span><span id="imu-up">-</span>
+          <span class="k">gravity_local</span><span id="imu-g">-</span>
+          <span class="k">ang_vel_local</span><span id="imu-w">-</span>
+          <span class="k">frames / errs</span><span id="imu-frames">-</span>
+        </div>
+      </div>
     </div>
-  </div>
+  </section>
+
+  <aside class="sidebar">
+    <div class="card">
+      <div class="card-head">
+        <h2>ST3215-HS Servo Bridge</h2>
+        <button class="sm" onclick="refreshPorts()">&#8635; Ports</button>
+      </div>
+      <div class="field">
+        <label>Serial Device</label>
+        <select id="servo-port"></select>
+      </div>
+      <div class="row-2">
+        <div class="field">
+          <label>Transport</label>
+          <select id="servo-transport">
+            <option value="esp32_s3">esp32_s3 (USB CDC)</option>
+            <option value="usb_ttl">usb_ttl (scservo_sdk)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Bus Baud</label>
+          <select id="servo-baud">
+            <option value="1000000" selected>1000000</option>
+            <option value="500000">500000</option>
+            <option value="250000">250000</option>
+            <option value="115200">115200</option>
+          </select>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="primary sm" onclick="connectServo()">Connect</button>
+        <button class="sm" onclick="post('/api/servo/disconnect', {})">Disconnect</button>
+        <button class="sm" onclick="post('/api/servo/torque', {enabled: false})">Torque Off</button>
+        <button class="sm" onclick="post('/api/servo/torque', {enabled: true})">Torque On</button>
+      </div>
+      <div class="ch-list mono" id="servo-channels"></div>
+      <div class="err" id="servo-err"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>IMU Bridge</h2>
+        <button class="sm" onclick="refreshPorts()">&#8635; Ports</button>
+      </div>
+      <div class="field">
+        <label>IMU Source</label>
+        <select id="imu-source" onchange="syncImuForm()">
+          <option value="h30">H30 USB-Serial (Yesense 0x59 0x53)</option>
+          <option value="udp">UDP (ROS 2 / Wi-Fi forwarder)</option>
+          <option value="mock">Mock (upright dry-run)</option>
+        </select>
+      </div>
+      <div id="imu-h30-fields">
+        <div class="field">
+          <label>Serial Device</label>
+          <select id="imu-port"></select>
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label>Baudrate</label>
+            <select id="imu-baud">
+              <option value="460800" selected>460800</option>
+              <option value="921600">921600</option>
+              <option value="230400">230400</option>
+              <option value="115200">115200</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Mount RPY (deg)</label>
+            <input type="text" id="imu-rpy" value="0,0,0" />
+          </div>
+        </div>
+      </div>
+      <div id="imu-udp-fields" style="display:none;">
+        <div class="field">
+          <label>UDP Listen Port</label>
+          <input type="number" id="imu-udp-port" value="9870" min="1" max="65535" />
+        </div>
+        <div class="hint mono">python3 runtime/ros2_imu_bridge.py --topic /imu/data --udp-port 9870</div>
+      </div>
+      <div class="btn-row" style="margin-top: 8px;">
+        <button class="primary sm" onclick="connectImu()">Connect IMU</button>
+        <button class="sm" onclick="post('/api/imu/disconnect', {})">Disconnect</button>
+        <button class="sm" onclick="calibrateImu()">Calibrate Gyro</button>
+      </div>
+      <div class="err" id="imu-err"></div>
+    </div>
+  </aside>
+</main>
+
 <script>
-async function post(url, body) {
-  await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
-}
 let initialized = false;
+let actionList = [];
+
+async function post(url, body, errElId) {
+  if (errElId) { const el = document.getElementById(errElId); el.style.display = 'none'; }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && errElId) {
+    const el = document.getElementById(errElId);
+    el.textContent = data.detail || ('HTTP ' + res.status);
+    el.style.display = 'block';
+  }
+  return data;
+}
+
+function populatePortSelect(selectId, ports) {
+  const sel = document.getElementById(selectId);
+  const prev = sel.value;
+  sel.innerHTML = '';
+  if (!ports || ports.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '(no serial devices detected)';
+    sel.appendChild(opt);
+    return;
+  }
+  ports.forEach((p) => {
+    const opt = document.createElement('option');
+    opt.value = p.device;
+    opt.textContent = p.description ? `${p.device} — ${p.description}` : p.device;
+    sel.appendChild(opt);
+  });
+  if (prev && ports.some((p) => p.device === prev)) sel.value = prev;
+}
+
+async function refreshPorts() {
+  const res = await fetch('/api/ports');
+  const data = await res.json();
+  populatePortSelect('servo-port', data.ports);
+  populatePortSelect('imu-port', data.ports);
+}
+
+function syncImuForm() {
+  const src = document.getElementById('imu-source').value;
+  document.getElementById('imu-h30-fields').style.display = src === 'h30' ? 'block' : 'none';
+  document.getElementById('imu-udp-fields').style.display = src === 'udp' ? 'block' : 'none';
+}
+
+function connectServo() {
+  post('/api/servo/connect', {
+    port: document.getElementById('servo-port').value || null,
+    transport: document.getElementById('servo-transport').value,
+    baudrate: parseInt(document.getElementById('servo-baud').value, 10),
+  }, 'servo-err');
+}
+
+function connectImu() {
+  post('/api/imu/connect', {
+    source: document.getElementById('imu-source').value,
+    port: document.getElementById('imu-port').value || null,
+    baudrate: parseInt(document.getElementById('imu-baud').value, 10),
+    mount_rpy_deg: document.getElementById('imu-rpy').value,
+    udp_port: parseInt(document.getElementById('imu-udp-port').value, 10),
+  }, 'imu-err');
+}
+
+function calibrateImu() {
+  post('/api/imu/calibrate', {}, 'imu-err');
+}
+
 async function poll() {
   const res = await fetch('/api/state');
   const st = await res.json();
-  document.getElementById('title').textContent = `${st.display_name} (${st.object_name}) — ${st.control_hz.toFixed(0)} Hz`;
+  document.getElementById('obj-badge').textContent = st.object_name;
+  document.getElementById('caption').textContent = st.display_name;
+  document.getElementById('hz-label').textContent = `${st.control_hz.toFixed(0)} Hz loop`;
+
   if (!initialized) {
     initialized = true;
+    actionList = st.actions;
+    populatePortSelect('servo-port', st.serial_ports);
+    populatePortSelect('imu-port', st.serial_ports);
     const actDiv = document.getElementById('actions');
-    st.actions.forEach((name) => {
+    st.actions.forEach((name, idx) => {
       const b = document.createElement('button');
-      b.textContent = name;
+      b.className = 'action-btn';
       b.id = 'act-' + name;
+      b.innerHTML = `<span class="kbd">${idx + 1}</span>${name}`;
       b.onpointerdown = () => post('/api/action', { name });
       b.onpointerup = () => post('/api/action', { name: null });
       b.onpointerleave = () => { if (b.classList.contains('active')) post('/api/action', { name: null }); };
@@ -1095,12 +1605,30 @@ async function poll() {
     st.actuators.forEach((a, i) => {
       const row = document.createElement('div');
       row.className = 'slider-row';
-      row.innerHTML = `<label><span>${a.joint}</span><span id="val-${i}">0.00</span></label>`
+      row.innerHTML = `<div class="slider-label"><span>${a.joint}</span><span class="mono" id="val-${i}">0.000 rad</span></div>`
         + `<input id="sl-${i}" type="range" min="${a.ctrl_low}" max="${a.ctrl_high}" step="0.01" value="${st.targets[i]}" />`;
       slDiv.appendChild(row);
       row.querySelector('input').oninput = (e) => post('/api/targets', { index: i, value: parseFloat(e.target.value) });
     });
+    syncImuForm();
   }
+
+  document.getElementById('auto-idle').checked = !!st.auto_idle;
+  const modePill = document.getElementById('mode-pill');
+  if (st.estopped) {
+    modePill.textContent = 'E-STOP';
+    modePill.className = 'pill estop';
+  } else if (st.active_action) {
+    modePill.textContent = `POLICY · ${st.active_action}`;
+    modePill.className = 'pill policy';
+  } else if (st.idle_returning) {
+    modePill.textContent = 'IDLE…';
+    modePill.className = 'pill live';
+  } else {
+    modePill.textContent = 'LIVE · IDLE';
+    modePill.className = 'pill live';
+  }
+
   st.actions.forEach((name) => {
     const b = document.getElementById('act-' + name);
     if (b) b.classList.toggle('active', st.active_action === name);
@@ -1108,18 +1636,61 @@ async function poll() {
   st.targets.forEach((v, i) => {
     const el = document.getElementById('val-' + i);
     const sl = document.getElementById('sl-' + i);
-    if (el) el.textContent = v.toFixed(3);
+    if (el) el.textContent = `${v >= 0 ? '+' : ''}${v.toFixed(3)} rad (${(v * 57.2958).toFixed(1)}°)`;
     if (sl && document.activeElement !== sl) sl.value = v;
   });
-  document.getElementById('imu').textContent = JSON.stringify(st.imu, null, 2);
-  document.getElementById('servo').textContent = JSON.stringify({
-    connected: st.servo.connected, port: st.servo.port, online: st.servo.online_count, tx: st.servo.tx_count, err: st.servo.last_error
-  }, null, 2);
+
+  const imu = st.imu || {};
+  const imuPill = document.getElementById('imu-pill');
+  imuPill.textContent = `IMU: ${imu.source || 'mock'} (${imu.connected ? 'ok' : 'wait'})`;
+  imuPill.className = imu.connected ? 'pill live' : 'pill';
+  document.getElementById('imu-src').textContent = imu.port ? `${imu.source} (${imu.port})` : (imu.listen ? `${imu.source} (${imu.listen})` : (imu.source || '-'));
+  document.getElementById('imu-up').textContent = imu.upright !== undefined ? Number(imu.upright).toFixed(3) : '-';
+  document.getElementById('imu-g').textContent = imu.gravity_local ? '[' + imu.gravity_local.map((x) => Number(x).toFixed(3)).join(', ') + ']' : '-';
+  document.getElementById('imu-w').textContent = imu.ang_vel_local ? '[' + imu.ang_vel_local.map((x) => Number(x).toFixed(3)).join(', ') + '] rad/s' : '-';
+  document.getElementById('imu-frames').textContent = `${imu.frames ?? 0} / ${imu.checksum_errors ?? 0}`;
+  document.getElementById('imu-rate').textContent = `${Number(imu.hz || 0).toFixed(1)} Hz`;
+  if (imu.gravity_local && imu.gravity_local.length === 3) {
+    const gx = Math.max(-1, Math.min(1, imu.gravity_local[0])) * 40;
+    const gy = Math.max(-1, Math.min(1, imu.gravity_local[1])) * 40;
+    document.getElementById('g-line').setAttribute('x2', gx.toFixed(1));
+    document.getElementById('g-line').setAttribute('y2', gy.toFixed(1));
+    document.getElementById('g-dot').setAttribute('cx', gx.toFixed(1));
+    document.getElementById('g-dot').setAttribute('cy', gy.toFixed(1));
+    document.getElementById('g-dot').setAttribute('fill', (imu.upright ?? 1) > 0.7 ? '#22c55e' : '#ef4444');
+  }
+
+  const sv = st.servo || {};
+  const svPill = document.getElementById('servo-pill');
+  svPill.textContent = sv.connected ? `ST3215: ${sv.online_count}/${sv.enabled_count} online` : 'ST3215: offline';
+  svPill.className = sv.connected ? 'pill live' : 'pill';
+  const chDiv = document.getElementById('servo-channels');
+  chDiv.innerHTML = '';
+  (sv.channels || []).forEach((ch) => {
+    const span = document.createElement('span');
+    span.className = 'ch-chip' + (ch.online ? ' on' : '');
+    span.textContent = `ID ${ch.servo_id} ${ch.role} (${ch.offset_deg}°)`;
+    chDiv.appendChild(span);
+  });
 }
+
 window.addEventListener('keydown', (e) => {
-  if (e.code === 'Space') { e.preventDefault(); post('/api/estop', {}); }
-  if (e.key === 'i' || e.key === 'I') { post('/api/idle', {}); }
+  if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+  if (e.code === 'Space') { e.preventDefault(); post('/api/estop', {}); return; }
+  if (e.key === 'i' || e.key === 'I') { post('/api/idle', {}); return; }
+  const idx = parseInt(e.key, 10) - 1;
+  if (!e.repeat && idx >= 0 && idx < actionList.length) {
+    post('/api/action', { name: actionList[idx] });
+  }
 });
+window.addEventListener('keyup', (e) => {
+  if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+  const idx = parseInt(e.key, 10) - 1;
+  if (idx >= 0 && idx < actionList.length) {
+    post('/api/action', { name: null });
+  }
+});
+
 setInterval(poll, 100);
 poll();
 </script>
@@ -1137,11 +1708,15 @@ def create_app(runtime: DeploymentRuntime) -> FastAPI:
         finally:
             runtime.stop()
 
-    app = FastAPI(title="ItWalks Real-Robot Playground", lifespan=lifespan)
+    app = FastAPI(title="ItWalks Hardware Playground", lifespan=lifespan)
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return _HTML_PAGE
+
+    @app.get("/api/ports")
+    def get_ports() -> dict[str, Any]:
+        return {"ports": list_serial_ports()}
 
     @app.get("/api/state")
     def get_state() -> dict[str, Any]:
@@ -1185,6 +1760,30 @@ def create_app(runtime: DeploymentRuntime) -> FastAPI:
             runtime.servo.set_torque(False)
         return runtime.get_state()
 
+    @app.post("/api/imu/connect")
+    def imu_connect(req: ImuConnectRequest) -> dict[str, Any]:
+        try:
+            return runtime.connect_imu(
+                source=req.source,
+                port=req.port,
+                baudrate=req.baudrate,
+                mount_rpy_deg=req.mount_rpy_deg,
+                udp_port=req.udp_port,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/imu/disconnect")
+    def imu_disconnect() -> dict[str, Any]:
+        return runtime.disconnect_imu()
+
+    @app.post("/api/imu/calibrate")
+    def imu_calibrate() -> dict[str, Any]:
+        try:
+            return runtime.calibrate_imu_gyro()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/servo/connect")
     def servo_connect(req: ServoConnectRequest) -> dict[str, Any]:
         port = (req.port or "").strip()
@@ -1207,6 +1806,14 @@ def create_app(runtime: DeploymentRuntime) -> FastAPI:
         runtime.servo.disconnect(disable_torque=True)
         return runtime.get_state()
 
+    @app.post("/api/servo/torque")
+    def servo_torque(req: ServoTorqueRequest) -> dict[str, Any]:
+        try:
+            runtime.servo.set_torque(req.enabled)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return runtime.get_state()
+
     return app
 
 
@@ -1217,24 +1824,28 @@ def main() -> None:
     parser.add_argument("--imu", choices=["mock", "h30", "udp"], default="mock")
     parser.add_argument("--imu-port", default=None, help="USB serial port for --imu h30.")
     parser.add_argument("--imu-baud", type=int, default=DEFAULT_H30_BAUDRATE)
+    parser.add_argument("--mount-rpy", default="0,0,0", help="IMU mount rotation 'roll,pitch,yaw' deg.")
     parser.add_argument("--udp-port", type=int, default=9870, help="UDP port for --imu udp.")
+    parser.add_argument("--no-open", action="store_true", help="Do not auto-open browser window.")
     args = parser.parse_args()
 
-    imu: ImuSource
-    if args.imu == "h30":
-        if not args.imu_port:
-            raise SystemExit("Pass --imu-port /dev/... when using --imu h30.")
-        bridge = H30ImuBridge()
-        bridge.connect(port=args.imu_port, baudrate=args.imu_baud)
-        imu = bridge
-    elif args.imu == "udp":
-        imu = UdpImuSource(port=args.udp_port)
-    else:
-        imu = MockImuSource()
+    runtime = DeploymentRuntime(BUNDLE_ROOT)
+    if args.imu != "mock":
+        runtime.connect_imu(
+            source=args.imu,
+            port=args.imu_port,
+            baudrate=args.imu_baud,
+            mount_rpy_deg=args.mount_rpy,
+            udp_port=args.udp_port,
+        )
 
-    runtime = DeploymentRuntime(BUNDLE_ROOT, imu_source=imu)
+    url = f"http://{args.host}:{args.port}/"
+    print(f"[ItWalks Hardware Playground] Serving '{runtime.engine.display_name}' at {url}", flush=True)
+    if not args.no_open:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
     app = create_app(runtime)
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

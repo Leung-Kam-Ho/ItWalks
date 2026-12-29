@@ -780,10 +780,20 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
         api = app_mod.create_app(rt)
         with TestClient(api) as client:
             assert client.get("/").status_code == 200
+            ports_res = client.get("/api/ports")
+            assert ports_res.status_code == 200
+            assert isinstance(ports_res.json()["ports"], list)
+
             st0 = client.get("/api/state").json()
             assert st0["object_name"] == "laptop"
             assert st0["actions"] == ["default"]
             assert st0["active_action"] is None
+
+            # Switch IMU source live via API (mock -> udp -> disconnect back to mock).
+            st_udp = client.post("/api/imu/connect", json={"source": "udp", "udp_port": 0}).json()
+            assert st_udp["imu"]["source"] == "udp"
+            st_disc = client.post("/api/imu/disconnect", json={}).json()
+            assert st_disc["imu"]["source"] == "mock"
 
             st1 = client.post("/api/action", json={"name": "default"}).json()
             assert st1["active_action"] == "default"
@@ -796,6 +806,10 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
 
             st4 = client.post("/api/estop", json={}).json()
             assert st4["estopped"] is True
+
+        # Verify pyproject.toml exposes the `playground` console script entrypoint.
+        pyproject_text = (bundle_dir / "pyproject.toml").read_text(encoding="utf-8")
+        assert 'playground = "app:main"' in pyproject_text
 
         # Verify bundled H30 Yesense frame parser decodes an upright quaternion cleanly.
         import struct

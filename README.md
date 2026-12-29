@@ -413,12 +413,14 @@ uv run itwalks export real_desk_lamp --bundle --git-init --out exports/real_desk
 # 2. Run the exported real-robot playground (zero MuJoCo / PyTorch required)
 cd exports/real_desk_lamp_bundle
 uv sync
-uv run python app.py                                              # Dry-run (mock IMU + servos)
-uv run python app.py --imu h30 --imu-port /dev/cu.usbserial-...   # Direct Wheeltec/Yesense H30 USB-TTL (no ROS)
+uv run playground   # Opens the Playground UI — select ST3215 & IMU serial ports live in the sidebar!
+
+# Or connect an IMU directly on startup:
+uv run playground --imu h30 --imu-port /dev/cu.usbserial-...   # Direct Wheeltec/Yesense H30 USB-TTL (no ROS)
 
 # Or keep your existing ROS 2 H30 node and forward /imu/data -> localhost UDP:
 python3 runtime/ros2_imu_bridge.py --topic /imu/data --udp-port 9870
-uv run python app.py --imu udp --udp-port 9870
+uv run playground --imu udp --udp-port 9870
 
 # 3. Later, after retraining in ItWalks, refresh only policies/ & manifest.json without overwriting app.py/runtime/:
 uv run itwalks export real_desk_lamp --bundle --policies-only --out <path-to-your-robot-repo>
