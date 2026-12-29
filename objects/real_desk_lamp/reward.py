@@ -35,10 +35,16 @@ ST3215_NOLOAD_RAD_S = 106.0 * 2.0 * math.pi / 60.0  # 11.1003 rad/s
 ST3215_CONT_TORQUE = 0.30 * ST3215_STALL_TORQUE     # 0.588 N·m
 # Per-joint thermal priority: tighter discipline on thermally bottlenecked lower_arm,
 # freer vertical whip impulse on upper_arm (which has spare RMS headroom).
-JOINT_THERM_WEIGHTS = np.array([1.82, 0.55, 0.50], dtype=np.float64)
+JOINT_THERM_WEIGHTS = np.array([2.35, 0.55, 0.50], dtype=np.float64)
 
-# Local unit vector along cone_shade_1's open mouth / bulb optical axis.
+# Local unit vector along cone_shade_1's open mouth / bulb optical axis, plus exact
+# analytical cone-rim / collar circles in cone_shade_1's local frame (0.00 mm error vs STL).
 BULB_AXIS_LOCAL = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+SHADE_RIM_CENTER = np.array([0.006, 0.006, 0.080], dtype=np.float64)
+SHADE_RIM_RADIUS = 0.054
+SHADE_COLLAR_CENTER = np.array([0.006, 0.006, 0.000], dtype=np.float64)
+SHADE_COLLAR_RADIUS = 0.019
+MIN_SHADE_RIM_CLEARANCE = 0.115  # meters: flat-desk & world cone rim floor (>= 115 mm)
 
 # Rigid sub-bodies rigidly welded to base_link via fixed joints.
 BASE_BODY_NAMES = (
@@ -54,9 +60,9 @@ BASE_BODY_NAMES = (
 # tuned for ultra-low static gravity torque at rest, deep spring coil at crouch, explosive launch,
 # high-clearance mid-air tuck, and level forward gaze (+X).
 Q_STAND = np.array([-0.12, 0.55, -1.55], dtype=np.float64)
-Q_CROUCH = np.array([-0.25, 0.70, -1.58], dtype=np.float64)
+Q_CROUCH = np.array([-0.25, 0.62, -1.55], dtype=np.float64)
 Q_HOP = np.array([-0.08, -1.08, -0.45], dtype=np.float64)
-Q_TUCK = np.array([0.15, 0.45, -1.55], dtype=np.float64)
+Q_TUCK = np.array([0.05, 0.35, -1.50], dtype=np.float64)
 Q_LAND = np.array([-0.10, 0.45, -1.48], dtype=np.float64)
 POSE_WEIGHTS = np.array([0.65, 1.35, 0.75], dtype=np.float64)
 
@@ -115,12 +121,46 @@ def _pose_reward(q: np.ndarray, q_target: np.ndarray, scale: float) -> float:
     return scale * (max(0.0, 1.0 - weighted_dist / 2.2) - 0.30 * weighted_sq)
 
 
+def _shade_rim_clearances(
+    base_pos: np.ndarray,
+    base_rot: np.ndarray,
+    shade_pos: np.ndarray,
+    shade_rot: np.ndarray,
+) -> tuple[float, float]:
+    """Return ``(rim_z_world, rim_z_base)`` for the lowest point on ``cone_shade_1``.
+
+    ``rim_z_base`` measures height above the silicone foot plane in the base's own
+    frame, so backward pitch in mid-air cannot mask a low head tuck that would hit a
+    flat or forward-tilted physical desk.
+    """
+    n_world = shade_rot[2, :]
+    xy_world = float(math.hypot(float(n_world[0]), float(n_world[1])))
+    rim_world = float(shade_pos[2]) + min(
+        float(np.dot(SHADE_RIM_CENTER, n_world)) - SHADE_RIM_RADIUS * xy_world,
+        float(np.dot(SHADE_COLLAR_CENTER, n_world)) - SHADE_COLLAR_RADIUS * xy_world,
+    )
+
+    up_in_base = base_rot[:, 2]
+    rel_z_origin = float(np.dot(shade_pos - base_pos, up_in_base)) + BASE_REST_Z
+    n_base = shade_rot.T @ up_in_base
+    xy_base = float(math.hypot(float(n_base[0]), float(n_base[1])))
+    rim_base = rel_z_origin + min(
+        float(np.dot(SHADE_RIM_CENTER, n_base)) - SHADE_RIM_RADIUS * xy_base,
+        float(np.dot(SHADE_COLLAR_CENTER, n_base)) - SHADE_COLLAR_RADIUS * xy_base,
+    )
+    return rim_world, rim_base
+
+
 def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     """Reward buoyant 1 Hz Luxo Jr. hopping strictly inside ST3215-HS (12V) servo limits."""
     base_bid, base_bids, shade_bid, floor_gid = _get_body_ids(ctx.model, ctx.obj_slice.prefix)
-    base_z = float(ctx.data.xpos[base_bid, 2])
-    shade_z = float(ctx.data.xpos[shade_bid, 2])
+    base_pos = ctx.data.xpos[base_bid]
+    base_rot = ctx.data.xmat[base_bid].reshape(3, 3)
+    base_z = float(base_pos[2])
+    shade_pos = ctx.data.xpos[shade_bid]
+    shade_z = float(shade_pos[2])
     shade_rot = ctx.data.xmat[shade_bid].reshape(3, 3)
+    rim_z_world, rim_z_base = _shade_rim_clearances(base_pos, base_rot, shade_pos, shade_rot)
     bulb_dir = shade_rot @ BULB_AXIS_LOCAL
     bulb_fwd_cos = float(bulb_dir[0])
     clearance = max(0.0, base_z - BASE_REST_Z)
@@ -350,15 +390,15 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     joint_vel_cost = 0.022 * min(joint_vel_sq, 40.0)
     torque_cost = 0.14 * torque_sq
     # Soft safety guard keeping joints well inside the verified 0-STL-collision envelope
-    # and keeping the cone shade well above the base foot even when grounded on a real desk.
+    # and keeping the lowest yellow cone rim >= 115 mm above both world floor and base plane
+    # so the physical shade never strikes the desk even under forward pitch or servo sag.
     self_coll_guard = (
         4.0 * max(0.0, float(q[0]) - 0.72) + 4.0 * max(0.0, float(q[2]) - 0.15)
         if q.size >= 3
         else 0.0
     )
-    shade_rel_z = shade_z - base_z
-    shade_low = max(0.0, 0.145 - shade_rel_z)
-    shade_clear_guard = 35.0 * shade_low + 400.0 * (shade_low * shade_low)
+    rim_low = max(0.0, MIN_SHADE_RIM_CLEARANCE - min(rim_z_world, rim_z_base))
+    shade_clear_guard = 45.0 * rim_low + 600.0 * (rim_low * rim_low)
 
     reward = float(
         phase_reward
@@ -387,6 +427,8 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             "roll_sin": roll_sin,
             "base_z": base_z,
             "shade_z": shade_z,
+            "rim_z_world": rim_z_world,
+            "rim_z_base": rim_z_base,
             "bulb_fwd_cos": bulb_fwd_cos,
             "base_in_air": float(base_in_air),
             "non_base_contact": float(non_base_contact),

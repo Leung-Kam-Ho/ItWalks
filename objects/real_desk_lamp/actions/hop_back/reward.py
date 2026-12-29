@@ -21,6 +21,9 @@ import mujoco
 import numpy as np
 
 from itwalks.rewards import RewardContext
+from itwalks.scene_builder import ObjectSlice
+
+Q_IDLE = np.array([-0.30, 0.55, -1.37], dtype=np.float64)
 
 GAIT_PERIOD_SEC = 1.0 / 1.20  # Matches 1.2 Hz primary phase clock ([1.2, 2.4] Hz)
 CROUCH_PHASE_END = 0.18       # Coiled anticipation crouch [0.00, 0.18) (~150 ms)
@@ -72,6 +75,28 @@ POSE_WEIGHTS = np.array([0.65, 1.30, 0.75], dtype=np.float64)
 HOP_POSE_WEIGHTS = np.array([0.12, 1.45, 0.55], dtype=np.float64)
 
 _BODY_ID_CACHE: dict[tuple[int, str], tuple[int, frozenset[int], int, int]] = {}
+
+
+def reset_state(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    obj_slice: ObjectSlice,
+    np_random: np.random.Generator,
+) -> None:
+    """Spawn half of episodes at the playground idle pose so hop_back is stable from idle."""
+    if float(np_random.random()) < 0.5:
+        q_init = np.clip(
+            Q_IDLE + np_random.uniform(-0.04, 0.04, size=3),
+            CTRL_LO + 0.02,
+            CTRL_HI - 0.02,
+        )
+        for idx, qadr in enumerate(obj_slice.joint_qpos_adrs):
+            if idx < q_init.size:
+                data.qpos[qadr] = float(q_init[idx])
+        for idx, aid in enumerate(obj_slice.actuator_ids):
+            if idx < q_init.size:
+                data.ctrl[aid] = float(q_init[idx])
+        mujoco.mj_forward(model, data)
 
 
 def _get_body_ids(model: mujoco.MjModel, prefix: str) -> tuple[int, frozenset[int], int, int]:
@@ -299,7 +324,8 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     if phase < CROUCH_PHASE_END:
         if sim_t < GAIT_PERIOD_SEC * CROUCH_PHASE_END:
             ramp = _smoothstep(sim_t / (GAIT_PERIOD_SEC * CROUCH_PHASE_END))
-            q_target = (1.0 - ramp) * Q_ZERO + ramp * Q_STAND
+            q_start = Q_IDLE if (q.size >= 3 and float(q[2]) < -0.6) else Q_ZERO
+            q_target = (1.0 - ramp) * q_start + ramp * Q_STAND
             crouch_pose_bonus = _pose_reward(q, q_target, scale=1.60)
         else:
             u = min(1.0, phase / (CROUCH_PHASE_END * 0.85))

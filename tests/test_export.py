@@ -809,8 +809,12 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
                 assert st0["object_name"] == "laptop"
                 assert st0["sim_available"] is True
                 assert st0["mode"] == "sim"
+                assert st0["servo"]["sync_source"] == "sim_pos"
                 assert st0["actions"] == ["default"]
                 assert st0["active_action"] is None
+
+                assert client.post("/api/servo/sync-source", json={"sync_source": "target"}).json()["servo"]["sync_source"] == "target"
+                assert client.post("/api/servo/sync-source", json={"sync_source": "sim_pos"}).json()["servo"]["sync_source"] == "sim_pos"
 
                 assert client.post("/api/camera", json={"preset": "front"}).status_code == 200
                 assert client.post("/api/mode", json={"mode": "hardware"}).json()["mode"] == "hardware"

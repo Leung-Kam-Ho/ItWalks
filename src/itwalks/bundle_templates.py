@@ -115,8 +115,9 @@ The browser UI opens at `http://127.0.0.1:8765` with a full-bleed 3D MuJoCo view
 - **Mode toggle** switches between **Sim Physics** (full 50 Hz MuJoCo physics) and **Real IMU Mirror** (policy runs from your connected H30 or UDP IMU while the 3D view mirrors live joint targets and tilt).
 - **Policy Actions** provides hold-to-run buttons with hotkeys `1` through `9`, an **Auto Idle** toggle, **Idle Pose (`I`)**, and **E-STOP (`Space`)** to stop actions and disable servo torque.
 - **Joint Sliders** moves individual joints manually inside `ctrl_low` and `ctrl_high`.
-- **ST3215-HS Servo Bridge** lets you refresh and pick a serial device, choose `esp32_s3` or `usb_ttl` transport and bus baudrate, connect or disconnect, and toggle holding torque.
+- **ST3215-HS Servo Bridge** lets you refresh and pick a serial device (auto-selecting ESP32-S3 USB CDC ports), choose `esp32_s3` or `usb_ttl` transport, bus baudrate, and **Command Stream** (`PD-filtered qpos` default vs. `Raw policy target`), connect or disconnect, and toggle holding torque.
 - **IMU Bridge & Attitude** displays live `upright`, `gravity_local`, `ang_vel_local`, and packet rate. Switch live between **H30 USB-Serial** (serial device, baudrate, **Mount RPY**, and **Zero Level & Gyro**), **UDP**, and **Mock**.
+- **Mobile touch UI** automatically adapts on phones and tablets with a sticky 3D viewport, thumb-sized hold-to-run action pads, and one-tap **Idle Pose** / **E-STOP** (start with `--host 0.0.0.0 --no-open` to control from a phone on the same Wi-Fi).
 
 ## CLI options
 
@@ -932,11 +933,17 @@ class H30ImuBridge:
     def connect(self, port: str, baudrate: int = DEFAULT_H30_BAUDRATE) -> dict[str, Any]:
         self.disconnect()
         if self._serial_factory is not None:
-            ser = self._serial_factory(port, int(baudrate), 0.05)
+            ser = self._serial_factory(port, int(baudrate), 0.005)
         else:
             import serial
 
-            ser = serial.Serial(port=port, baudrate=int(baudrate), timeout=0.05)
+            ser = serial.Serial(port=port, baudrate=int(baudrate), timeout=0.005)
+        reset_fn = getattr(ser, "reset_input_buffer", None)
+        if callable(reset_fn):
+            try:
+                reset_fn()
+            except OSError:
+                pass
         with self._lock:
             self._ser = ser
             self._port = port
@@ -973,7 +980,8 @@ class H30ImuBridge:
             if ser is None:
                 break
             try:
-                raw = ser.read(256)
+                waiting = int(getattr(ser, "in_waiting", 0) or 0)
+                raw = ser.read(max(1, min(waiting, 4096)))
             except OSError as exc:
                 with self._lock:
                     self._last_error = str(exc)
@@ -1527,6 +1535,7 @@ class BundleSimViewer:
         # Align body tilt with measured gravity_local (yaw=0) so real tilting shows in 3D.
         g = np.asarray(gravity_local, dtype=np.float64)
         g_norm = float(np.linalg.norm(g))
+        tilt_sin = 0.0
         if g_norm > 1e-6:
             gx, gy, gz = g / g_norm
             roll = math.atan2(-gy, -gz)
@@ -1534,9 +1543,11 @@ class BundleSimViewer:
             cr, sr = math.cos(roll / 2.0), math.sin(roll / 2.0)
             cp, sp = math.cos(pitch / 2.0), math.sin(pitch / 2.0)
             self.data.qpos[3:7] = [cr * cp, sr * cp, cr * sp, -sr * sp]
+            tilt_sin = math.hypot(gx, gy)
         self.data.qpos[0] = 0.0
         self.data.qpos[1] = 0.0
-        self.data.qpos[2] = float(self.manifest.get("spawn_z", 0.05))
+        # Lift base slightly as tilt approaches 90 deg so the tilted body stays visible above the floor.
+        self.data.qpos[2] = float(self.manifest.get("spawn_z", 0.05)) + 0.08 * tilt_sin
         mujoco.mj_forward(self.model, self.data)
 
     def joint_inertia_diag(self) -> np.ndarray:
@@ -1639,6 +1650,10 @@ class ServoTorqueRequest(BaseModel):
     enabled: bool
 
 
+class ServoSyncSourceRequest(BaseModel):
+    sync_source: str  # "sim_pos" (PD-filtered qpos) or "target" (raw policy setpoint)
+
+
 class ImuConnectRequest(BaseModel):
     source: str = "h30"  # "h30", "udp", or "mock"
     port: str | None = None
@@ -1683,6 +1698,10 @@ class DeploymentRuntime:
             joint_labels=joint_names,
             default_offsets_deg=offsets_seq,
         )
+        # Default to PD-filtered joint positions so stiff physical ST3215 servos track the
+        # smooth actuator trajectory from MuJoCo/ServoDynamicsEstimator instead of snapping
+        # directly to raw soft-PD policy setpoints.
+        self.servo.configure(sync_source="sim_pos")
 
         self._lock = threading.Lock()
         self._imu_lock = threading.Lock()
@@ -1791,9 +1810,14 @@ class DeploymentRuntime:
 
             self._tick_count += 1
             estopped = self.engine.estopped
+            servo_cmd = (
+                self._joint_pos.copy()
+                if self.servo.sync_source == "sim_pos"
+                else targets.copy()
+            )
 
         if not estopped and self.servo.connected:
-            self.servo.enqueue_all(targets)
+            self.servo.enqueue_all(servo_cmd)
 
     def publish_frame(self) -> bytes | None:
         if self.sim is None:
@@ -1904,7 +1928,7 @@ _HTML_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 <title>ItWalks Playground</title>
 <style>
   :root {
@@ -1962,8 +1986,30 @@ _HTML_PAGE = r"""<!doctype html>
     min-height: 0;
   }
   @media (max-width: 960px) {
-    body { height: auto; overflow: auto; }
-    main { grid-template-columns: 1fr; }
+    body { height: auto; min-height: 100dvh; overflow-y: auto; -webkit-tap-highlight-color: transparent; }
+    header { padding: 8px 12px; flex-wrap: wrap; gap: 6px; }
+    .brand h1 { font-size: 14px; }
+    .caption, .kbd { display: none; }
+    .pills { gap: 5px; font-size: 11px; flex-wrap: wrap; }
+    .pill { padding: 2px 7px; }
+    main { grid-template-columns: 1fr; flex: none; }
+    .stage { position: sticky; top: 0; z-index: 20; border-bottom: 1px solid var(--border); }
+    .viewport-wrap { height: 34vh; min-height: 200px; max-height: 300px; touch-action: none; }
+    .cam-bar { bottom: 8px; left: 8px; right: 8px; gap: 5px; flex-wrap: wrap; }
+    .cam-bar .group { gap: 4px; }
+    .cam-btn { padding: 6px 8px; font-size: 11px; }
+    .sidebar { border-left: none; padding: 10px 10px calc(24px + env(safe-area-inset-bottom)); overflow: visible; }
+    #actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+    button.action-btn {
+      width: 100%; min-height: 56px; font-size: 15px; border-radius: 12px;
+      touch-action: none; -webkit-touch-callout: none;
+    }
+    .action-safety-row { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+    .action-safety-row button { width: 100%; min-height: 46px; font-size: 14px; border-radius: 10px; }
+    button { min-height: 38px; font-size: 13px; }
+    button.sm { min-height: 28px; }
+    select, input[type="text"], input[type="number"] { font-size: 16px; padding: 8px 10px; }
+    input[type="range"] { height: 28px; }
   }
   .stage {
     padding: 0;
@@ -1983,6 +2029,8 @@ _HTML_PAGE = r"""<!doctype html>
     overflow: hidden;
     cursor: grab;
     user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
   }
   .viewport-wrap:active { cursor: grabbing; }
   .viewport-wrap img {
@@ -2056,6 +2104,7 @@ _HTML_PAGE = r"""<!doctype html>
   button.action-btn {
     padding: 9px 14px; font-size: 13px; background: #0f172a;
     border: 1px solid #475569; user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none; touch-action: none;
   }
   button.action-btn.active { background: #059669; border-color: #34d399; color: #ecfdf5; }
   button.danger { background: #991b1b; border-color: #ef4444; color: #fef2f2; }
@@ -2140,14 +2189,14 @@ _HTML_PAGE = r"""<!doctype html>
       </summary>
       <div class="card-body">
         <div id="actions" class="btn-row"></div>
-        <div class="btn-row" style="margin-top: 9px;">
+        <div class="btn-row action-safety-row" style="margin-top: 9px;">
           <button onclick="post('/api/idle', {})"><span class="kbd">I</span>Idle Pose</button>
           <button class="danger" onclick="post('/api/estop', {})"><span class="kbd">Space</span>E-STOP</button>
         </div>
       </div>
     </details>
 
-    <details class="card" open>
+    <details class="card" id="card-sliders" open>
       <summary>
         <span class="sum-title"><span class="chev">&#9654;</span>Joint Sliders</span>
         <span class="mono" style="font-size: 11px; color: var(--muted);" id="hz-label">50 Hz</span>
@@ -2184,6 +2233,13 @@ _HTML_PAGE = r"""<!doctype html>
               <option value="115200">115200</option>
             </select>
           </div>
+        </div>
+        <div class="field">
+          <label>Command Stream</label>
+          <select id="servo-sync-source" onchange="post('/api/servo/sync-source', {sync_source: this.value}, 'servo-err')">
+            <option value="sim_pos" selected>PD-filtered qpos (recommended)</option>
+            <option value="target">Raw policy target (q_des)</option>
+          </select>
         </div>
         <div class="btn-row">
           <button class="primary sm" onclick="connectServo()">Connect</button>
@@ -2322,7 +2378,15 @@ function populatePortSelect(selectId, ports) {
     opt.textContent = p.description ? `${p.device} — ${p.description}` : p.device;
     sel.appendChild(opt);
   });
-  if (prev && ports.some((p) => p.device === prev)) sel.value = prev;
+  if (prev && ports.some((p) => p.device === prev)) {
+    sel.value = prev;
+  } else if (selectId === 'servo-port') {
+    const esp = ports.find((p) => p.is_esp32) || ports.find((p) => p.is_usb);
+    if (esp) sel.value = esp.device;
+  } else if (selectId === 'imu-port') {
+    const imu = ports.find((p) => p.is_usb && !p.is_esp32) || ports.find((p) => p.is_usb);
+    if (imu) sel.value = imu.device;
+  }
 }
 
 async function refreshPorts() {
@@ -2369,6 +2433,10 @@ async function poll() {
 
   if (!initialized) {
     initialized = true;
+    if (window.matchMedia && window.matchMedia('(max-width: 960px)').matches) {
+      const slCard = document.getElementById('card-sliders');
+      if (slCard) slCard.open = false;
+    }
     actionList = st.actions;
     populatePortSelect('servo-port', st.serial_ports);
     populatePortSelect('imu-port', st.serial_ports);
@@ -2378,10 +2446,14 @@ async function poll() {
       b.className = 'action-btn';
       b.id = 'act-' + name;
       b.innerHTML = `<span class="kbd">${idx + 1}</span>${name}`;
-      b.onpointerdown = () => post('/api/action', { name });
-      b.onpointerup = () => post('/api/action', { name: null });
-      b.onpointerleave = () => { if (b.classList.contains('active')) post('/api/action', { name: null }); };
-      b.onpointercancel = () => { if (b.classList.contains('active')) post('/api/action', { name: null }); };
+      b.oncontextmenu = (e) => e.preventDefault();
+      b.onpointerdown = (e) => {
+        e.preventDefault();
+        if (b.setPointerCapture) { try { b.setPointerCapture(e.pointerId); } catch (_) {} }
+        post('/api/action', { name });
+      };
+      b.onpointerup = (e) => { e.preventDefault(); post('/api/action', { name: null }); };
+      b.onpointercancel = () => { post('/api/action', { name: null }); };
       actDiv.appendChild(b);
     });
     const slDiv = document.getElementById('sliders');
@@ -2447,6 +2519,10 @@ async function poll() {
   const svPill = document.getElementById('servo-pill');
   svPill.textContent = sv.connected ? `ST3215: ${sv.online_count}/${sv.enabled_count} online` : 'ST3215: offline';
   svPill.className = sv.connected ? 'pill live' : 'pill';
+  const syncSel = document.getElementById('servo-sync-source');
+  if (syncSel && sv.sync_source && document.activeElement !== syncSel) {
+    syncSel.value = sv.sync_source;
+  }
   const chDiv = document.getElementById('servo-channels');
   chDiv.innerHTML = '';
   (sv.channels || []).forEach((ch) => {
@@ -2640,6 +2716,14 @@ def create_app(runtime: DeploymentRuntime) -> FastAPI:
             runtime.servo.set_torque(req.enabled)
             if req.enabled:
                 runtime.servo.configure(live_sync=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return runtime.get_state()
+
+    @app.post("/api/servo/sync-source")
+    def servo_sync_source(req: ServoSyncSourceRequest) -> dict[str, Any]:
+        try:
+            runtime.servo.configure(sync_source=req.sync_source)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return runtime.get_state()
