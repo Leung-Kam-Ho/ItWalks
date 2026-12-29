@@ -18,7 +18,7 @@ from itwalks.collision_audit import (
     check_collision,
     format_collision_audit_report,
 )
-from itwalks.export import export_policy
+from itwalks.export import export_bundle, export_policy
 from itwalks.playground import (
     DEFAULT_PLAYGROUND_FPS,
     DEFAULT_PLAYGROUND_HEIGHT,
@@ -505,12 +505,48 @@ def export_cmd(
         help="Optional named action under objects/<object>/actions/<action>/.",
     ),
     out: Path | None = typer.Option(
-        None, "--out", "-o", help="Output directory (default: exports/<object>[/<action>])."
+        None, "--out", "-o", help="Output directory (default: exports/<object>[/<action>] or exports/<object>_bundle)."
     ),
     checkpoint: Path | None = typer.Option(None, help="Explicit path to a .pt checkpoint."),
     checkpoint_dir: Path = typer.Option(Path("checkpoints"), help="Checkpoint root directory."),
+    bundle: bool = typer.Option(
+        False,
+        "--bundle",
+        help="Export a standalone real-robot deployment project with all trained actions, playground UI, and IMU/servo bridges.",
+    ),
+    policies_only: bool = typer.Option(
+        False,
+        "--policies-only",
+        help="With --bundle: only refresh policies/, model/, and manifest.json (preserve custom edits in app.py and runtime/).",
+    ),
+    git_init: bool = typer.Option(
+        False,
+        "--git-init",
+        help="With --bundle: initialize a fresh Git repository with an initial commit in the exported directory.",
+    ),
 ) -> None:
-    """Export a trained policy to dependency-free C99, JSON, and Python files."""
+    """Export a trained policy (or standalone multi-action deployment bundle) to C99, JSON, and Python."""
+    if bundle:
+        if checkpoint is not None:
+            typer.echo("Error: --checkpoint cannot be combined with --bundle (uses --checkpoint-dir).", err=True)
+            raise typer.Exit(code=1)
+        selected_actions = [action] if action is not None else None
+        b_res = export_bundle(
+            object_name=object_name,
+            output_dir=out,
+            checkpoint_dir=checkpoint_dir,
+            actions=selected_actions,
+            policies_only=policies_only,
+            git_init=git_init,
+        )
+        mode_note = " (policies-only)" if b_res.policies_only else ""
+        git_note = " + git init" if b_res.git_initialized else ""
+        typer.echo(
+            f"Exported standalone bundle{mode_note}{git_note} for {b_res.object_name} "
+            f"({', '.join(b_res.actions)}) -> {b_res.output_dir}"
+        )
+        return
+
     result = export_policy(
         object_name=object_name,
         action=action,

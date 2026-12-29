@@ -59,7 +59,7 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
   - `random_blob_<seed>` — seeded procedural generator for infinite articulated shapes (`random_blob_4`, `random_blob_42`, ...)
 - **Interactive Web Playground (`itwalks playground`)** — Inspect any object in a local browser UI with dynamic joint sliders, orbit/zoom camera, live Feetech/Dynamixel torque bars, multi-action hold-to-run `.pt` policy execution (`default`, `get_up`, `hop_back`, `nod`), and live **ST3215-HS USB-TTL** hardware servo control via [`stservo-python`](https://github.com/Leung-Kam-Ho/STServo_Python) (auto-mapped to IDs `1` bottom / `2` middle / `3` head with URDF neutral-pose offsets — no `mjpython` required).
 - **Multi-Object Group Race Mode** — Pit trained policies side-by-side in a single MuJoCo arena (`MjSpec`), complete with live distance standings, chase camera, and optional `--chaotic` inter-object collisions.
-- **Sim-to-Real, Servo Audit & CAD Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, pre-flight audit CAD URDFs for steel-default densities, 3D-print infill mass, standing CoM, and IMU orientation (`itwalks inspect-urdf`), verify exact non-convex STL self-collisions and minimum mechanical clearances across policy rollouts and extreme joint limits (`itwalks check-collision`), audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, export URDF primitives to CAD `.step` (`itwalks export-step`), and export zero-dependency C99 (`policy.h`) for MCUs.
+- **Sim-to-Real, Servo Audit & CAD Pipeline** — Train with hardware-ready `imu`/`servo_only` observations and domain randomization, pre-flight audit CAD URDFs for steel-default densities, 3D-print infill mass, standing CoM, and IMU orientation (`itwalks inspect-urdf`), verify exact non-convex STL self-collisions and minimum mechanical clearances across policy rollouts and extreme joint limits (`itwalks check-collision`), audit policies against real servos (`st3215-hs`, `st3215-12v`, `xl430`, `mg996r`) with torque–speed envelope plots and live `--torque-hud` videos, export URDF primitives to CAD `.step` (`itwalks export-step`), export zero-dependency C99 (`policy.h`) for MCUs, and scaffold standalone real-robot deployment repos with all actions & playground UI (`itwalks export --bundle --git-init`).
 - **Fast on a Laptop CPU** — Runs natively on macOS (Apple Silicon), Linux, and Windows without requiring an NVIDIA GPU.
 
 ---
@@ -391,13 +391,45 @@ Generate a deterministic procedural articulated creature (`random_blob_<seed>`).
 | `--save / --no-save` | `--save` | Save `model.xml` + `object.yaml` into `objects/random_blob_<seed>/` |
 
 ### `itwalks export <object_name>`
-Export a trained `.pt` checkpoint into a standalone deployment directory (`policy.h`, `policy.json`, `policy.py`, `policy_torch.py`, `policy.pt`, `README.md`) for MCUs (ESP32, RP2040, STM32) and SBCs.
+Export a trained `.pt` checkpoint into a standalone deployment directory (`policy.h`, `policy.json`, `policy.py`, `policy_torch.py`, `policy.pt`, `README.md`) for MCUs (ESP32, RP2040, STM32) and SBCs — or pass `--bundle` to scaffold a complete, self-contained real-robot deployment repository containing all trained actions, a pure-NumPy multi-action playground UI (`app.py`), CAD assets, and hardware IMU/servo bridges with **zero `itwalks`, `mujoco`, or `torch` runtime dependencies**.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `--out, -o PATH` | `exports/<object>` | Output directory for exported policy artifacts |
-| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file |
-| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` |
+| `--action NAME` | default action | Export a specific named action (or restrict `--bundle` to one action) |
+| `--out, -o PATH` | `exports/<object>[_bundle]` | Output directory for exported policy artifacts or deployment bundle |
+| `--checkpoint PATH` | auto (`best.pt`) | Explicit path to a `.pt` checkpoint file (single-action export only) |
+| `--checkpoint-dir PATH` | `checkpoints` | Root directory used to auto-locate `<object>/best.pt` and action checkpoints |
+| `--bundle` | `False` | Export a standalone real-robot project with all trained actions, `manifest.json`, `app.py`, and `runtime/` bridges |
+| `--policies-only` | `False` | With `--bundle`: refresh only `policies/`, `model/`, and `manifest.json` while preserving custom edits in `app.py` and `runtime/` |
+| `--git-init` | `False` | With `--bundle`: initialize a fresh Git repository with an initial commit so you can continue real-robot development independently |
+
+**Standalone Multi-Action Deployment Bundle (`--bundle`):**
+Keep `ItWalks` lean as your sim/training studio while developing real-hardware firmware, ROS 2 nodes, and safety logic in an exported standalone repository:
+
+```bash
+# 1. Export all trained actions (default, get_up, hop_back, nod) + standalone playground + git repo
+uv run itwalks export real_desk_lamp --bundle --git-init --out exports/real_desk_lamp_bundle
+
+# 2. Run the exported real-robot playground (zero MuJoCo / PyTorch required)
+cd exports/real_desk_lamp_bundle
+uv sync
+uv run python app.py                                              # Dry-run (mock IMU + servos)
+uv run python app.py --imu h30 --imu-port /dev/cu.usbserial-...   # Direct Wheeltec/Yesense H30 USB-TTL (no ROS)
+
+# Or keep your existing ROS 2 H30 node and forward /imu/data -> localhost UDP:
+python3 runtime/ros2_imu_bridge.py --topic /imu/data --udp-port 9870
+uv run python app.py --imu udp --udp-port 9870
+
+# 3. Later, after retraining in ItWalks, refresh only policies/ & manifest.json without overwriting app.py/runtime/:
+uv run itwalks export real_desk_lamp --bundle --policies-only --out <path-to-your-robot-repo>
+```
+
+Generated bundle layout:
+- `manifest.json` — object metadata, `idle_pose`, `ctrlrange`, URDF joint neutral offsets, `phase_clock_hz`, and action list
+- `policies/<action>/` — `policy.json`, `policy.h`, `policy.py`, `policy_torch.py`, `policy.pt`, `README.md` for every trained action
+- `model/` — copied URDF/MJCF, `object.yaml`, and `meshes/`
+- `app.py` — standalone 50 Hz FastAPI real-robot playground (hold-to-run buttons, auto-idle return, manual sliders, live IMU & ST3215 telemetry, E-Stop)
+- `runtime/` — `policy_engine.py` (pure-NumPy multi-action switcher), `hardware.py` (`MockImuSource`, `UdpImuSource`), `st3215_bridge.py`, `h30_imu_bridge.py` (Yesense `0x59 0x53` USB serial), and `ros2_imu_bridge.py` (optional ROS 2 → UDP forwarder)
 
 **Observation modes (`obs_mode`, configurable via `object.yaml` or `itwalks train --obs-mode`):**
 - `imu` *(default, hardware-ready)*: `[gravity_local(3), ang_vel_local(3), joint_pos, joint_vel, prev_action, phase_clock(4)]` — 6-axis IMU + servo feedback

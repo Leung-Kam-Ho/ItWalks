@@ -682,3 +682,160 @@ int main(void) {{
         assert len(c_vals) == len(env_ctrls)
         for c_val, env_val in zip(c_vals, env_ctrls, strict=True):
             assert c_val == pytest.approx(env_val, abs=1e-4)
+
+
+def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path) -> None:
+    """Export a standalone multi-action bundle with --git-init, verify runtime & --policies-only."""
+    from fastapi.testclient import TestClient
+
+    ckpt_dir = tmp_path / "ckpts"
+    train_ppo(
+        "laptop",
+        config=PPOConfig(
+            total_timesteps=128,
+            num_envs=1,
+            num_steps=64,
+            num_minibatches=2,
+            update_epochs=1,
+            hidden_dim=16,
+            seed=11,
+            checkpoint_dir=str(ckpt_dir),
+            obs_mode="imu",
+        ),
+    )
+
+    bundle_dir = tmp_path / "laptop_bundle"
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        [
+            "export",
+            "laptop",
+            "--bundle",
+            "--git-init",
+            "--out",
+            str(bundle_dir),
+            "--checkpoint-dir",
+            str(ckpt_dir),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+
+    # Verify standalone layout, manifest, and git repo.
+    for rel in (
+        "manifest.json",
+        "app.py",
+        "pyproject.toml",
+        "README.md",
+        ".gitignore",
+        "model/model.urdf",
+        "model/object.yaml",
+        "policies/default/policy.json",
+        "policies/default/policy.h",
+        "policies/default/policy.py",
+        "policies/default/policy.pt",
+        "runtime/__init__.py",
+        "runtime/hardware.py",
+        "runtime/policy_engine.py",
+        "runtime/st3215_bridge.py",
+        "runtime/h30_imu_bridge.py",
+        "runtime/ros2_imu_bridge.py",
+    ):
+        assert (bundle_dir / rel).is_file(), f"Missing {rel}"
+
+    assert (bundle_dir / ".git").is_dir()
+    git_log = subprocess.run(
+        ["git", "log", "--oneline", "-n", "1"],
+        cwd=bundle_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "laptop" in git_log.stdout
+
+    # Zero itwalks/mujoco/torch imports in standalone runtime & app.
+    for py_file in [bundle_dir / "app.py", *(bundle_dir / "runtime").glob("*.py")]:
+        src = py_file.read_text(encoding="utf-8")
+        assert "import itwalks" not in src
+        assert "from itwalks" not in src
+        assert "import mujoco" not in src
+
+    manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["object_name"] == "laptop"
+    assert [a["name"] for a in manifest["actions"]] == ["default"]
+    assert len(manifest["idle_pose"]) == len(manifest["actuators"])
+
+    # Import exported bundle in isolation and test FastAPI app + policy stepping + H30 parser.
+    sys.path.insert(0, str(bundle_dir))
+    saved_modules = {k: v for k, v in sys.modules.items() if k == "runtime" or k.startswith("runtime.") or k == "app"}
+    for k in saved_modules:
+        del sys.modules[k]
+    try:
+        app_spec = importlib.util.spec_from_file_location("bundle_app_test", bundle_dir / "app.py")
+        assert app_spec is not None and app_spec.loader is not None
+        app_mod = importlib.util.module_from_spec(app_spec)
+        app_spec.loader.exec_module(app_mod)
+
+        rt = app_mod.DeploymentRuntime(bundle_dir)
+        api = app_mod.create_app(rt)
+        with TestClient(api) as client:
+            assert client.get("/").status_code == 200
+            st0 = client.get("/api/state").json()
+            assert st0["object_name"] == "laptop"
+            assert st0["actions"] == ["default"]
+            assert st0["active_action"] is None
+
+            st1 = client.post("/api/action", json={"name": "default"}).json()
+            assert st1["active_action"] == "default"
+            st2 = client.post("/api/action", json={"name": None}).json()
+            assert st2["active_action"] is None
+            assert st2["idle_returning"] is True
+
+            st3 = client.post("/api/targets", json={"index": 0, "value": 0.25}).json()
+            assert st3["targets"][0] == pytest.approx(0.25, abs=1e-3)
+
+            st4 = client.post("/api/estop", json={}).json()
+            assert st4["estopped"] is True
+
+        # Verify bundled H30 Yesense frame parser decodes an upright quaternion cleanly.
+        import struct
+
+        from runtime.h30_imu_bridge import YesenseFrameParser, compute_yesense_checksum
+
+        payload = struct.pack("<BBiiii", 0x41, 16, 1_000_000, 0, 0, 0)
+        body = struct.pack("<HB", 7, len(payload)) + payload
+        ck1, ck2 = compute_yesense_checksum(body)
+        frame = b"\x59\x53" + body + bytes((ck1, ck2))
+        parsed = YesenseFrameParser().feed(frame)
+        assert len(parsed) == 1
+        assert parsed[0]["tid"] == 7
+        assert parsed[0]["quat"] == pytest.approx((1.0, 0.0, 0.0, 0.0), abs=1e-6)
+    finally:
+        sys.path.remove(str(bundle_dir))
+        for k in list(sys.modules):
+            if k == "runtime" or k.startswith("runtime.") or k == "bundle_app_test":
+                del sys.modules[k]
+        sys.modules.update(saved_modules)
+
+    # Verify --policies-only preserves custom edits in app.py while refreshing policies/ & manifest.json.
+    marker = "# CUSTOM_HARDWARE_EDIT_MARKER\n"
+    app_py = bundle_dir / "app.py"
+    app_py.write_text(marker + app_py.read_text(encoding="utf-8"), encoding="utf-8")
+
+    res2 = runner.invoke(
+        cli_app,
+        [
+            "export",
+            "laptop",
+            "--bundle",
+            "--policies-only",
+            "--out",
+            str(bundle_dir),
+            "--checkpoint-dir",
+            str(ckpt_dir),
+        ],
+    )
+    assert res2.exit_code == 0, res2.output
+    assert app_py.read_text(encoding="utf-8").startswith(marker)
+    assert (bundle_dir / "manifest.json").is_file()
+    assert (bundle_dir / "policies" / "default" / "policy.json").is_file()
