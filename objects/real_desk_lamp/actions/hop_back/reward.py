@@ -465,6 +465,9 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         )
     else:
         self_coll_guard = 0.0
+    shade_rel_z = shade_z - base_z
+    shade_low = max(0.0, 0.140 - shade_rel_z)
+    shade_clear_guard = 35.0 * shade_low + 400.0 * (shade_low * shade_low)
 
     reward = float(
         phase_reward
@@ -483,6 +486,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         - servo_env_cost
         - thermal_cost
         - self_coll_guard
+        - shade_clear_guard
     )
     return (
         reward,

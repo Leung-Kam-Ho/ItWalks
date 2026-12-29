@@ -1127,6 +1127,18 @@ def _resolve_idle_pose_for_bundle(
     ]
 
 
+def _compute_joint_inertia_diag(spec: Any, idle_pose: list[float]) -> list[float]:
+    model, sl = build_single_object_model(spec)
+    data = mujoco.MjData(model)
+    for idx, qadr in enumerate(sl.joint_qpos_adrs):
+        if idx < len(idle_pose):
+            data.qpos[qadr] = float(idle_pose[idx])
+    mujoco.mj_forward(model, data)
+    full_m = np.zeros((model.nv, model.nv), dtype=np.float64)
+    mujoco.mj_fullM(model, data, full_m)
+    return [round(max(float(full_m[d, d]), 1e-4), 6) for d in sl.joint_qvel_adrs]
+
+
 def _copy_model_assets(spec: Any, model_dir: Path) -> list[Path]:
     copied: list[Path] = []
     if spec.model_path is None:
@@ -1238,6 +1250,7 @@ def export_bundle(
             act_meta["forcerange"] = [float(cfg.forcerange[0]), float(cfg.forcerange[1])]
 
     idle_pose = _resolve_idle_pose_for_bundle(base_spec.idle_pose, actuators_meta)
+    joint_inertia_diag = _compute_joint_inertia_diag(base_spec, idle_pose)
     urdf_offsets_deg: dict[str, float] = {}
     if base_spec.format == "urdf" and base_spec.model_path is not None and base_spec.model_path.is_file():
         urdf_offsets_deg = extract_urdf_joint_offsets_deg(base_spec.model_path)
@@ -1259,6 +1272,7 @@ def export_bundle(
         "friction": list(base_spec.friction) if base_spec.friction is not None else [0.95, 0.02, 0.002],
         "joint_armature": float(base_spec.joint_armature) if base_spec.joint_armature is not None else 0.0,
         "joint_damping": float(base_spec.joint_damping) if base_spec.joint_damping is not None else 0.0,
+        "joint_inertia_diag": joint_inertia_diag,
         "self_collision": bool(base_spec.self_collision),
         "camera_distance": float(base_spec.camera_distance),
         "control_dt": float(first_policy_payload["control_dt"]),

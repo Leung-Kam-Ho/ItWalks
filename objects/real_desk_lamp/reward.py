@@ -56,7 +56,7 @@ BASE_BODY_NAMES = (
 Q_STAND = np.array([-0.12, 0.55, -1.55], dtype=np.float64)
 Q_CROUCH = np.array([-0.25, 0.70, -1.58], dtype=np.float64)
 Q_HOP = np.array([-0.08, -1.08, -0.45], dtype=np.float64)
-Q_TUCK = np.array([0.35, 0.65, -1.55], dtype=np.float64)
+Q_TUCK = np.array([0.15, 0.45, -1.55], dtype=np.float64)
 Q_LAND = np.array([-0.10, 0.45, -1.48], dtype=np.float64)
 POSE_WEIGHTS = np.array([0.65, 1.35, 0.75], dtype=np.float64)
 
@@ -349,12 +349,16 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     action_rate_cost = ctx.spec.action_rate_cost_weight * action_rate_sq
     joint_vel_cost = 0.022 * min(joint_vel_sq, 40.0)
     torque_cost = 0.14 * torque_sq
-    # Soft safety guard keeping joints well inside the verified 0-STL-collision envelope.
+    # Soft safety guard keeping joints well inside the verified 0-STL-collision envelope
+    # and keeping the cone shade well above the base foot even when grounded on a real desk.
     self_coll_guard = (
         4.0 * max(0.0, float(q[0]) - 0.72) + 4.0 * max(0.0, float(q[2]) - 0.15)
         if q.size >= 3
         else 0.0
     )
+    shade_rel_z = shade_z - base_z
+    shade_low = max(0.0, 0.145 - shade_rel_z)
+    shade_clear_guard = 35.0 * shade_low + 400.0 * (shade_low * shade_low)
 
     reward = float(
         phase_reward
@@ -372,6 +376,7 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         - servo_env_cost
         - thermal_cost
         - self_coll_guard
+        - shade_clear_guard
     )
     return (
         reward,

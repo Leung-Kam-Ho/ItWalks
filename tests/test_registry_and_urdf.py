@@ -1024,8 +1024,13 @@ def test_gitignore_allows_objects_and_readme_documents_checkpoint_metric() -> No
 
 def test_domain_randomization_yaml_parsing_and_validation(tmp_path: Path) -> None:
     """object.yaml parses optional domain_randomization (default None) and rejects invalid configs."""
-    for builtin in ("laptop", "desk_lamp", "3d_printer", "real_desk_lamp"):
+    for builtin in ("laptop", "desk_lamp", "3d_printer"):
         assert get_object_spec(builtin).domain_randomization is None
+
+    real_lamp_dr = get_object_spec("real_desk_lamp").domain_randomization
+    assert real_lamp_dr is not None
+    assert real_lamp_dr.is_active is True
+    assert real_lamp_dr.imu_noise_std == pytest.approx(0.04)
 
     # Experimental DR variant shares real_desk_lamp's URDF and configures active domain randomization.
     real_dr_spec = get_object_spec("real_desk_lamp_dr")

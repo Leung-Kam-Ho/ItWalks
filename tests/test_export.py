@@ -773,6 +773,8 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
     assert manifest["object_name"] == "laptop"
     assert [a["name"] for a in manifest["actions"]] == ["default"]
     assert len(manifest["idle_pose"]) == len(manifest["actuators"])
+    assert len(manifest["joint_inertia_diag"]) == len(manifest["actuators"])
+    assert all(val > 0.0 for val in manifest["joint_inertia_diag"])
 
     # Import exported bundle in isolation and test FastAPI app + policy stepping + H30 parser.
     sys.path.insert(0, str(bundle_dir))
@@ -824,9 +826,16 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
                 st1 = client.post("/api/action", json={"name": "default"}).json()
                 assert st1["active_action"] == "default"
                 rt.step_once()
+                # Verify hardware (Real IMU Mirror) mode tracks smooth physical servo dynamics
+                # without unphysical single-tick joint_vel spikes.
+                assert client.post("/api/mode", json={"mode": "hardware"}).json()["mode"] == "hardware"
+                for _ in range(10):
+                    rt.step_once()
+                    assert float(np.max(np.abs(rt._joint_vel))) <= 11.1 + 1e-6
                 st2 = client.post("/api/action", json={"name": None}).json()
                 assert st2["active_action"] is None
                 assert st2["idle_returning"] is True
+                assert client.post("/api/mode", json={"mode": "sim"}).json()["mode"] == "sim"
 
                 st3 = client.post("/api/targets", json={"index": 0, "value": 0.25}).json()
                 assert st3["targets"][0] == pytest.approx(0.25, abs=1e-3)
@@ -843,7 +852,12 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
         # Verify bundled H30 Yesense frame parser decodes an upright quaternion cleanly.
         import struct
 
-        from runtime.h30_imu_bridge import YesenseFrameParser, compute_yesense_checksum
+        from runtime.h30_imu_bridge import (
+            H30ImuBridge,
+            YesenseFrameParser,
+            _level_rotation_from_gravity,
+            compute_yesense_checksum,
+        )
 
         payload = struct.pack("<BBiiii", 0x41, 16, 1_000_000, 0, 0, 0)
         body = struct.pack("<HB", 7, len(payload)) + payload
@@ -853,6 +867,15 @@ def test_export_bundle_standalone_app_policies_only_and_git_init(tmp_path: Path)
         assert len(parsed) == 1
         assert parsed[0]["tid"] == 7
         assert parsed[0]["quat"] == pytest.approx((1.0, 0.0, 0.0, 0.0), abs=1e-6)
+
+        # Verify SO(3) level calibration removes a static 3 deg mount tilt while preserving 90 deg tip-over.
+        g_tilted = np.array([0.04, 0.03, -0.99875], dtype=np.float64)
+        g_tilted /= np.linalg.norm(g_tilted)
+        r_lvl = _level_rotation_from_gravity(g_tilted)
+        assert np.allclose(r_lvl.T @ r_lvl, np.eye(3), atol=1e-6)
+        assert np.allclose(r_lvl @ g_tilted, np.array([0.0, 0.0, -1.0]), atol=1e-6)
+        assert float((r_lvl @ np.array([-1.0, 0.0, 0.0]))[0]) < -0.99
+        assert callable(getattr(H30ImuBridge, "calibrate_level_and_gyro", None))
     finally:
         sys.path.remove(str(bundle_dir))
         for k in list(sys.modules):
