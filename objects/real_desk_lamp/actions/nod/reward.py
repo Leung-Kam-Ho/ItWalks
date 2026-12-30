@@ -34,6 +34,7 @@ BASE_BODY_NAMES = (
     "battery_holder_1",
     "battery_1",
     "h30_imu_1",
+    "front_ballast_1",
 )
 
 # Expressive coordinated 3-joint nod keyframes [lower_arm, upper_arm, shade_head] (rad),

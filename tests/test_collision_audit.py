@@ -251,14 +251,14 @@ def test_fixed_joint_grouping_and_prismatic_limit_collision(
 
 
 def test_real_desk_lamp_static_random_and_check_limits() -> None:
-    # 1. Static q=0 on real 24-part CAD STL assembly: 0 self-collisions, 4 rigid groups, exact CAD clearances.
+    # 1. Static q=0 on real 25-part CAD STL assembly: 0 self-collisions, 4 rigid groups, exact CAD clearances.
     res_q0 = check_collision("real_desk_lamp", no_rollout=True)
     assert res_q0.ok is True
-    assert res_q0.num_links == 24
+    assert res_q0.num_links == 25
     assert len(res_q0.rigid_groups) == 4
-    assert res_q0.num_triangles == 68_582
-    assert res_q0.num_cross_group_pairs == 210
-    assert res_q0.num_non_mating_pairs == 207
+    assert res_q0.num_triangles == 68_594
+    assert res_q0.num_cross_group_pairs == 227
+    assert res_q0.num_non_mating_pairs == 224
     assert res_q0.total_collisions == 0
     assert res_q0.min_non_mating_clearance_mm is not None
     assert res_q0.min_non_mating_clearance_mm > 3.0
