@@ -1,7 +1,7 @@
-caption: Expressive 1 Hz Pixar double-nod gesture (ST3215-HS servo-safe, grounded)
+caption: Expressive 0.5 Hz Pixar double-nod gesture from idle pose (ST3215-HS servo-safe, grounded)
 default_steps: 500000
 default_envs: 16
 phase_clock_hz:
+- 0.5
 - 1.0
-- 2.0
 camera_distance: 1.15

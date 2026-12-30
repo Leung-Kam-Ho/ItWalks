@@ -348,8 +348,8 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         )
         full_strict = (
             raw_env_pen
-            if raw_env_pen <= 600.0
-            else 600.0 + 120.0 * math.log1p((raw_env_pen - 600.0) / 120.0)
+            if raw_env_pen <= 250.0
+            else 250.0 + 60.0 * math.log1p((raw_env_pen - 250.0) / 60.0)
         )
         strict_cost = (1.0 - strict_uncap) * mid_strict + strict_uncap * full_strict
         servo_env_cost = (1.0 - curr) * early_cost + curr * strict_cost
@@ -387,7 +387,10 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     else:
         self_coll_cost = 0.0
 
-    action_rate_cost = (0.20 + 0.60 * stand_gate) * action_rate_sq
+    jvel_sq = float(np.mean(np.square(ctx.joint_vel))) if ctx.joint_vel.size > 0 else 0.0
+    action_rate_cost = (0.25 + 6.0 * stand_gate) * action_rate_sq + (
+        0.20 * stand_gate * min(jvel_sq, 20.0)
+    )
     reward = float(
         roll_off_reward
         + side_unroll_reward
