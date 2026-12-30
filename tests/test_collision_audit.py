@@ -251,17 +251,17 @@ def test_fixed_joint_grouping_and_prismatic_limit_collision(
 
 
 def test_real_desk_lamp_static_random_and_check_limits() -> None:
-    # 1. Static q=0 on real 23-part CAD STL assembly: 0 self-collisions, 4 rigid groups, exact CAD clearances.
+    # 1. Static q=0 on real 24-part CAD STL assembly: 0 self-collisions, 4 rigid groups, exact CAD clearances.
     res_q0 = check_collision("real_desk_lamp", no_rollout=True)
     assert res_q0.ok is True
-    assert res_q0.num_links == 23
+    assert res_q0.num_links == 24
     assert len(res_q0.rigid_groups) == 4
-    assert res_q0.num_triangles == 66_702
-    assert res_q0.num_cross_group_pairs == 193
-    assert res_q0.num_non_mating_pairs == 190
+    assert res_q0.num_triangles == 68_582
+    assert res_q0.num_cross_group_pairs == 210
+    assert res_q0.num_non_mating_pairs == 207
     assert res_q0.total_collisions == 0
     assert res_q0.min_non_mating_clearance_mm is not None
-    assert res_q0.min_non_mating_clearance_mm > 10.0
+    assert res_q0.min_non_mating_clearance_mm > 3.0
 
     # 2. Random sinusoidal rollout preview (no checkpoint dependency in CI).
     res_rand = check_collision(
@@ -283,7 +283,7 @@ def test_real_desk_lamp_static_random_and_check_limits() -> None:
     assert len(res_lim.limit_collisions) > 0
     hit_pairs = {(ev.link_a, ev.link_b) for ev in res_lim.limit_collisions}
     assert ("carbon_fibre_tube_168_1", "cone_shade_1") in hit_pairs
-    assert ("base_link", "st3215_hs_1") in hit_pairs
+    assert ("base_link", "st3215_hs_1_1") in hit_pairs
 
     report = format_collision_audit_report(res_lim)
     assert "ItWalks Exact STL Collision & Clearance Audit: real_desk_lamp" in report

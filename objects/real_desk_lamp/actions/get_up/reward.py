@@ -20,7 +20,7 @@ import numpy as np
 from itwalks.rewards import RewardContext
 from itwalks.scene_builder import ObjectSlice, set_neutral_actuator_ctrl
 
-BASE_REST_Z = 0.014  # meters: base_link origin z when silicone foot sits flat on floor
+BASE_REST_Z = 0.015  # meters: base_link origin z when 4 mm silicone foot sits flat on floor
 STARTUP_RAMP_SEC = 0.60  # Smoothly ramp into Q_STAND so tick-0 starts never spike PD torque
 
 # Feetech ST3215-HS (12 V) physical envelope limits.
@@ -41,6 +41,7 @@ BASE_BODY_NAMES = (
     "silicone_base_1",
     "servo_base_mount_1",
     "st3215_hs_2_1",
+    "battery_holder_1",
     "battery_1",
     "h30_imu_1",
 )
@@ -288,10 +289,14 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         servo_env_cost = 0.0
         thermal_cost = 0.0
 
-    # Markov exact-STL self-collision guard keeping q[1] <= 0.64 (>4 mm clearance).
+    # Markov exact-STL self-collision guard keeping q[0] in [-0.82, +0.72] (clear of battery_1 /
+    # battery_holder_1) and q[1] <= 0.64 (>4 mm elbow clearance).
     if q.size >= 3:
+        batt_pen = max(0.0, -0.82 - float(q[0]))
         self_coll_cost = float(
             18.0 * max(0.0, float(q[0]) - 0.72)
+            + 600.0 * batt_pen
+            + 3000.0 * (batt_pen * batt_pen)
             + 48.0 * max(0.0, float(q[1]) - 0.64)
             + 12.0 * max(0.0, float(q[2]) - 0.15)
         )

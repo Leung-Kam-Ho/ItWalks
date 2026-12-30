@@ -35,7 +35,7 @@ TARGET_HOP_VEL = 2.40         # m/s: brisk backward hop speed target (-X)
 MIN_UPRIGHT = 0.45            # cos(~63 deg): allow dynamic launch pitch, prevent flipping
 MAX_ROLL_SIN = 0.45           # sin(~27 deg): keep hops strictly in the XZ plane
 MIN_YAW_COS = 0.30            # cos(~72 deg): stay facing +X while hopping backward
-BASE_REST_Z = 0.014           # meters: base_link origin z when silicone foot sits flat on floor
+BASE_REST_Z = 0.015           # meters: base_link origin z when 4 mm silicone foot sits flat on floor
 
 # Feetech ST3215-HS (12 V) physical envelope limits.
 ST3215_STALL_TORQUE = 1.96
@@ -57,6 +57,7 @@ BASE_BODY_NAMES = (
     "silicone_base_1",
     "servo_base_mount_1",
     "st3215_hs_2_1",
+    "battery_holder_1",
     "battery_1",
     "h30_imu_1",
 )
