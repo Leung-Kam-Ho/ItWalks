@@ -34,8 +34,8 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
 
 | **5c. 360° Self-Righting (`real_desk_lamp --action get_up`)** | **6. Real Hardware Hop (3× ST3215-HS + H30 IMU)** |
 | :---: | :---: |
-| ![Stage 5c: Self-righting recovery for real_desk_lamp with live ST3215-HS torque HUD](assets/real_desk_lamp_get_up.gif) | ![Stage 6: Real-hardware forward hop of the 3D-printed desk lamp running the exported policy](assets/real_desk_lamp_real_hop.gif) |
-| **`10/10` survival** (`54.9%` stood up across 360° falls) · RMS **`0.28 / 0.42 / 0.09 N·m`** · `0.0%` J1/J3 sat (`2.7%` J2 roll-up whip) · **`0` self-collisions** | **Sim-to-real complete:** airborne forward hop on desk with live MuJoCo playground in the background (recorded on `671.1 g` pre-ballast build) · **`Leung-Kam-Ho/real_desk_lamp_bundle`** |
+| ![Stage 5c: Self-righting recovery for real_desk_lamp with live ST3215-HS torque HUD](assets/real_desk_lamp_get_up.gif) | ![Stage 6: Real-hardware head nod and two consecutive airborne forward hops of the 3D-printed desk lamp running the exported policy](assets/real_desk_lamp_real_hop.gif) |
+| **`10/10` survival** (`54.9%` stood up across 360° falls) · RMS **`0.28 / 0.42 / 0.09 N·m`** · `0.0%` J1/J3 sat (`2.7%` J2 roll-up whip) · **`0` self-collisions** | **Sim-to-real complete:** head nod + two consecutive airborne forward hops on desk with live MuJoCo playground in the background (recorded on `671.1 g` pre-ballast build) · **`Leung-Kam-Ho/real_desk_lamp_bundle`** |
 
 <details>
 <summary>View Academic Feetech ST3215-HS (12 V) Torque–Speed Envelope Audits at <code>721.1 g</code> (10 seeds each)</summary>
