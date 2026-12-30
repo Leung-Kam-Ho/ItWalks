@@ -626,8 +626,12 @@ class BundlePolicyEngine:
         self.auto_idle: bool = True
         self.idle_returning: bool = False
         self.idle_delay_remaining: float = 0.0
-        self.idle_speed_rad_s: float = 2.4
+        self.idle_speed_rad_s: float = 0.85
+        self.idle_min_duration_s: float = 0.55
         self.idle_min_upright: float = 0.70
+        self._idle_start_pose: np.ndarray | None = None
+        self._idle_elapsed: float = 0.0
+        self._idle_duration: float = 0.0
         self.estopped: bool = False
 
     def targets_to_normalized(self, targets: np.ndarray) -> np.ndarray:
@@ -646,14 +650,18 @@ class BundlePolicyEngine:
                     )
                     self.prev_action = self.targets_to_normalized(self.targets)
                 if self.auto_idle:
-                    self.idle_delay_remaining = 0.20
+                    self.idle_delay_remaining = 0.25
                     self.idle_returning = True
+                    self._idle_start_pose = None
+                    self._idle_elapsed = 0.0
+                    self._idle_duration = 0.0
             return
         if name not in self.policies:
             raise KeyError(f"Unknown action {name!r}; available: {sorted(self.policies)}")
         self.estopped = False
         self.idle_returning = False
         self.idle_delay_remaining = 0.0
+        self._idle_start_pose = None
         if self.active_action != name:
             self.active_action = name
             self.phase_time = 0.0
@@ -664,6 +672,9 @@ class BundlePolicyEngine:
         self.active_action = None
         self.idle_delay_remaining = 0.0
         self.idle_returning = True
+        self._idle_start_pose = None
+        self._idle_elapsed = 0.0
+        self._idle_duration = 0.0
 
     def set_manual_target(self, index: int, value_rad: float) -> None:
         if index < 0 or index >= self.num_joints:
@@ -671,12 +682,14 @@ class BundlePolicyEngine:
         self.estopped = False
         self.active_action = None
         self.idle_returning = False
+        self._idle_start_pose = None
         self.targets[index] = float(np.clip(value_rad, self.ctrl_low[index], self.ctrl_high[index]))
 
     def estop(self) -> None:
         self.estopped = True
         self.active_action = None
         self.idle_returning = False
+        self._idle_start_pose = None
 
     def step(
         self,
@@ -715,13 +728,32 @@ class BundlePolicyEngine:
             if self.idle_delay_remaining > 0.0:
                 self.idle_delay_remaining = max(0.0, self.idle_delay_remaining - step_dt)
                 return self.targets.copy()
-            max_step = self.idle_speed_rad_s * step_dt
-            delta = self.idle_pose - self.targets
-            step_vec = np.clip(delta, -max_step, max_step)
-            self.targets = np.clip(self.targets + step_vec, self.ctrl_low, self.ctrl_high)
-            if float(np.max(np.abs(self.idle_pose - self.targets))) <= 1e-4:
+            if self._idle_start_pose is None:
+                self._idle_start_pose = self.targets.copy()
+                max_delta = float(np.max(np.abs(self.idle_pose - self._idle_start_pose)))
+                if max_delta <= 1e-4:
+                    self.targets = self.idle_pose.copy()
+                    self.idle_returning = False
+                    self._idle_start_pose = None
+                    return self.targets.copy()
+                self._idle_duration = max(
+                    self.idle_min_duration_s,
+                    max_delta / max(self.idle_speed_rad_s, 1e-3),
+                )
+                self._idle_elapsed = 0.0
+            self._idle_elapsed += step_dt
+            u = min(1.0, self._idle_elapsed / max(self._idle_duration, 1e-6))
+            # Minimum-jerk quintic smoothstep (zero velocity & zero acceleration at both ends).
+            s = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+            self.targets = np.clip(
+                self._idle_start_pose + s * (self.idle_pose - self._idle_start_pose),
+                self.ctrl_low,
+                self.ctrl_high,
+            )
+            if u >= 1.0:
                 self.targets = self.idle_pose.copy()
                 self.idle_returning = False
+                self._idle_start_pose = None
         return self.targets.copy()
 '''
 
