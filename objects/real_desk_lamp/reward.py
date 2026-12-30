@@ -55,6 +55,7 @@ BASE_BODY_NAMES = (
     "battery_holder_1",
     "battery_1",
     "h30_imu_1",
+    "front_ballast_1",
 )
 
 # Expressive Pixar lamp reference postures [lower_arm, upper_arm, shade_head] (rad)
@@ -222,9 +223,9 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         elif phase < CROUCH_PHASE_END:
             speed_thr = 5.0
         elif phase < LAND_PHASE_END:
-            speed_thr = 4.8
-        else:
             speed_thr = 3.2
+        else:
+            speed_thr = 2.6
         env_soft = np.maximum(0.0, env_util - env_soft_thr)
         env_hard = np.maximum(0.0, env_util - env_hard_thr)
         env_ceil = np.maximum(0.0, env_util - 0.955)
@@ -353,12 +354,12 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.65)
         absorb_cost = (
             0.70 * abs(base_vx)
-            + 0.65 * max(0.0, base_vz)
-            + 0.35 * abs(pitch_rate)
+            + 2.40 * max(0.0, base_vz)
+            + 0.50 * abs(pitch_rate)
             + 0.40 * abs(roll_rate)
             + 0.40 * abs(yaw_rate)
-            + 5.00 * action_rate_sq
-            + 0.14 * min(joint_vel_sq, 20.0)
+            + 8.00 * action_rate_sq
+            + 0.25 * min(joint_vel_sq, 20.0)
         )
         phase_reward = land_ground + flat_bonus + cushion_pose_bonus - absorb_cost
 
@@ -373,11 +374,12 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         stillness_cost = (
             0.75 * abs(base_vx)
             + 0.30 * abs(fwd_vel)
-            + 0.45 * abs(pitch_rate)
+            + 1.80 * max(0.0, base_vz)
+            + 0.55 * abs(pitch_rate)
             + 0.45 * abs(roll_rate)
             + 0.45 * abs(yaw_rate)
-            + 0.28 * min(joint_vel_sq, 20.0)
-            + 9.00 * action_rate_sq
+            + 0.35 * min(joint_vel_sq, 20.0)
+            + 10.50 * action_rate_sq
         )
         phase_reward = (
             grounded_bonus + flat_bonus + stand_pose_bonus + gaze_forward_bonus - stillness_cost

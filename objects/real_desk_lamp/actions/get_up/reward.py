@@ -44,6 +44,7 @@ BASE_BODY_NAMES = (
     "battery_holder_1",
     "battery_1",
     "h30_imu_1",
+    "front_ballast_1",
 )
 
 # Balanced upright Pixar standing posture [lower_arm, upper_arm, shade_head] (rad).

@@ -88,15 +88,15 @@ def test_inspect_real_desk_lamp_by_name_and_path() -> None:
     assert res_name.ok is True
     assert res_name.source_name == "real_desk_lamp"
     assert res_path.source_name == "real_desk_lamp"
-    assert res_name.total_mass_g == pytest.approx(671.12, abs=0.2)
+    assert res_name.total_mass_g == pytest.approx(721.12, abs=0.2)
     assert res_path.total_mass_g == pytest.approx(res_name.total_mass_g, abs=1e-6)
-    assert len(res_name.links) == 24
+    assert len(res_name.links) == 25
     assert len(res_name.rigid_groups) == 4
     assert res_name.suspicious_steel_links == []
 
     groups = {g.name: g for g in res_name.rigid_groups}
-    assert groups["base_link"].mass_g == pytest.approx(391.51, abs=0.2)
-    assert len(groups["base_link"].links) == 7
+    assert groups["base_link"].mass_g == pytest.approx(441.51, abs=0.2)
+    assert len(groups["base_link"].links) == 8
     assert groups["tube_servo_mount_1"].parent_joint == "lower_arm_hinge"
     assert groups["tube_servo_mount_1"].mass_g == pytest.approx(107.11, abs=0.2)
     assert groups["tube_servo_mount_1_1"].parent_joint == "upper_arm_hinge"
@@ -105,12 +105,12 @@ def test_inspect_real_desk_lamp_by_name_and_path() -> None:
     assert groups["servo_head_mount_1"].mass_g == pytest.approx(67.41, abs=0.2)
 
     # Standing CoM & floor height match CAD audit figures.
-    assert res_name.standing_com_urdf_m[0] * 1000.0 == pytest.approx(-2.6, abs=0.15)
+    assert res_name.standing_com_urdf_m[0] * 1000.0 == pytest.approx(1.9, abs=0.15)
     assert res_name.standing_com_urdf_m[1] * 1000.0 == pytest.approx(0.6, abs=0.1)
     assert res_name.min_z_m is not None
     assert res_name.min_z_m * 1000.0 == pytest.approx(-15.0, abs=0.1)
     assert res_name.standing_com_above_floor_m is not None
-    assert res_name.standing_com_above_floor_m[2] * 1000.0 == pytest.approx(123.2, abs=0.2)
+    assert res_name.standing_com_above_floor_m[2] * 1000.0 == pytest.approx(115.4, abs=0.2)
 
     # Actuated joints, world axes, floor height, and segment lengths.
     joints = {j.name: j for j in res_name.actuated_joints}
@@ -371,7 +371,7 @@ def test_cli_inspect_urdf_text_json_and_errors() -> None:
     assert payload["source_name"] == "real_desk_lamp"
     assert payload["infill"] == pytest.approx(0.25)
     assert payload["ok"] is True
-    assert len(payload["links"]) == 24
+    assert len(payload["links"]) == 25
     assert len(payload["rigid_groups"]) == 4
     assert payload["imu_audit"]["link_name"] == "h30_imu_1"
 

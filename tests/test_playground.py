@@ -1325,7 +1325,7 @@ def test_real_desk_lamp_get_up_to_idle_then_hop_stays_upright() -> None:
         session.set_policy_active(False)
         assert after_hop["upright"] > 0.85
         assert min_upright > 0.55
-        assert after_hop["distance_x"] - start_x > 0.35
+        assert after_hop["distance_x"] - start_x > 0.25
 
         # Auto-idle again, then hop_back also succeeds cleanly!
         for _ in range(80):

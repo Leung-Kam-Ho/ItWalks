@@ -60,6 +60,7 @@ BASE_BODY_NAMES = (
     "battery_holder_1",
     "battery_1",
     "h30_imu_1",
+    "front_ballast_1",
 )
 
 # Balanced Pixar lamp postures [lower_arm, upper_arm, shade_head] (rad)
@@ -434,18 +435,18 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         cushion_pose_bonus = _pose_reward(q, Q_LAND, scale=0.80)
         absorb_cost = (
             0.70 * abs(base_vx)
-            + 0.65 * max(0.0, base_vz)
-            + 0.35 * abs(pitch_rate)
+            + 2.20 * max(0.0, base_vz)
+            + 0.45 * abs(pitch_rate)
             + 0.40 * abs(roll_rate)
             + 0.40 * abs(yaw_rate)
-            + 5.00 * action_rate_sq
-            + 0.14 * min(joint_vel_sq, 20.0)
+            + 7.50 * action_rate_sq
+            + 0.22 * min(joint_vel_sq, 20.0)
         )
         phase_reward = land_ground + flat_bonus + cushion_pose_bonus - absorb_cost
 
     else:
         if base_in_contact and clearance < 0.010:
-            grounded_bonus = 1.05
+            grounded_bonus = 1.00
         else:
             grounded_bonus = -2.00 * min(1.0, max(0.25, clearance / 0.025))
         flat_bonus = 1.30 * max(0.0, upright)
@@ -454,11 +455,12 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         stillness_cost = (
             0.75 * abs(base_vx)
             + 0.30 * abs(fwd_vel)
-            + 0.45 * abs(pitch_rate)
+            + 1.60 * max(0.0, base_vz)
+            + 0.50 * abs(pitch_rate)
             + 0.45 * abs(roll_rate)
             + 0.45 * abs(yaw_rate)
-            + 0.28 * min(joint_vel_sq, 20.0)
-            + 9.00 * action_rate_sq
+            + 0.32 * min(joint_vel_sq, 20.0)
+            + 10.00 * action_rate_sq
         )
         phase_reward = (
             grounded_bonus + flat_bonus + stand_pose_bonus + gaze_forward_bonus - stillness_cost
