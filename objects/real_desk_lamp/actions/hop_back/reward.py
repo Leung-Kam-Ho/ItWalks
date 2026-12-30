@@ -230,13 +230,13 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
 
         # Tight safety margin (0.935 hard / 0.948 ceiling / 9.6 rad/s) guarantees ENV_MAX <= 0.97
         # and 0.0% out-of-envelope ticks across all 10 evaluation seeds while maximizing push-off.
-        in_launch_window = 0.12 <= phase <= 0.58
-        env_soft_thr = 0.885 if in_launch_window else 0.81
-        env_hard_thr = 0.935 if in_launch_window else 0.86
-        speed_thr = 9.6 if in_launch_window else 7.0
+        in_launch_window = 0.14 <= phase <= 0.58
+        env_soft_thr = 0.86 if in_launch_window else 0.79
+        env_hard_thr = 0.91 if in_launch_window else 0.84
+        speed_thr = 9.2 if in_launch_window else 4.5
         env_soft = np.maximum(0.0, env_util - env_soft_thr)
         env_hard = np.maximum(0.0, env_util - env_hard_thr)
-        env_ceil = np.maximum(0.0, env_util - 0.948)
+        env_ceil = np.maximum(0.0, env_util - 0.925)
         speed_excess = np.maximum(0.0, abs_jvel - speed_thr)
 
         # Unclipped PD torque demand restores non-zero gradient whenever an actuator approaches
@@ -337,7 +337,12 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         else:
             grounded_term = -3.40 * min(1.0, max(0.30, clearance / 0.025))
         flat_bonus = 0.80 * max(0.0, upright)
-        slide_cost = 0.70 * abs(base_vx) + (0.75 if phase < 0.13 else 0.30) * max(0.0, base_vz)
+        slide_cost = (
+            0.70 * abs(base_vx)
+            + (0.75 if phase < 0.13 else 0.30) * max(0.0, base_vz)
+            + 4.50 * action_rate_sq
+            + 0.10 * min(joint_vel_sq, 20.0)
+        )
         phase_reward = crouch_pose_bonus + grounded_term + flat_bonus - slide_cost
 
     elif phase < HOP_PHASE_END:
@@ -433,6 +438,8 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             + 0.35 * abs(pitch_rate)
             + 0.40 * abs(roll_rate)
             + 0.40 * abs(yaw_rate)
+            + 5.00 * action_rate_sq
+            + 0.14 * min(joint_vel_sq, 20.0)
         )
         phase_reward = land_ground + flat_bonus + cushion_pose_bonus - absorb_cost
 
@@ -450,8 +457,8 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             + 0.45 * abs(pitch_rate)
             + 0.45 * abs(roll_rate)
             + 0.45 * abs(yaw_rate)
-            + 0.12 * min(joint_vel_sq, 20.0)
-            + 0.90 * action_rate_sq
+            + 0.28 * min(joint_vel_sq, 20.0)
+            + 9.00 * action_rate_sq
         )
         phase_reward = (
             grounded_bonus + flat_bonus + stand_pose_bonus + gaze_forward_bonus - stillness_cost

@@ -44,7 +44,7 @@ SHADE_RIM_CENTER = np.array([0.006, 0.006, 0.080], dtype=np.float64)
 SHADE_RIM_RADIUS = 0.054
 SHADE_COLLAR_CENTER = np.array([0.006, 0.006, 0.000], dtype=np.float64)
 SHADE_COLLAR_RADIUS = 0.019
-MIN_SHADE_RIM_CLEARANCE = 0.115  # meters: flat-desk & world cone rim floor (>= 115 mm)
+MIN_SHADE_RIM_CLEARANCE = 0.145  # meters: flat-desk & world cone rim floor (>= 145 mm)
 
 # Rigid sub-bodies rigidly welded to base_link via fixed joints.
 BASE_BODY_NAMES = (
@@ -217,7 +217,14 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         # universal ceiling above 0.955 so transient spikes never cross 1.00 on any seed.
         env_soft_thr = 0.895 if phase < 0.48 else 0.82
         env_hard_thr = 0.945 if phase < 0.48 else 0.87
-        speed_thr = 9.9 if phase < 0.48 else 6.8
+        if CROUCH_PHASE_END <= phase < 0.48:
+            speed_thr = 9.9
+        elif phase < CROUCH_PHASE_END:
+            speed_thr = 5.0
+        elif phase < LAND_PHASE_END:
+            speed_thr = 4.8
+        else:
+            speed_thr = 3.2
         env_soft = np.maximum(0.0, env_util - env_soft_thr)
         env_hard = np.maximum(0.0, env_util - env_hard_thr)
         env_ceil = np.maximum(0.0, env_util - 0.955)
@@ -277,7 +284,12 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
         else:
             grounded_term = -3.40 * min(1.0, max(0.30, clearance / 0.025))
         flat_bonus = 0.75 * max(0.0, upright)
-        slide_cost = 0.70 * abs(base_vx) + (0.65 if phase < 0.13 else 0.30) * max(0.0, base_vz)
+        slide_cost = (
+            0.70 * abs(base_vx)
+            + (0.65 if phase < 0.13 else 0.30) * max(0.0, base_vz)
+            + 4.50 * action_rate_sq
+            + 0.10 * min(joint_vel_sq, 20.0)
+        )
         phase_reward = crouch_pose_bonus + grounded_term + flat_bonus - slide_cost
 
     elif phase < HOP_PHASE_END:
@@ -345,6 +357,8 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             + 0.35 * abs(pitch_rate)
             + 0.40 * abs(roll_rate)
             + 0.40 * abs(yaw_rate)
+            + 5.00 * action_rate_sq
+            + 0.14 * min(joint_vel_sq, 20.0)
         )
         phase_reward = land_ground + flat_bonus + cushion_pose_bonus - absorb_cost
 
@@ -362,8 +376,8 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
             + 0.45 * abs(pitch_rate)
             + 0.45 * abs(roll_rate)
             + 0.45 * abs(yaw_rate)
-            + 0.12 * min(joint_vel_sq, 20.0)
-            + 0.90 * action_rate_sq
+            + 0.28 * min(joint_vel_sq, 20.0)
+            + 9.00 * action_rate_sq
         )
         phase_reward = (
             grounded_bonus + flat_bonus + stand_pose_bonus + gaze_forward_bonus - stillness_cost
@@ -391,15 +405,25 @@ def compute_reward(ctx: RewardContext) -> tuple[float, bool, dict[str, float]]:
     joint_vel_cost = 0.022 * min(joint_vel_sq, 40.0)
     torque_cost = 0.14 * torque_sq
     # Soft safety guard keeping joints well inside the verified 0-STL-collision envelope
-    # and keeping the lowest yellow cone rim >= 115 mm above both world floor and base plane
-    # so the physical shade never strikes the desk even under forward pitch or servo sag.
+    # and keeping the lowest yellow cone rim >= 145 mm (hard barrier < 135 mm) above both world
+    # floor and base plane so the physical shade never strikes the desk even if the real lamp
+    # lands early/flat or pitches forward under servo lag.
     self_coll_guard = (
         4.0 * max(0.0, float(q[0]) - 0.72) + 4.0 * max(0.0, float(q[2]) - 0.15)
         if q.size >= 3
         else 0.0
     )
-    rim_low = max(0.0, MIN_SHADE_RIM_CLEARANCE - min(rim_z_world, rim_z_base))
-    shade_clear_guard = 45.0 * rim_low + 600.0 * (rim_low * rim_low)
+    rim_min = min(rim_z_world, rim_z_base)
+    rim_low = max(0.0, MIN_SHADE_RIM_CLEARANCE - rim_min)
+    rim_hard = max(0.0, 0.135 - rim_min)
+    land_lean_guard = (
+        18.0 * max(0.0, float(q[0]) - 0.18)
+        if (q.size >= 1 and 0.38 <= phase <= 0.72)
+        else 0.0
+    )
+    shade_clear_guard = (
+        85.0 * rim_low + 2400.0 * (rim_low * rim_low) + 380.0 * rim_hard + land_lean_guard
+    )
 
     reward = float(
         phase_reward
