@@ -32,10 +32,10 @@ ItWalks covers the full hardware workflow from an initial RL proof-of-concept to
 | ![Stage 5a: 1.2 Hz backward hop for real_desk_lamp](assets/real_desk_lamp_hop_back.gif) | ![Stage 5b: Expressive head nod for real_desk_lamp](assets/real_desk_lamp_nod.gif) |
 | **`10/10`** · **`-0.69 m`** / 10 s · RMS **`0.41 / 0.51 / 0.12 N·m`** · **`OK ×3` (`0%` sat / env out) · `0` self-collisions** | **`10/10`** · **`0.008 m`** drift · `ENV_MAX` **`0.49 / 0.82 / 0.95`** · **`OK ×3` · `0` self-collisions** |
 
-| **5c. Multi-Pose Self-Righting (`real_desk_lamp --action get_up`) — Flat Back-Fall · Rolled Back-Fall · Upside-Down Folded · `180°` Inverted** |
+| **5c. 360° Self-Righting (`real_desk_lamp --action get_up`) — Left/Right Side-Falls · Forward Nose-Dives · Back-Falls · `180°` Inverted** |
 | :---: |
 | ![Stage 5c: Self-righting recovery for real_desk_lamp with live ST3215-HS torque HUD](assets/real_desk_lamp_get_up.gif) |
-| **`10/10` recovery** (`84.9%` stood up at `764.9 g`) · Peak **`1.59 N·m`** (`0%` sat) · RMS **`0.18 / 0.37 / 0.06 N·m`** · `ENV_MAX` **`0.95 / 0.98 / 0.82`** · **`OK ×3` (`0%` env out) · `0` STL self-collisions** |
+| **`10/10` recovery** (`76.6%` stood up across 360° falls incl. `±95°` side-falls & forward nose-dives) · Peak **`1.32 N·m`** (`0%` sat) · RMS **`0.22 / 0.34 / 0.06 N·m`** · `ENV_MAX` **`0.82 / 0.91 / 0.50`** · **`OK ×3` (`0%` env out) · `0` STL self-collisions** |
 
 <details>
 <summary>View Academic Feetech ST3215-HS (12 V) Torque–Speed Envelope Audits at <code>764.9 g</code> (10 seeds each)</summary>
