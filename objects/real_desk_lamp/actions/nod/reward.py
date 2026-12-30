@@ -14,7 +14,7 @@ import numpy as np
 from itwalks.rewards import RewardContext
 
 GAIT_PERIOD_SEC = 1.0       # Matches 1.0 Hz primary phase clock ([1.0, 2.0] Hz)
-BASE_REST_Z = 0.014         # meters: base_link origin z when silicone foot sits flat on floor
+BASE_REST_Z = 0.015         # meters: base_link origin z when 4 mm silicone foot sits flat on floor
 STARTUP_RAMP_SEC = 0.45     # Smoothly blend from spawn q=0 into the cyclic nod
 
 # Feetech ST3215-HS (12 V) physical envelope limits.
@@ -28,6 +28,7 @@ BASE_BODY_NAMES = (
     "silicone_base_1",
     "servo_base_mount_1",
     "st3215_hs_2_1",
+    "battery_holder_1",
     "battery_1",
     "h30_imu_1",
 )

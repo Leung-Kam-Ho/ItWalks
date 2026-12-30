@@ -1,10 +1,10 @@
 name: real_desk_lamp
 display_name: Real CAD desk lamp (ST3215-HS)
-caption: 0.793 kg Fusion 360 STL desk lamp (3× 68 g ST3215-HS + dual aluminum horns, 112.5 g base+IMU +
-  107.3 g silicone, 186.5 g LiPo+controller)
+caption: 0.765 kg Fusion 360 STL desk lamp (3× 62.1 g ST3215-HS+horn, 95.3 g base + 15.3 g holder + 11.2 g H30 IMU +
+  140.1 g 4 mm silicone, 186.5 g LiPo+controller)
 model: model.urdf
 imu_body: h30_imu_1
-spawn_z: 0.023
+spawn_z: 0.024
 friction:
 - 0.95
 - 0.02

@@ -75,7 +75,7 @@ def render_bundle_readme(manifest: dict[str, Any]) -> str:
     )
     return f"""# {display_name} standalone deployment bundle
 
-This repository is a standalone deployment bundle exported from [ItWalks](https://github.com/Leung-Kam-Ho/ItWalks) for `{obj_name}`. It has no `itwalks` or `torch` runtime dependencies. Use it as your own firmware, ROS 2, and real-hardware controller repository.
+This repository is a standalone deployment bundle exported from [ItWalks](https://github.com/Leung-Kam-Ho/ItWalks) (`objects/{obj_name}/`) for `{obj_name}`. It has no `itwalks` or `torch` runtime dependencies. Use it as your own firmware, ROS 2, and real-hardware controller repository (training, reward shaping, URDF auditing, and re-export live upstream in [`Leung-Kam-Ho/ItWalks`](https://github.com/Leung-Kam-Ho/ItWalks)).
 
 ## Exported actions ({control_hz:.0f} Hz)
 
